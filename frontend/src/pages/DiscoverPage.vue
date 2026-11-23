@@ -14,6 +14,8 @@ interface Hit {
   is_r18?: boolean
   similarity: number
   excerpt?: string
+  chapter_title?: string
+  chapter_id?: string
 }
 
 const i18n = useI18nStore()
@@ -24,7 +26,8 @@ const query = ref("")
 const loading = ref(false)
 const error = ref("")
 const hits = ref<Hit[]>([])
-const mode = ref<"text" | "book">("text")
+const sourceBookId = computed(() => typeof route.query.book_id === "string" ? route.query.book_id.trim() : "")
+const sourceTitle = ref("")
 const searched = ref(false)
 let latestSearch = 0
 const showCovers = computed(() => auth.user?.settings?.show_covers !== false)
@@ -41,7 +44,10 @@ async function search(payload: { query?: string; book_id?: string }) {
       book_id: payload.book_id || null,
       top_k: 12,
     })
-    if (searchId === latestSearch) hits.value = Array.isArray(res.items) ? res.items : []
+    if (searchId === latestSearch) {
+      hits.value = Array.isArray(res.items) ? res.items : []
+      sourceTitle.value = res.source_title || ""
+    }
   } catch (e) {
     if (searchId === latestSearch) error.value = e instanceof Error ? e.message : i18n.t("discover_failed")
   } finally {
@@ -51,25 +57,23 @@ async function search(payload: { query?: string; book_id?: string }) {
 
 function runTextSearch() {
   const text = query.value.trim()
-  if (!text || loading.value) return
-  mode.value = "text"
-  void search({ query: text })
+  if (!canSearch.value) return
+  void search({ book_id: sourceBookId.value, query: text })
 }
 
-function scoreLabel(similarity: number): string {
-  const value = Math.round(Math.max(0, Math.min(1, Number(similarity) || 0)) * 100)
-  return `${value}%`
+function scoreLabel(similarity: number): number {
+  return Math.round(Math.max(0, Math.min(1, Number(similarity) || 0)) * 100)
 }
 
-const canSearch = computed(() => !!query.value.trim() && !loading.value)
+const canSearch = computed(() => !!(sourceBookId.value || query.value.trim()) && !loading.value)
 
-watch(() => route.query.book_id, (bookId) => {
-  if (typeof bookId === "string" && bookId.trim()) {
-    mode.value = "book"
+watch(sourceBookId, (bookId) => {
+  sourceTitle.value = ""
+  query.value = ""
+  if (bookId) {
     void search({ book_id: bookId })
-  } else if (mode.value === "book") {
+  } else {
     latestSearch += 1
-    mode.value = "text"
     searched.value = false
     loading.value = false
     hits.value = []
@@ -85,11 +89,13 @@ watch(() => route.query.book_id, (bookId) => {
     <main class="mx-auto max-w-5xl px-4 pb-16 pt-7 sm:px-6 sm:pt-10">
       <header class="mb-5 sm:mb-7">
         <h1 class="text-3xl font-semibold tracking-tight sm:text-4xl">{{ i18n.t('discover_title') }}</h1>
-        <p class="mt-2 max-w-lg text-sm leading-relaxed text-muted dark:text-gray-400">{{ i18n.t('discover_hint') }}</p>
+        <p class="mt-2 max-w-lg text-sm leading-relaxed text-muted dark:text-gray-400">{{ sourceBookId
+          ? (sourceTitle ? i18n.t('discover_source_title', { title: sourceTitle }) : i18n.t('discover_from_book'))
+          : i18n.t('discover_hint') }}</p>
       </header>
 
       <form class="rounded-2xl border border-border bg-surface p-4 dark:border-gray-800 dark:bg-gray-900 sm:p-6" @submit.prevent="runTextSearch">
-        <label for="discover-query" class="mb-2 block text-sm font-medium">{{ i18n.t('discover_query_label') }}</label>
+        <label for="discover-query" class="mb-2 block text-sm font-medium">{{ i18n.t(sourceBookId ? 'discover_focus' : 'discover_query_label') }}</label>
         <textarea
           id="discover-query"
           v-model="query"
@@ -103,13 +109,15 @@ watch(() => route.query.book_id, (bookId) => {
             :disabled="!canSearch"
             class="min-h-11 rounded-lg bg-accent px-5 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
           >{{ loading ? i18n.t('discover_searching') : i18n.t('discover_search') }}</button>
+          <router-link v-if="sourceBookId" to="/discover" class="text-sm font-medium text-accent hover:underline">
+            {{ i18n.t('discover_text_only') }}
+          </router-link>
           <router-link v-if="auth.isAdmin" :to="{ name: 'settings', query: { tab: 'ai' } }" class="inline-flex min-h-10 items-center text-sm font-medium text-accent hover:underline">
             {{ i18n.t('discover_index_link') }}
           </router-link>
         </div>
       </form>
 
-      <p v-if="mode === 'book'" class="mt-4 text-sm text-muted dark:text-gray-400">{{ i18n.t('discover_from_book') }}</p>
       <p v-if="error" role="alert" class="mt-5 break-words rounded-xl border border-red-200 bg-surface p-4 text-sm text-red-700 dark:border-red-900 dark:bg-gray-900 dark:text-red-300">{{ error }}</p>
       <p v-else-if="searched && !loading && !hits.length" role="status" class="mt-5 rounded-xl border border-border bg-surface p-4 text-sm text-muted dark:border-gray-800 dark:bg-gray-900 dark:text-gray-400">{{ i18n.t('discover_empty') }}</p>
 
@@ -132,6 +140,7 @@ watch(() => route.query.book_id, (bookId) => {
               <div class="min-w-0 flex-1">
                 <h3 class="break-words text-base font-semibold leading-snug">{{ hit.title }}</h3>
                 <p v-if="hit.author" class="mt-1 truncate text-xs text-muted dark:text-gray-400">{{ hit.author }}</p>
+                <p v-if="hit.chapter_id" class="mt-2 truncate text-xs text-muted dark:text-gray-400">{{ hit.chapter_title || i18n.t('discover_chapter_excerpt') }}</p>
                 <p v-if="hit.excerpt" class="mt-2 line-clamp-3 whitespace-pre-line break-words text-sm leading-relaxed text-muted dark:text-gray-400">{{ hit.excerpt }}</p>
                 <div class="mt-3 flex flex-wrap gap-1.5">
                   <span class="rounded-md bg-accent/10 px-2 py-1 text-xs font-medium tabular-nums text-accent">{{ i18n.t('discover_similarity', { score: scoreLabel(hit.similarity) }) }}</span>

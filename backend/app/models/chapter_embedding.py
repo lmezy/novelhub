@@ -20,5 +20,6 @@ class ChapterEmbedding(Base):
     chunk_index = Column(Integer, default=0)
     content = Column(Text)
     embedding = Column(JSONB)  # float list stored as JSON
+    embedding_space = Column(String(64))  # NULL on legacy rows of unknown provenance
     token_count = Column(Integer, default=0)
     created_at = Column(DateTime, server_default=func.now())

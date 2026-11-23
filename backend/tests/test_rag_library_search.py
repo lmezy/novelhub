@@ -27,7 +27,7 @@ from app.api.routes import rag as rag_routes
 from app.core.database import get_db
 from app.main import app
 from app.models import Book, BookTag, Chapter, ChapterEmbedding, Tag
-from app.services import book_profiles, rag_jobs
+from app.services import book_profiles, discovery, rag_jobs
 from app.services.auth import get_current_user, require_admin
 from app.services.rag import RAGService
 
@@ -42,22 +42,25 @@ def _patch_library_search(monkeypatch, session_factory, hits, *, vector=None):
     class _Cfg:
         embeddings_supported = True
         effective_embedding_model = "bge-m3"
+        embedding_space = "test-space"
 
     async def _fake_config(db):
         return _Cfg()
 
-    async def _fake_book_vector(db, book_id):
-        return vector if vector is not None else [0.01] * 4
+    async def _fake_seed_profile(db, book_id, *, model, space):
+        assert model == "bge-m3"
+        return (vector if vector is not None else [0.01] * 1024), []
 
-    async def _fake_similar(db, vector, *, limit=20, exclude_book_id=None):
-        return hits
+    async def _fake_similar(db, vector, *, model, space, user, limit=20, exclude_book_id=None):
+        assert model == "bge-m3"
+        return [row for row in hits if row["book_id"] != exclude_book_id]
 
     async def _override_db():
         async with session_factory() as session:
             yield session
 
     monkeypatch.setattr(rag_routes, "get_ai_config", _fake_config)
-    monkeypatch.setattr(book_profiles, "book_vector", _fake_book_vector)
+    monkeypatch.setattr(book_profiles, "seed_profile", _fake_seed_profile)
     monkeypatch.setattr(book_profiles, "similar_books", _fake_similar)
 
     user = SimpleNamespace(
@@ -67,13 +70,13 @@ def _patch_library_search(monkeypatch, session_factory, hits, *, vector=None):
     app.dependency_overrides[get_current_user] = lambda: user
 
 
-async def _post_library_search(book_id: str, top_k: int = 12):
+async def _post_library_search(book_id: str | None, top_k: int = 12, query: str = ""):
     try:
         transport = ASGITransport(app=app, raise_app_exceptions=False)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             return await client.post(
                 "/api/rag/library/search",
-                json={"book_id": book_id, "top_k": top_k},
+                json={"book_id": book_id, "top_k": top_k, "query": query},
             )
     finally:
         app.dependency_overrides.pop(get_db, None)
@@ -88,6 +91,7 @@ async def test_library_search_returns_hits_for_books_with_tag_collections(
         session_factory,
         Tag(id="t1", name="都市"),
         Tag(id="t2", name="悬疑"),
+        Book(id="seed", title="原书", is_public=True),
         Book(
             id="b1",
             title="深巷有雨",
@@ -105,7 +109,7 @@ async def test_library_search_returns_hits_for_books_with_tag_collections(
         ],
     )
 
-    response = await _post_library_search("b1")
+    response = await _post_library_search("seed")
 
     assert response.status_code == 200, response.text
     payload = response.json()
@@ -122,6 +126,7 @@ async def test_library_search_drops_hidden_hits(monkeypatch, session_factory):
     await _seed_books(
         session_factory,
         Book(id="b2", title="隐藏的书", is_public=True, is_r18=False, hidden=True),
+        Book(id="seed", title="原书", is_public=True),
     )
     _patch_library_search(
         monkeypatch,
@@ -129,10 +134,98 @@ async def test_library_search_drops_hidden_hits(monkeypatch, session_factory):
         [{"book_id": "b2", "segment": 0, "similarity": 0.9, "excerpt": "x"}],
     )
 
-    response = await _post_library_search("b2")
+    response = await _post_library_search("seed")
 
     assert response.status_code == 200, response.text
     assert response.json()["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_library_search_requires_a_visible_seed_book(monkeypatch, session_factory):
+    await _seed_books(session_factory, Book(id="hidden", title="已隔离", hidden=True))
+    _patch_library_search(monkeypatch, session_factory, [])
+    lookup = AsyncMock()
+    monkeypatch.setattr(book_profiles, "seed_profile", lookup)
+
+    response = await _post_library_search("hidden", query="雨夜")
+    assert response.status_code == 404
+    lookup.assert_not_awaited()
+
+
+def _axis(index):
+    vector = [0.0] * book_profiles.EMBEDDING_DIMS
+    vector[index] = 1.0
+    return vector
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_book", [True, False])
+async def test_rerank_before_top_k_uses_chapter_evidence(monkeypatch, session_factory, with_book):
+    seed, winner, baseline = ("seed", "late", "baseline")
+    scene = "暴雪封住隧道，运送药品的小队改道穿过冰湖。"
+    await _seed_books(session_factory,
+        *(Book(id=i, title=i, is_public=True) for i in (seed, winner, baseline)),
+        Chapter(id="c", book_id=winner, chapter_number=9, title="渡湖"),
+        ChapterEmbedding(id="e", book_id=winner, chapter_id="c", chunk_index=0,
+                         content=scene, embedding=_axis(0), embedding_space="test-space"))
+    _patch_library_search(monkeypatch, session_factory, [
+        {"book_id": baseline, "similarity": 0.74, "excerpt": "酒馆"},
+        {"book_id": winner, "similarity": 0.70, "excerpt": "大雪"},
+    ], vector=_axis(0))
+    embed = AsyncMock(return_value=[_axis(1 if with_book else 0)])
+    monkeypatch.setattr(discovery, "_embed", embed)
+    # With both inputs, the scene vector is orthogonal to the source book.
+    # Dropping the book anchor would leave the profile-only title in first place.
+    response = await _post_library_search(seed if with_book else None, 1, "钟楼的秘密")
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["source_title"] == (seed if with_book else None)
+    assert [row["book_id"] for row in data["items"]] == [winner]
+    assert data["items"][0]["chapter_title"] == "渡湖"
+    assert data["items"][0]["excerpt"] == scene
+    assert embed.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_legacy_text_matches_without_using_unknown_or_wrong_space_vectors(monkeypatch, session_factory):
+    scene = "快递员误入回廊深处的失物博物馆"
+    books = ["seed", "other", "legacy"]
+    await _seed_books(session_factory, *(Book(id=i, title=i, is_public=True) for i in books))
+    for book_id, content, space in [
+        ("seed", scene, None), ("other", "夏日海滩冲浪", "different-endpoint"), ("legacy", scene, None),
+    ]:
+        await _seed_books(session_factory, Chapter(id=book_id, book_id=book_id, chapter_number=1),
+                         ChapterEmbedding(id=book_id, book_id=book_id, chapter_id=book_id, chunk_index=0,
+                                          content=content, embedding=_axis(0), embedding_space=space))
+    _patch_library_search(monkeypatch, session_factory, [
+        {"book_id": "other", "similarity": 0.72, "excerpt": "海浪"},
+        {"book_id": "legacy", "similarity": 0.70, "excerpt": "来信"},
+    ], vector=_axis(0))
+    embed = AsyncMock(side_effect=AssertionError("已有画像的原书不需要在线向量请求"))
+    monkeypatch.setattr(discovery, "_embed", embed)
+    response = await _post_library_search("seed")
+    assert response.status_code == 200, response.text
+    first, second = response.json()["items"]
+    assert (first["book_id"], first["chapter_id"], first["excerpt"]) == ("legacy", "legacy", scene)
+    assert second["chapter_id"] is None and second["similarity"] == 0.72
+    embed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("space,expected_calls", [("test-space", 0), (None, 1)])
+async def test_seed_with_only_chapters_can_search(monkeypatch, session_factory, space, expected_calls):
+    await _seed_books(session_factory, Book(id="seed", title="雪线", is_public=True),
+        Chapter(id="c", book_id="seed", chapter_number=1),
+        ChapterEmbedding(id="e", book_id="seed", chapter_id="c", chunk_index=0,
+                         content="攀上雪峰", embedding=_axis(0), embedding_space=space))
+    _patch_library_search(monkeypatch, session_factory, [], vector=[])
+    embed = AsyncMock(return_value=[_axis(1)])
+    monkeypatch.setattr(discovery, "_embed", embed)
+    response = await _post_library_search("seed")
+    assert response.status_code == 200, response.text
+    assert embed.await_count == expected_calls
+    if expected_calls:
+        assert embed.await_args.args[1] == ["攀上雪峰"]
 
 
 @pytest.mark.asyncio
@@ -224,7 +317,7 @@ async def test_chapter_index_excludes_comics_and_images(session_factory, tmp_pat
     )
 
     client = SimpleNamespace(embed=AsyncMock(return_value=[[1.0, 0.0]]))
-    config = SimpleNamespace(effective_embedding_model="test-model")
+    config = SimpleNamespace(effective_embedding_model="test-model", embedding_space="test-space")
     async with session_factory() as session:
         service = RAGService(session, config=config)
         service._client = AsyncMock(return_value=client)
@@ -235,6 +328,7 @@ async def test_chapter_index_excludes_comics_and_images(session_factory, tmp_pat
         client.embed.assert_awaited_once_with([paragraph], batch_size=service.EMBED_BATCH_SIZE)
         rows = (await session.scalars(select(ChapterEmbedding))).all()
         assert [(row.chapter_id, row.content) for row in rows] == [("prose", paragraph)]
+        assert rows[0].embedding_space == config.embedding_space
         session.add(ChapterEmbedding(
             id="old-gallery", book_id="novel", chapter_id="gallery", chunk_index=0,
             content='&lt;img src="/panel.webp"&gt;', embedding=[1.0, 0.0],

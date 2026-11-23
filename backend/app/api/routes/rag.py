@@ -12,8 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.models import Book, Chapter, ChapterEmbedding, User
-from app.services import book_profiles, library_jobs, rag_jobs
-from app.services.ai_client import AIError, LLMClient
+from app.services import book_profiles, discovery, library_jobs, rag_jobs
+from app.services.ai_client import AIError
 from app.services.ai_config import get_ai_config
 from app.services.auth import get_current_user, require_admin
 from app.services.book_kind import KIND_COMIC
@@ -279,9 +279,7 @@ async def cancel_jobs(include_queue: bool = True):
 # ---------------------------------------------------------------------------
 # Cross-book discovery ("找相似的书"): one profile per book, pgvector HNSW.
 #
-# This is deliberately separate from the per-book chapter index: discovery only
-# needs four vectors per book (a whole-library chapter index is 70-100 GB), and
-# it is built once for the library instead of on demand per book.
+# Profile recall covers the library. Chapter evidence refines the shortlist.
 # ---------------------------------------------------------------------------
 
 
@@ -294,7 +292,7 @@ class LibraryBuildRequest(BaseModel):
 
 
 class LibrarySearchRequest(BaseModel):
-    query: str = Field(default="", description="Scene/plot description, or empty with book_id")
+    query: str = Field(default="", description="Standalone scene or optional focus for the source book")
     book_id: str | None = Field(default=None, description="Find books similar to this one")
     top_k: int = Field(default=10, ge=1, le=30)
 
@@ -336,32 +334,36 @@ async def library_search(payload: LibrarySearchRequest,
             detail="跨书检索需要向量服务：请在「设置 → AI → 语义检索」配置 Embedding",
         )
 
-    vector: list[float] | None = None
-    if query:
-        try:
-            vectors = await LLMClient(cfg).embed([query], batch_size=1)
-        except AIError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-        vector = vectors[0] if vectors else None
-    elif payload.book_id:
-        vector = await book_profiles.book_vector(db, payload.book_id)
-        if vector is None:
-            raise HTTPException(
-                status_code=404,
-                detail="这本书还没有书库画像；请先在设置里构建书库画像（或换一段文字描述）",
-            )
+    seed = None
+    if payload.book_id:
+        seed = await db.get(Book, payload.book_id)
+        if not ensure_book_visible(user, seed):
+            raise HTTPException(status_code=404, detail="书籍不存在")
+        if seed.kind == KIND_COMIC:
+            raise HTTPException(status_code=400, detail="漫画没有可供情节匹配的小说正文。")
+    try:
+        vector, references = await discovery.search_anchor(db, cfg, seed, query)
+    except AIError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
+    context = {"query": query, "model": cfg.effective_embedding_model,
+               "source_title": seed.title if seed else None}
     if not vector:
-        return {"items": [], "query": query}
+        if seed:
+            raise HTTPException(status_code=404, detail="这本书缺少可用画像或章节索引，请先建立其中一种。")
+        return {"items": [], **context}
 
     rows = await book_profiles.similar_books(
-        db, vector, limit=payload.top_k * 6, exclude_book_id=payload.book_id,
+        db, vector, model=cfg.effective_embedding_model, space=cfg.embedding_space, user=user,
+        limit=discovery.CANDIDATE_BOOKS, exclude_book_id=payload.book_id,
     )
     best: dict[str, dict[str, Any]] = {}
     for row in rows:
         best.setdefault(row["book_id"], row)
+        if len(best) == discovery.CANDIDATE_BOOKS:
+            break
     if not best:
-        return {"items": [], "query": query}
+        return {"items": [], **context}
 
     # ``Book.tags`` is a joined-eager collection, so the Result has to be
     # de-duplicated before it is consumed -- without ``unique()`` SQLAlchemy
@@ -372,14 +374,14 @@ async def library_search(payload: LibrarySearchRequest,
         .unique()
         .all()
     )
-    by_id = {book.id: book for book in books}
+    by_id = {book.id: book for book in books if ensure_book_visible(user, book)}
+    ranked = await discovery.rerank(
+        db, [row for book_id, row in best.items() if book_id in by_id], cfg, vector, references,
+    )
     items = []
-    for book_id, row in best.items():
-        book = by_id.get(book_id)
-        # Same rule as every other listing: private, R18 and quarantined books
-        # must not leak through discovery.
-        if book is None or not ensure_book_visible(user, book):
-            continue
+    for row in ranked[:payload.top_k]:
+        book_id = row["book_id"]
+        book = by_id[book_id]
         items.append({
             "book_id": book_id,
             "title": book.title,
@@ -388,7 +390,7 @@ async def library_search(payload: LibrarySearchRequest,
             "is_r18": bool(book.is_r18),
             "similarity": row["similarity"],
             "excerpt": row["excerpt"],
+            "chapter_id": row.get("chapter_id"),
+            "chapter_title": row.get("chapter_title"),
         })
-        if len(items) >= payload.top_k:
-            break
-    return {"items": items, "query": query, "model": cfg.effective_embedding_model}
+    return {"items": items, **context}

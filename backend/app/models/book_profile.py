@@ -20,4 +20,6 @@ class BookProfile(Base):
     segment = Column(Integer, primary_key=True, default=0)
     excerpt = Column(Text)
     model = Column(String(120), default="")
+    embedding_space = Column(String(64))
+    profile_version = Column(Integer, nullable=False, server_default="1")
     updated_at = Column(DateTime, server_default=func.now())

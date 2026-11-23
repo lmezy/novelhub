@@ -164,15 +164,13 @@ def ensure_worker() -> bool:
 
 
 async def _run() -> None:
-    from sqlalchemy import select
     from sqlalchemy.orm import selectinload
 
     from app.core.database import SessionLocal
-    from app.models import Book, Chapter
+    from app.models import Book
     from app.services.ai_client import AIError, LLMClient
     from app.services.ai_config import get_ai_config
     from app.services.book_profiles import (
-        EMBEDDING_DIMS,
         candidate_query,
         insert_profiles,
         segment_texts,
@@ -199,6 +197,8 @@ async def _run() -> None:
                         candidate_query(
                             force=bool(state.get("force")),
                             limit=int(state["limit"]),
+                            model=cfg.effective_embedding_model,
+                            space=cfg.embedding_space,
                         ).options(selectinload(Book.tags), selectinload(Book.categories))
                     )
                 ).unique().all()
@@ -268,7 +268,7 @@ async def _process_batch(db, batch, client, storage, segment_texts, insert_profi
     from sqlalchemy import select
 
     from app.models import Chapter
-    from app.services.book_profiles import EMBEDDING_DIMS
+    from app.services.book_profiles import prepare_profiles
 
     ids = [book.id for book in batch]
     rows = (
@@ -296,31 +296,20 @@ async def _process_batch(db, batch, client, storage, segment_texts, insert_profi
             texts_by_book[book.id] = texts
 
     state = read_state()
-    empty = [book for book in batch if book.id not in texts_by_book]
+    prepared = await prepare_profiles(db, batch, texts_by_book, client)
+    empty = [book for book in batch if book.id not in prepared]
     if empty:
         state["skipped"] = int(state.get("skipped") or 0) + len(empty)
-    if not texts_by_book:
+    if not prepared:
         _write(state)
         return
 
-    flat = [text for texts in texts_by_book.values() for text in texts]
-    vectors = await client.embed(flat, batch_size=16)
-    for vector in vectors:
-        if len(vector) != EMBEDDING_DIMS:
-            raise AIError(
-                f"向量模型返回了 {len(vector)} 维，书库画像要求 {EMBEDDING_DIMS} 维；"
-                "请改用 1024 维模型（bge-m3 / text-embedding-v3 / embedding-3）。"
-            )
-
-    offset = 0
     model = client.cfg.effective_embedding_model
     for book in batch:
-        texts = texts_by_book.get(book.id)
-        if not texts:
+        if book.id not in prepared:
             continue
-        slice_ = vectors[offset:offset + len(texts)]
-        offset += len(texts)
-        await insert_profiles(db, book.id, texts, slice_, model=model)
+        texts, vectors = prepared[book.id]
+        await insert_profiles(db, book.id, texts, vectors, model=model, space=client.cfg.embedding_space)
         state["done"] = int(state.get("done") or 0) + 1
         state["vectors"] = int(state.get("vectors") or 0) + len(texts)
         state["current"] = {"book_id": book.id, "title": getattr(book, "title", "")}

@@ -14,6 +14,7 @@ plaintext credential.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from dataclasses import dataclass
@@ -539,6 +540,12 @@ class AIConfig:
         if self.embedding_model:
             return self.embedding_model
         return str(_embedding_preset(self.effective_embedding_provider).get("model") or "")
+
+    @property
+    def embedding_space(self) -> str:
+        identity = [self.effective_embedding_provider, self.effective_embedding_base_url,
+                    self.effective_embedding_model]
+        return hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode("utf-8")).hexdigest()
 
     @property
     def effective_embedding_api_key(self) -> str:

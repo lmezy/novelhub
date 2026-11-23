@@ -260,6 +260,7 @@ class RAGService:
         """Generate embeddings for a batch and store in DB."""
         client = await self._client()
         embeddings = await client.embed(texts, batch_size=self.EMBED_BATCH_SIZE)
+        space = (await self.config()).embedding_space
         for text, meta, emb in zip(texts, metas, embeddings):
             chunk = ChapterEmbedding(
                 id=str(uuid4()),
@@ -268,6 +269,7 @@ class RAGService:
                 chunk_index=meta["chunk_index"],
                 content=text[:self.MAX_CHUNK_CHARS],
                 embedding=emb,
+                embedding_space=space,
                 token_count=len(text) // 2,  # rough estimate
             )
             self.db.add(chunk)
