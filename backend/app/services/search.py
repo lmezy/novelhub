@@ -695,6 +695,36 @@ class SearchService(SearchIndexMixin):
 
 
 
+    def discovery_hits(self, query, *, user, exclude_book_id, limit):
+        """Rank local book metadata and matching chapter excerpts without a model call."""
+        from app.services.visibility import can_view_all_ages, can_view_r18
+
+        owner = self.owner_visibility_clause(user.id, user.role in ("admin", "super_admin"))
+        visibility = self._combined_filter(can_view_r18(user), can_view_all_ages(user), None,
+                                           kind=KIND_NOVEL, owner_clause=owner)
+        rows = []
+        for index, field, book_key in [(self.INDEX_BOOKS, "description", "id"),
+                                       (self.INDEX_CHAPTERS, "content", "book_id")]:
+            self._ensure_index(index)
+            filters = [visibility]
+            if exclude_book_id:
+                filters.append(f"{book_key} != {json.dumps(exclude_book_id)}")
+            options = {
+                "filter": filters, "limit": limit * 2, "showRankingScore": True,
+                "attributesToRetrieve": ["id", "title", book_key] if book_key != "id" else ["id"],
+                "attributesToCrop": [field], "cropLength": self.SNIPPET_CROP_WORDS,
+            }
+            for hit in self.client.index(index).search(query, options)["hits"]:
+                if not hit.get(book_key):
+                    continue
+                rows.append({
+                    "book_id": hit[book_key], "similarity": hit["_rankingScore"],
+                    "excerpt": hit.get("_formatted", {}).get(field, ""),
+                    "chapter_id": hit["id"] if index == self.INDEX_CHAPTERS else None,
+                    "chapter_title": hit.get("title") if index == self.INDEX_CHAPTERS else None,
+                })
+        return sorted(rows, key=lambda row: row["similarity"], reverse=True)
+
     def search_books(
 
         self,

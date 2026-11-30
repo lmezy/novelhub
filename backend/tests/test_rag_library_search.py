@@ -18,7 +18,7 @@ proves nothing.
 
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -228,6 +228,59 @@ async def test_ai_search_distinguishes_no_match_from_failure(
     assert chat.await_count == len(replies)
     if status in {"unconfigured", "interpret_failed"}:
         assert embed.await_args.args[1] == ["如何脱困"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_ai,supported,with_seed", [
+    (False, True, False), (False, True, True), (True, False, True), (True, True, False),
+])
+async def test_keyword_search_survives_unavailable_providers(monkeypatch, session_factory, use_ai, supported, with_seed):
+    await _seed_books(session_factory, Book(id="seed", title="原书", description="运送药品"),
+                      Book(id="book", title="孤岛"), Book(id="hidden", title="隔离", hidden=True),
+                      Book(id="comic", title="漫画", kind="comic"))
+    _patch_library_search(monkeypatch, session_factory, [])
+    config = AsyncMock(return_value=SimpleNamespace(embeddings_supported=supported, configured=False))
+    monkeypatch.setattr(rag_routes, "get_ai_config", config)
+    embed = AsyncMock(side_effect=AIError("provider offline"))
+    monkeypatch.setattr(discovery, "_embed", embed)
+    monkeypatch.setattr(discovery_ai, "interpret", AsyncMock(side_effect=AssertionError("unexpected AI call")))
+    index = Mock()
+    local = discovery.search_service
+    monkeypatch.setattr(local, "_ensure_index", lambda name: None)
+    monkeypatch.setattr(local.client, "index", index)
+    metadata = [{"id": key, "_rankingScore": .7} for key in ("hidden", "comic", "book")]
+    chapter = {"id": "c1", "book_id": "book", "title": "风雪", "_rankingScore": .9,
+               "_formatted": {"content": "暴雪封住了孤岛"}}
+    index.return_value.search.side_effect = [{"hits": metadata}, {"hits": [chapter]}]
+    response = await _post_library_search("seed" if with_seed else None, query="暴雪", use_ai=use_ai)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["search_mode"] == "keyword"
+    assert data["ai_status"] == ("local_fallback" if use_ai else "off")
+    assert [(item["book_id"], item["excerpt"]) for item in data["items"]] == [("book", "暴雪封住了孤岛")]
+    assert embed.await_count == int(use_ai and supported)
+    if not use_ai:
+        config.assert_not_awaited()
+    text, options = index.return_value.search.call_args.args
+    assert text.startswith("暴雪") and ("运送药品" in text) == with_seed
+    assert "is_r18 = false" in options["filter"][0]
+    assert ('book_id != "seed"' in options["filter"]) == with_seed
+
+
+@pytest.mark.asyncio
+async def test_seed_with_ai_off_never_reembeds_legacy_passages(monkeypatch, session_factory):
+    await _seed_books(session_factory, Book(id="seed", title="原书"),
+                      Chapter(id="c", book_id="seed", chapter_number=1),
+                      ChapterEmbedding(id="e", book_id="seed", chapter_id="c", chunk_index=0,
+                                       content="只有旧索引", embedding=_axis(0)))
+    _patch_library_search(monkeypatch, session_factory, [], vector=[])
+    monkeypatch.setattr(discovery, "_embed", AsyncMock(side_effect=AssertionError("unexpected embedding")))
+    fallback = AsyncMock(return_value=[])
+    monkeypatch.setattr(discovery, "keyword_search", fallback)
+    response = await _post_library_search("seed", use_ai=False)
+    assert response.status_code == 200, response.text
+    assert response.json()["search_mode"] == "keyword"
+    fallback.assert_awaited_once()
 
 
 @pytest.mark.asyncio

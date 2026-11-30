@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue"
+import { computed, onMounted, onUnmounted, ref, watch } from "vue"
 import { useRoute } from "vue-router"
 import { api } from "../api/client"
 import NavBar from "../components/NavBar.vue"
@@ -23,7 +23,8 @@ interface Hit {
 interface SearchResponse {
   items: Hit[]
   source_title?: string
-  ai_status?: "off" | "unconfigured" | "interpret_failed" | "verify_failed" | "no_candidates" | "verified"
+  ai_status?: "off" | "unconfigured" | "interpret_failed" | "verify_failed" | "no_candidates" | "verified" | "local_fallback"
+  search_mode?: "keyword" | "vector"
   intent?: { scene: string; avoid: string } | null
 }
 
@@ -36,6 +37,10 @@ const loading = ref(false)
 const error = ref("")
 const hits = ref<Hit[]>([])
 const useAI = ref(false)
+const recentQueries = ref<string[]>([])
+const historyLimit = 20
+const storageKey = computed(() => auth.user?.id ? `novelhub_discover_${auth.user.id}` : "")
+const keywordSearch = ref(false)
 const aiStatus = ref<SearchResponse["ai_status"]>("off")
 const intent = ref<SearchResponse["intent"]>(null)
 const sourceBookId = computed(() => typeof route.query.book_id === "string" ? route.query.book_id.trim() : "")
@@ -43,6 +48,47 @@ const sourceTitle = ref("")
 const searched = ref(false)
 let latestSearch = 0
 const showCovers = computed(() => auth.user?.settings?.show_covers !== false)
+
+function loadPreferences() {
+  recentQueries.value = []
+  useAI.value = false
+  if (!storageKey.value) return
+  try {
+    useAI.value = localStorage.getItem(storageKey.value + "_ai") === "true"
+    const saved: unknown = JSON.parse(localStorage.getItem(storageKey.value + "_history") || "[]")
+    if (Array.isArray(saved)) {
+      recentQueries.value = saved.filter((s): s is string => typeof s === "string" && !!s.trim()).slice(0, historyLimit)
+    }
+  } catch { /* Search still works when browser storage is unavailable. */ }
+}
+
+function savePreference(suffix: string, value: string) {
+  if (!storageKey.value) return
+  try { localStorage.setItem(storageKey.value + suffix, value) } catch { /* Keep the in-memory value. */ }
+}
+
+function syncPreferences(event: StorageEvent) {
+  if (event.key === storageKey.value + "_history" || event.key === storageKey.value + "_ai" || event.key === null) {
+    loadPreferences()
+  }
+}
+onMounted(() => window.addEventListener("storage", syncPreferences))
+onUnmounted(() => window.removeEventListener("storage", syncPreferences))
+
+function updateHistory(entries: string[]) {
+  recentQueries.value = entries.slice(0, historyLimit)
+  savePreference("_history", JSON.stringify(recentQueries.value))
+}
+
+function toggleAI() {
+  useAI.value = !useAI.value
+  savePreference("_ai", String(useAI.value))
+  if (loading.value) {
+    latestSearch += 1
+    loading.value = false
+    searched.value = false
+  }
+}
 
 async function search(payload: { query?: string; book_id?: string }) {
   const searchId = ++latestSearch
@@ -52,18 +98,20 @@ async function search(payload: { query?: string; book_id?: string }) {
   hits.value = []
   aiStatus.value = "off"
   intent.value = null
+  keywordSearch.value = false
   try {
     const res = await api.post<SearchResponse>("/rag/library/search", {
       query: payload.query || "",
       book_id: payload.book_id || null,
       top_k: 12,
-      use_ai: useAI.value && !!payload.query,
+      use_ai: useAI.value,
     })
     if (searchId === latestSearch) {
       hits.value = Array.isArray(res.items) ? res.items : []
       sourceTitle.value = res.source_title || ""
       aiStatus.value = res.ai_status || "off"
       intent.value = res.intent
+      keywordSearch.value = res.search_mode === "keyword"
     }
   } catch (e) {
     if (searchId === latestSearch) error.value = e instanceof Error ? e.message : i18n.t("discover_failed")
@@ -75,6 +123,7 @@ async function search(payload: { query?: string; book_id?: string }) {
 function runTextSearch() {
   const text = query.value.trim()
   if (!canSearch.value) return
+  if (text) updateHistory([text, ...recentQueries.value.filter(entry => entry !== text)])
   void search({ book_id: sourceBookId.value, query: text })
 }
 
@@ -84,10 +133,11 @@ function scoreLabel(similarity: number): number {
 
 const canSearch = computed(() => !!(sourceBookId.value || query.value.trim()) && !loading.value)
 
-watch(sourceBookId, (bookId) => {
+watch([storageKey, sourceBookId], ([key, bookId], previous) => {
+  if (key !== previous?.[0]) loadPreferences()
   sourceTitle.value = ""
-  query.value = ""
-  if (bookId) {
+  query.value = bookId ? "" : recentQueries.value[0] || ""
+  if (bookId && key) {
     void search({ book_id: bookId })
   } else {
     latestSearch += 1
@@ -122,10 +172,23 @@ watch(sourceBookId, (bookId) => {
           :placeholder="i18n.t('discover_placeholder')"
           class="w-full resize-y rounded-xl border border-border bg-paper px-3 py-3 text-base leading-relaxed dark:border-gray-700 dark:bg-gray-950 sm:text-sm"
         ></textarea>
-        <label class="mt-3 flex items-center gap-2 text-sm">
-          <input v-model="useAI" type="checkbox" :disabled="loading || !query.trim()" />
+        <div v-if="recentQueries.length" class="mt-3">
+          <div class="flex items-center justify-between gap-3 text-sm">
+            <span>{{ i18n.t('discover_history') }}</span>
+            <button type="button" class="text-muted hover:underline dark:text-gray-400" @click="updateHistory([])">{{ i18n.t('discover_history_clear') }}</button>
+          </div>
+          <ul class="mt-1 flex max-h-28 flex-wrap gap-2 overflow-y-auto py-1">
+            <li v-for="entry in recentQueries" :key="entry" class="max-w-full">
+              <button type="button" :title="entry" class="block max-w-full truncate rounded-md border border-border px-2.5 py-1.5 text-sm hover:border-accent dark:border-gray-700" @click="query = entry">{{ entry }}</button>
+            </li>
+          </ul>
+        </div>
+        <button type="button" role="switch" :aria-checked="useAI" class="mt-3 flex min-h-11 items-center gap-2 text-sm" @click="toggleAI">
+          <span aria-hidden="true" class="inline-flex h-6 w-10 shrink-0 items-center rounded-full p-0.5 transition-colors" :class="useAI ? 'bg-accent' : 'bg-gray-400 dark:bg-gray-600'">
+            <span class="h-5 w-5 rounded-full bg-white shadow transition-transform" :class="{ 'translate-x-4': useAI }"></span>
+          </span>
           {{ i18n.t('discover_use_ai') }}
-        </label>
+        </button>
         <div class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2">
           <button
             type="submit"
@@ -145,11 +208,11 @@ watch(sourceBookId, (bookId) => {
         <p><strong>{{ i18n.t('discover_ai_scene') }}</strong> {{ intent.scene }}</p>
         <p v-if="intent.avoid"><strong>{{ i18n.t('discover_ai_avoid') }}</strong> {{ intent.avoid }}</p>
       </div>
-      <p v-if="aiStatus === 'unconfigured' || aiStatus === 'interpret_failed' || aiStatus === 'verify_failed'" role="status" class="mt-4 text-sm text-muted dark:text-gray-400">
+      <p v-if="aiStatus === 'unconfigured' || aiStatus === 'interpret_failed' || aiStatus === 'verify_failed' || aiStatus === 'local_fallback'" role="status" class="mt-4 text-sm text-muted dark:text-gray-400">
         {{ i18n.t(`discover_ai_${aiStatus}`) }}
       </p>
       <p v-if="error" role="alert" class="mt-5 break-words rounded-xl border border-red-200 bg-surface p-4 text-sm text-red-700 dark:border-red-900 dark:bg-gray-900 dark:text-red-300">{{ error }}</p>
-      <p v-else-if="searched && !loading && !hits.length" role="status" class="mt-5 rounded-xl border border-border bg-surface p-4 text-sm text-muted dark:border-gray-800 dark:bg-gray-900 dark:text-gray-400">{{ i18n.t(aiStatus === 'verified' ? 'discover_ai_empty' : 'discover_empty') }}</p>
+      <p v-else-if="searched && !loading && !hits.length" role="status" class="mt-5 rounded-xl border border-border bg-surface p-4 text-sm text-muted dark:border-gray-800 dark:bg-gray-900 dark:text-gray-400">{{ i18n.t(keywordSearch ? 'discover_keyword_empty' : aiStatus === 'verified' ? 'discover_ai_empty' : 'discover_empty') }}</p>
 
       <section v-if="hits.length" class="mt-6" aria-labelledby="discover-results">
         <h2 id="discover-results" class="mb-3 text-lg font-semibold">{{ i18n.t('discover_results', { count: hits.length }) }}</h2>

@@ -12,6 +12,8 @@ from app.services.chapter_samples import sample_passages
 from app.services.ai_client import AIError, LLMClient
 from app.services.rag import RAGService
 from app.services.search_ngrams import query_grams
+from app.services.search import search_service
+from app.services.ai import strip_markup
 
 
 CANDIDATE_BOOKS = 50
@@ -32,20 +34,35 @@ def _blend(primary, secondary, primary_weight):
 
 
 async def _embed(cfg, texts):
-    vectors = await LLMClient(cfg).embed(texts, batch_size=len(texts))
-    if len(vectors) != len(texts) or any(len(v) != book_profiles.EMBEDDING_DIMS for v in vectors):
+    try:
+        vectors = await LLMClient(cfg).embed(texts, batch_size=len(texts))
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise AIError("向量服务返回了无法解析的数据。") from exc
+    if len(vectors) != len(texts) or any(
+        len(v) != book_profiles.EMBEDDING_DIMS or not all(map(math.isfinite, v)) for v in vectors
+    ):
         raise AIError(f"跨书检索需要每段返回一个 {book_profiles.EMBEDDING_DIMS} 维向量。")
     return vectors
 
 
-async def _book_anchor(db, cfg, book):
+async def keyword_search(query, book, user):
+    if book is not None:
+        clues = [*book.tag_names, *book.category_names, strip_markup(book.description or "")[:160], book.title]
+        query = " ".join(s for s in [query, *clues] if s)
+    if not query.strip():
+        return []
+    return await asyncio.to_thread(search_service.discovery_hits, query, user=user,
+                                   exclude_book_id=book.id if book else None, limit=CANDIDATE_BOOKS)
+
+
+async def _book_anchor(db, cfg, book, *, allow_embed):
     profile, excerpts = await book_profiles.seed_profile(
         db, book.id, model=cfg.effective_embedding_model, space=cfg.embedding_space,
     )
     passages = await sample_passages(db, [book.id], cfg.embedding_space, limit=SEED_CHUNKS)
     chapter_vectors = [_unit(p.vector) for p in passages if p.vector]
     chapter_vectors = [v for v in chapter_vectors if v]
-    if not profile and not chapter_vectors and passages:
+    if allow_embed and not profile and not chapter_vectors and passages:
         # Legacy vectors have no model identity. Only the selected book needs
         # fresh embeddings to serve as an anchor when it also lacks a profile.
         chapter_vectors = await _embed(cfg, [p.text for p in passages])
@@ -53,11 +70,11 @@ async def _book_anchor(db, cfg, book):
     return _blend(profile, chapters, 0.7), [p.text for p in passages] + excerpts
 
 
-async def search_anchor(db, cfg, book, query, *, scene=""):
+async def search_anchor(db, cfg, book, query, *, scene="", allow_embed=True):
     """An interpreted scene makes the reader's stated focus the primary signal."""
     anchor, references = [], []
     if book is not None:
-        anchor, references = await _book_anchor(db, cfg, book)
+        anchor, references = await _book_anchor(db, cfg, book, allow_embed=allow_embed)
         if not anchor or not query:
             return anchor, references
     texts = [query, scene] if scene and scene != query else [query]

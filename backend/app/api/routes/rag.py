@@ -295,7 +295,8 @@ class LibrarySearchRequest(BaseModel):
     query: str = Field(default="", description="Standalone scene or optional focus for the source book")
     book_id: str | None = Field(default=None, description="Find books similar to this one")
     top_k: int = Field(default=10, ge=1, le=30)
-    use_ai: bool = False
+    # Older clients omit this field and use embedding search without chat.
+    use_ai: bool | None = None
 
 
 @router.post("/library/build", dependencies=[Depends(require_admin)])
@@ -328,13 +329,6 @@ async def library_search(payload: LibrarySearchRequest,
     if not query and not payload.book_id:
         raise HTTPException(status_code=400, detail="请提供一段情节描述，或指定一本书")
 
-    cfg = await get_ai_config(db)
-    if not cfg.embeddings_supported:
-        raise HTTPException(
-            status_code=503,
-            detail="跨书检索需要向量服务：请在「设置 → AI → 语义检索」配置 Embedding",
-        )
-
     seed = None
     if payload.book_id:
         seed = await db.get(Book, payload.book_id)
@@ -342,9 +336,12 @@ async def library_search(payload: LibrarySearchRequest,
             raise HTTPException(status_code=404, detail="书籍不存在")
         if seed.kind == KIND_COMIC:
             raise HTTPException(status_code=400, detail="漫画没有可供情节匹配的小说正文。")
+    local_text = payload.use_ai is False and bool(query)
+    cfg = None if local_text else await get_ai_config(db)
+    use_keywords = cfg is None or not cfg.embeddings_supported
     intent = None
     ai_status = "off"
-    if payload.use_ai and query:
+    if payload.use_ai and query and not use_keywords:
         if cfg.configured:
             # This read-only session can return its connection while the chat provider runs.
             await db.close()
@@ -355,23 +352,29 @@ async def library_search(payload: LibrarySearchRequest,
                 ai_status = "interpret_failed"
         else:
             ai_status = "unconfigured"
-    try:
-        vector, references = await discovery.search_anchor(db, cfg, seed, query, scene=intent.scene if intent else "")
-    except AIError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    context = {"query": query, "model": cfg.effective_embedding_model, "ai_status": ai_status,
+    if not use_keywords:
+        try:
+            vector, references = await discovery.search_anchor(
+                db, cfg, seed, query, scene=intent.scene if intent else "", allow_embed=payload.use_ai is not False,
+            )
+            use_keywords = not vector
+        except AIError:
+            use_keywords = True
+    if not use_keywords:
+        rows = await book_profiles.similar_books(
+            db, vector, model=cfg.effective_embedding_model, space=cfg.embedding_space, user=user,
+            limit=discovery.CANDIDATE_BOOKS, exclude_book_id=payload.book_id,
+        )
+        if payload.use_ai is False and not rows:
+            use_keywords = True
+    if use_keywords:
+        rows = await discovery.keyword_search(query, seed, user)
+        intent = None
+        ai_status = "off" if payload.use_ai is False else "local_fallback"
+    context = {"query": query, "model": None if use_keywords else cfg.effective_embedding_model,
+               "ai_status": ai_status, "search_mode": "keyword" if use_keywords else "vector",
                "intent": intent.model_dump() if intent else None,
                "source_title": seed.title if seed else None}
-    if not vector:
-        if seed:
-            raise HTTPException(status_code=404, detail="这本书缺少可用画像或章节索引，请先建立其中一种。")
-        return {"items": [], **context}
-
-    rows = await book_profiles.similar_books(
-        db, vector, model=cfg.effective_embedding_model, space=cfg.embedding_space, user=user,
-        limit=discovery.CANDIDATE_BOOKS, exclude_book_id=payload.book_id,
-    )
     best: dict[str, dict[str, Any]] = {}
     for row in rows:
         best.setdefault(row["book_id"], row)
@@ -389,10 +392,11 @@ async def library_search(payload: LibrarySearchRequest,
         .unique()
         .all()
     )
-    by_id = {book.id: book for book in books if ensure_book_visible(user, book)}
-    ranked = await discovery.rerank(
-        db, [row for book_id, row in best.items() if book_id in by_id], cfg, vector, references,
-    )
+    by_id = {book.id: book for book in books if book.id != payload.book_id and book.kind != KIND_COMIC
+             and ensure_book_visible(user, book)}
+    ranked = [row for book_id, row in best.items() if book_id in by_id]
+    if not use_keywords:
+        ranked = await discovery.rerank(db, ranked, cfg, vector, references)
     if intent and ranked:
         await db.close()
         try:
