@@ -16,6 +16,7 @@ in how the Result is consumed: a mocked session accepts any code shape and
 proves nothing.
 """
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -27,7 +28,8 @@ from app.api.routes import rag as rag_routes
 from app.core.database import get_db
 from app.main import app
 from app.models import Book, BookTag, Chapter, ChapterEmbedding, Tag
-from app.services import book_profiles, discovery, rag_jobs
+from app.services import book_profiles, discovery, discovery_ai, rag_jobs
+from app.services.ai_client import AIError, LLMResult
 from app.services.auth import get_current_user, require_admin
 from app.services.rag import RAGService
 
@@ -38,9 +40,11 @@ async def _seed_books(Session, *books) -> None:
         await session.commit()
 
 
-def _patch_library_search(monkeypatch, session_factory, hits, *, vector=None):
+def _patch_library_search(monkeypatch, session_factory, hits, *, vector=None, chat_enabled=False):
     class _Cfg:
         embeddings_supported = True
+        configured = chat_enabled
+        context_chars = 24000
         effective_embedding_model = "bge-m3"
         embedding_space = "test-space"
 
@@ -70,13 +74,13 @@ def _patch_library_search(monkeypatch, session_factory, hits, *, vector=None):
     app.dependency_overrides[get_current_user] = lambda: user
 
 
-async def _post_library_search(book_id: str | None, top_k: int = 12, query: str = ""):
+async def _post_library_search(book_id: str | None, top_k: int = 12, query: str = "", **options):
     try:
         transport = ASGITransport(app=app, raise_app_exceptions=False)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             return await client.post(
                 "/api/rag/library/search",
-                json={"book_id": book_id, "top_k": top_k, "query": query},
+                json={"book_id": book_id, "top_k": top_k, "query": query, **options},
             )
     finally:
         app.dependency_overrides.pop(get_db, None)
@@ -156,6 +160,74 @@ def _axis(index):
     vector = [0.0] * book_profiles.EMBEDDING_DIMS
     vector[index] = 1.0
     return vector
+
+
+@pytest.mark.asyncio
+async def test_ai_focus_finds_evidence_before_top_k(monkeypatch, session_factory):
+    query = "想看被抓的人靠挑拨守卫脱身，别靠武力。"
+    scene = "囚徒离间看守，趁乱逃走"
+    quote = "他故意让两名守卫互相猜疑，趁争吵逃离。"
+    await _seed_books(session_factory, Book(id="seed", title="原书", is_public=True),
+                      Book(id="wrong", title="冲突", is_public=True),
+                      Book(id="right", title="逃脱", is_public=True, description=quote),
+                      Book(id="hidden", title="隔离", hidden=True))
+    _patch_library_search(monkeypatch, session_factory, [
+        {"book_id": "hidden", "similarity": .98, "excerpt": "这段正文不可以发送"},
+        {"book_id": "wrong", "similarity": .95, "excerpt": "两名守卫挑拨囚徒相互争斗。"},
+        {"book_id": "right", "similarity": .70, "excerpt": "狱门打开。"},
+    ], vector=_axis(2), chat_enabled=True)
+    embed = AsyncMock(return_value=[_axis(0), _axis(1)])
+    monkeypatch.setattr(discovery, "_embed", embed)
+    recall = AsyncMock(wraps=book_profiles.similar_books)
+    monkeypatch.setattr(book_profiles, "similar_books", recall)
+    chat = AsyncMock(side_effect=[
+        LLMResult(json.dumps({"scene": scene, "avoid": "依靠武力"})),
+        LLMResult(json.dumps({"matches": [
+            {"id": 77, "quote": quote}, {"id": 1, "quote": quote},
+            {"id": 2, "quote": quote}, {"id": 2, "quote": quote},
+        ]})),
+    ])
+    monkeypatch.setattr(discovery_ai, "LLMClient", lambda cfg: SimpleNamespace(chat=chat))
+    response = await _post_library_search("seed", 1, query, use_ai=True)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["ai_status"] == "verified" and data["intent"]["scene"] == scene
+    assert embed.await_args.args[1] == [query, scene]
+    vector = recall.await_args.args[1]
+    assert vector[1] > vector[2] > 0 and vector[0] > 0
+    verification = json.loads(chat.await_args.args[0][1]["content"])
+    assert verification["request"] == query and verification["intent"]["avoid"] == "依靠武力"
+    assert len(verification["candidates"]) == 2 and "这段正文不可以发送" not in str(verification)
+    assert [(r["book_id"], r["quote"], r["quote_source"]) for r in data["items"]] == [
+        ("right", quote, "description")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat_enabled,replies,status,expected_hits", [
+    (False, [], "unconfigured", 1),
+    (True, [AIError("offline")], "interpret_failed", 1),
+    (True, ["garbled"], "interpret_failed", 1),
+    (True, ['{"scene":"逃脱","avoid":""}', "garbled"], "verify_failed", 1),
+    (True, ['{"scene":"逃脱","avoid":""}', '{"matches":[{"id":1,"quote":"虚构的引文"}]}'], "verify_failed", 1),
+    (True, ['{"scene":"逃脱","avoid":""}', '{"matches":[]}'], "verified", 0),
+])
+async def test_ai_search_distinguishes_no_match_from_failure(
+        monkeypatch, session_factory, chat_enabled, replies, status, expected_hits):
+    await _seed_books(session_factory, Book(id="book", title="书", is_public=True))
+    _patch_library_search(monkeypatch, session_factory, [
+        {"book_id": "book", "similarity": .71, "excerpt": "侦探正在调查案件。"}
+    ], chat_enabled=chat_enabled)
+    chat = AsyncMock(side_effect=[LLMResult(r) if isinstance(r, str) else r for r in replies])
+    monkeypatch.setattr(discovery_ai, "LLMClient", lambda cfg: SimpleNamespace(chat=chat))
+    embed = AsyncMock(side_effect=lambda cfg, texts: [_axis(0) for _ in texts])
+    monkeypatch.setattr(discovery, "_embed", embed)
+    response = await _post_library_search(None, query="如何脱困", use_ai=True)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["ai_status"] == status and len(data["items"]) == expected_hits
+    assert chat.await_count == len(replies)
+    if status in {"unconfigured", "interpret_failed"}:
+        assert embed.await_args.args[1] == ["如何脱困"]
 
 
 @pytest.mark.asyncio

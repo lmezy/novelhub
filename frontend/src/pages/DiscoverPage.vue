@@ -14,8 +14,17 @@ interface Hit {
   is_r18?: boolean
   similarity: number
   excerpt?: string
+  quote?: string
+  quote_source?: "description" | "excerpt"
   chapter_title?: string
   chapter_id?: string
+}
+
+interface SearchResponse {
+  items: Hit[]
+  source_title?: string
+  ai_status?: "off" | "unconfigured" | "interpret_failed" | "verify_failed" | "no_candidates" | "verified"
+  intent?: { scene: string; avoid: string } | null
 }
 
 const i18n = useI18nStore()
@@ -26,6 +35,9 @@ const query = ref("")
 const loading = ref(false)
 const error = ref("")
 const hits = ref<Hit[]>([])
+const useAI = ref(false)
+const aiStatus = ref<SearchResponse["ai_status"]>("off")
+const intent = ref<SearchResponse["intent"]>(null)
 const sourceBookId = computed(() => typeof route.query.book_id === "string" ? route.query.book_id.trim() : "")
 const sourceTitle = ref("")
 const searched = ref(false)
@@ -38,15 +50,20 @@ async function search(payload: { query?: string; book_id?: string }) {
   searched.value = true
   error.value = ""
   hits.value = []
+  aiStatus.value = "off"
+  intent.value = null
   try {
-    const res = await api.post<any>("/rag/library/search", {
+    const res = await api.post<SearchResponse>("/rag/library/search", {
       query: payload.query || "",
       book_id: payload.book_id || null,
       top_k: 12,
+      use_ai: useAI.value && !!payload.query,
     })
     if (searchId === latestSearch) {
       hits.value = Array.isArray(res.items) ? res.items : []
       sourceTitle.value = res.source_title || ""
+      aiStatus.value = res.ai_status || "off"
+      intent.value = res.intent
     }
   } catch (e) {
     if (searchId === latestSearch) error.value = e instanceof Error ? e.message : i18n.t("discover_failed")
@@ -77,6 +94,8 @@ watch(sourceBookId, (bookId) => {
     searched.value = false
     loading.value = false
     hits.value = []
+    aiStatus.value = "off"
+    intent.value = null
     error.value = ""
   }
 }, { immediate: true })
@@ -103,6 +122,10 @@ watch(sourceBookId, (bookId) => {
           :placeholder="i18n.t('discover_placeholder')"
           class="w-full resize-y rounded-xl border border-border bg-paper px-3 py-3 text-base leading-relaxed dark:border-gray-700 dark:bg-gray-950 sm:text-sm"
         ></textarea>
+        <label class="mt-3 flex items-center gap-2 text-sm">
+          <input v-model="useAI" type="checkbox" :disabled="loading || !query.trim()" />
+          {{ i18n.t('discover_use_ai') }}
+        </label>
         <div class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2">
           <button
             type="submit"
@@ -118,8 +141,15 @@ watch(sourceBookId, (bookId) => {
         </div>
       </form>
 
+      <div v-if="intent" class="mt-4 text-sm leading-relaxed">
+        <p><strong>{{ i18n.t('discover_ai_scene') }}</strong> {{ intent.scene }}</p>
+        <p v-if="intent.avoid"><strong>{{ i18n.t('discover_ai_avoid') }}</strong> {{ intent.avoid }}</p>
+      </div>
+      <p v-if="aiStatus === 'unconfigured' || aiStatus === 'interpret_failed' || aiStatus === 'verify_failed'" role="status" class="mt-4 text-sm text-muted dark:text-gray-400">
+        {{ i18n.t(`discover_ai_${aiStatus}`) }}
+      </p>
       <p v-if="error" role="alert" class="mt-5 break-words rounded-xl border border-red-200 bg-surface p-4 text-sm text-red-700 dark:border-red-900 dark:bg-gray-900 dark:text-red-300">{{ error }}</p>
-      <p v-else-if="searched && !loading && !hits.length" role="status" class="mt-5 rounded-xl border border-border bg-surface p-4 text-sm text-muted dark:border-gray-800 dark:bg-gray-900 dark:text-gray-400">{{ i18n.t('discover_empty') }}</p>
+      <p v-else-if="searched && !loading && !hits.length" role="status" class="mt-5 rounded-xl border border-border bg-surface p-4 text-sm text-muted dark:border-gray-800 dark:bg-gray-900 dark:text-gray-400">{{ i18n.t(aiStatus === 'verified' ? 'discover_ai_empty' : 'discover_empty') }}</p>
 
       <section v-if="hits.length" class="mt-6" aria-labelledby="discover-results">
         <h2 id="discover-results" class="mb-3 text-lg font-semibold">{{ i18n.t('discover_results', { count: hits.length }) }}</h2>
@@ -140,10 +170,12 @@ watch(sourceBookId, (bookId) => {
               <div class="min-w-0 flex-1">
                 <h3 class="break-words text-base font-semibold leading-snug">{{ hit.title }}</h3>
                 <p v-if="hit.author" class="mt-1 truncate text-xs text-muted dark:text-gray-400">{{ hit.author }}</p>
-                <p v-if="hit.chapter_id" class="mt-2 truncate text-xs text-muted dark:text-gray-400">{{ hit.chapter_title || i18n.t('discover_chapter_excerpt') }}</p>
-                <p v-if="hit.excerpt" class="mt-2 line-clamp-3 whitespace-pre-line break-words text-sm leading-relaxed text-muted dark:text-gray-400">{{ hit.excerpt }}</p>
+                <p v-if="hit.quote_source === 'description'" class="mt-2 text-xs text-muted dark:text-gray-400">{{ i18n.t('discover_description') }}</p>
+                <p v-else-if="hit.chapter_id" class="mt-2 truncate text-xs text-muted dark:text-gray-400">{{ hit.chapter_title || i18n.t('discover_chapter_excerpt') }}</p>
+                <blockquote v-if="hit.quote" class="mt-2 border-l-2 border-accent pl-2 text-sm leading-relaxed">{{ hit.quote }}</blockquote>
+                <p v-else-if="hit.excerpt" class="mt-2 line-clamp-3 whitespace-pre-line break-words text-sm leading-relaxed text-muted dark:text-gray-400">{{ hit.excerpt }}</p>
                 <div class="mt-3 flex flex-wrap gap-1.5">
-                  <span class="rounded-md bg-accent/10 px-2 py-1 text-xs font-medium tabular-nums text-accent">{{ i18n.t('discover_similarity', { score: scoreLabel(hit.similarity) }) }}</span>
+                  <span v-if="!hit.quote" class="rounded-md bg-accent/10 px-2 py-1 text-xs font-medium tabular-nums text-accent">{{ i18n.t('discover_similarity', { score: scoreLabel(hit.similarity) }) }}</span>
                   <span v-if="hit.is_r18" class="rounded-md bg-red-500/10 px-2 py-1 text-xs text-red-700 dark:text-red-300">R18</span>
                 </div>
               </div>

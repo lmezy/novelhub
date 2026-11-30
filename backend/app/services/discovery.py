@@ -38,11 +38,7 @@ async def _embed(cfg, texts):
     return vectors
 
 
-async def search_anchor(db, cfg, book, query):
-    """Use the selected book as the primary signal, even with an optional scene."""
-    if book is None:
-        return (await _embed(cfg, [query]))[0], [query]
-
+async def _book_anchor(db, cfg, book):
     profile, excerpts = await book_profiles.seed_profile(
         db, book.id, model=cfg.effective_embedding_model, space=cfg.embedding_space,
     )
@@ -54,12 +50,22 @@ async def search_anchor(db, cfg, book, query):
         # fresh embeddings to serve as an anchor when it also lacks a profile.
         chapter_vectors = await _embed(cfg, [p.text for p in passages])
     chapters = [sum(column) for column in zip(*chapter_vectors)]
-    anchor = _blend(profile, chapters, 0.7)
-    references = [p.text for p in passages] + excerpts
-    if anchor and query:
-        anchor = _blend(anchor, (await _embed(cfg, [query]))[0], 0.8)
-        references.append(query)
-    return anchor, references
+    return _blend(profile, chapters, 0.7), [p.text for p in passages] + excerpts
+
+
+async def search_anchor(db, cfg, book, query, *, scene=""):
+    """An interpreted scene makes the reader's stated focus the primary signal."""
+    anchor, references = [], []
+    if book is not None:
+        anchor, references = await _book_anchor(db, cfg, book)
+        if not anchor or not query:
+            return anchor, references
+    texts = [query, scene] if scene and scene != query else [query]
+    vectors = await _embed(cfg, texts)
+    focus = _blend(vectors[1], vectors[0], 0.7) if len(vectors) == 2 else vectors[0]
+    if anchor:
+        focus = _blend(anchor, focus, 0.3 if scene else 0.8)
+    return focus, references + texts
 
 
 def _terms(text):

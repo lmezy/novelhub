@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.models import Book, Chapter, ChapterEmbedding, User
-from app.services import book_profiles, discovery, library_jobs, rag_jobs
+from app.services import book_profiles, discovery, discovery_ai, library_jobs, rag_jobs
 from app.services.ai_client import AIError
 from app.services.ai_config import get_ai_config
 from app.services.auth import get_current_user, require_admin
@@ -295,6 +295,7 @@ class LibrarySearchRequest(BaseModel):
     query: str = Field(default="", description="Standalone scene or optional focus for the source book")
     book_id: str | None = Field(default=None, description="Find books similar to this one")
     top_k: int = Field(default=10, ge=1, le=30)
+    use_ai: bool = False
 
 
 @router.post("/library/build", dependencies=[Depends(require_admin)])
@@ -341,12 +342,26 @@ async def library_search(payload: LibrarySearchRequest,
             raise HTTPException(status_code=404, detail="书籍不存在")
         if seed.kind == KIND_COMIC:
             raise HTTPException(status_code=400, detail="漫画没有可供情节匹配的小说正文。")
+    intent = None
+    ai_status = "off"
+    if payload.use_ai and query:
+        if cfg.configured:
+            # This read-only session can return its connection while the chat provider runs.
+            await db.close()
+            try:
+                intent = await discovery_ai.interpret(cfg, query)
+                ai_status = "no_candidates"
+            except AIError:
+                ai_status = "interpret_failed"
+        else:
+            ai_status = "unconfigured"
     try:
-        vector, references = await discovery.search_anchor(db, cfg, seed, query)
+        vector, references = await discovery.search_anchor(db, cfg, seed, query, scene=intent.scene if intent else "")
     except AIError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    context = {"query": query, "model": cfg.effective_embedding_model,
+    context = {"query": query, "model": cfg.effective_embedding_model, "ai_status": ai_status,
+               "intent": intent.model_dump() if intent else None,
                "source_title": seed.title if seed else None}
     if not vector:
         if seed:
@@ -378,6 +393,13 @@ async def library_search(payload: LibrarySearchRequest,
     ranked = await discovery.rerank(
         db, [row for book_id, row in best.items() if book_id in by_id], cfg, vector, references,
     )
+    if intent and ranked:
+        await db.close()
+        try:
+            ranked = await discovery_ai.verify(cfg, query, intent, ranked, by_id, payload.top_k)
+            context["ai_status"] = "verified"
+        except AIError:
+            context["ai_status"] = "verify_failed"
     items = []
     for row in ranked[:payload.top_k]:
         book_id = row["book_id"]
@@ -390,6 +412,8 @@ async def library_search(payload: LibrarySearchRequest,
             "is_r18": bool(book.is_r18),
             "similarity": row["similarity"],
             "excerpt": row["excerpt"],
+            "quote": row.get("quote"),
+            "quote_source": row.get("quote_source"),
             "chapter_id": row.get("chapter_id"),
             "chapter_title": row.get("chapter_title"),
         })
