@@ -46,8 +46,8 @@ export const api = {
   get<T>(path: string): Promise<T> {
     return request<T>(path)
   },
-  post<T>(path: string, data?: unknown): Promise<T> {
-    return request<T>(path, { method: "POST", body: data ? JSON.stringify(data) : undefined })
+  post<T>(path: string, data?: unknown, signal?: AbortSignal): Promise<T> {
+    return request<T>(path, { method: "POST", body: data ? JSON.stringify(data) : undefined, signal })
   },
   put<T>(path: string, data?: unknown): Promise<T> {
     return request<T>(path, { method: "PUT", body: data ? JSON.stringify(data) : undefined })

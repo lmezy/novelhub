@@ -42,5 +42,10 @@ onUnmounted(() => {
     v-if="notice"
     class="fixed top-4 left-1/2 -translate-x-1/2 z-[100] px-4 py-2 rounded-lg bg-red-600 text-white text-sm shadow-lg"
   >{{ notice }}</p>
-  <router-view />
+  <router-view v-slot="{ Component, route }">
+    <KeepAlive :key="JSON.stringify([auth.user?.id, auth.user?.role, auth.user?.r18_enabled, auth.user?.non_r18_enabled])" :max="4">
+      <component v-if="route.name === 'discover' && auth.user" :is="Component" :key="route.fullPath" />
+    </KeepAlive>
+    <component v-if="route.name !== 'discover'" :is="Component" />
+  </router-view>
 </template>

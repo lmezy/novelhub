@@ -695,7 +695,7 @@ class SearchService(SearchIndexMixin):
 
 
 
-    def discovery_hits(self, query, *, user, exclude_book_id, limit):
+    def discovery_hits(self, query, *, user, exclude_book_id, limit, page=None):
         """Rank local book metadata and matching chapter excerpts without a model call."""
         from app.services.visibility import can_view_all_ages, can_view_r18
 
@@ -703,6 +703,7 @@ class SearchService(SearchIndexMixin):
         visibility = self._combined_filter(can_view_r18(user), can_view_all_ages(user), None,
                                            kind=KIND_NOVEL, owner_clause=owner)
         rows = []
+        has_more = False
         for index, field, book_key in [(self.INDEX_BOOKS, "description", "id"),
                                        (self.INDEX_CHAPTERS, "content", "book_id")]:
             self._ensure_index(index)
@@ -712,9 +713,20 @@ class SearchService(SearchIndexMixin):
             options = {
                 "filter": filters, "limit": limit * 2, "showRankingScore": True,
                 "attributesToRetrieve": ["id", "title", book_key] if book_key != "id" else ["id"],
-                "attributesToCrop": [field], "cropLength": self.SNIPPET_CROP_WORDS,
             }
-            for hit in self.client.index(index).search(query, options)["hits"]:
+            # Chapter cropping dominates the cost on a large body index. Only
+            # fetch chapter snippets once the visible page of books is known.
+            if index == self.INDEX_BOOKS:
+                options.update(attributesToCrop=[field], cropLength=self.SNIPPET_CROP_WORDS)
+            if index == self.INDEX_CHAPTERS:
+                options["distinct"] = "book_id"
+            if page is not None:
+                options.update(limit=limit + 1, offset=page * limit)
+            hits = self.client.index(index).search(query, options)["hits"]
+            if page is not None:
+                has_more |= len(hits) > limit
+                hits = hits[:limit]
+            for hit in hits:
                 if not hit.get(book_key):
                     continue
                 rows.append({
@@ -723,7 +735,13 @@ class SearchService(SearchIndexMixin):
                     "chapter_id": hit["id"] if index == self.INDEX_CHAPTERS else None,
                     "chapter_title": hit.get("title") if index == self.INDEX_CHAPTERS else None,
                 })
-        return sorted(rows, key=lambda row: row["similarity"], reverse=True)
+        rows.sort(key=lambda row: row["similarity"], reverse=True)
+        return (rows, has_more) if page is not None else rows
+
+    def discovery_excerpts(self, query, chapter_books):
+        docs = self._hydrate_around(self.INDEX_CHAPTERS, list(chapter_books), query, "content")
+        return {chapter_id: self._cropped_content(doc) for chapter_id, doc in docs.items()
+                if chapter_books.get(chapter_id) == doc.get("book_id")}
 
     def search_books(
 

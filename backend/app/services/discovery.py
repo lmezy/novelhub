@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import math
 import re
-from collections import Counter, defaultdict
+import secrets
+import time
+from collections import Counter, OrderedDict, defaultdict
 
 from app.services import book_profiles
 from app.services.chapter_samples import sample_passages
@@ -19,6 +21,26 @@ from app.services.ai import strip_markup
 CANDIDATE_BOOKS = 50
 CHUNKS_PER_CANDIDATE = 16
 SEED_CHUNKS = 4
+EMBED_TIMEOUT = 12.0
+
+# Only the query representation is reused on subsequent pages. Visibility and
+# candidate metadata are read again on every request. An evicted token is a miss.
+_anchors = OrderedDict()
+
+
+def save_anchor(key, data):
+    token = secrets.token_urlsafe(18)
+    _anchors[token] = (time.monotonic() + 900, key, data)
+    if len(_anchors) > 64:
+        _anchors.popitem(last=False)
+    return token
+
+
+def read_anchor(token, key):
+    entry = _anchors.get(token)
+    if entry and entry[0] > time.monotonic() and entry[1] == key:
+        return entry[2]
+    return None
 
 
 def _unit(vector):
@@ -35,7 +57,13 @@ def _blend(primary, secondary, primary_weight):
 
 async def _embed(cfg, texts):
     try:
-        vectors = await LLMClient(cfg).embed(texts, batch_size=len(texts))
+        # Index jobs can retry for minutes. A reader already has a local search fallback.
+        vectors = await asyncio.wait_for(
+            LLMClient(cfg).embed(texts, batch_size=len(texts), retries=0),
+            timeout=min(cfg.timeout, EMBED_TIMEOUT),
+        )
+    except TimeoutError as exc:
+        raise AIError("找相似的向量请求超时。") from exc
     except (ValueError, AttributeError, TypeError) as exc:
         raise AIError("向量服务返回了无法解析的数据。") from exc
     if len(vectors) != len(texts) or any(
@@ -45,10 +73,14 @@ async def _embed(cfg, texts):
     return vectors
 
 
-async def keyword_search(query, book, user):
+def keyword_query(query, book):
     if book is not None:
         clues = [*book.tag_names, *book.category_names, strip_markup(book.description or "")[:160], book.title]
         query = " ".join(s for s in [query, *clues] if s)
+    return query
+
+
+async def keyword_search(query, book, user):
     if not query.strip():
         return []
     return await asyncio.to_thread(search_service.discovery_hits, query, user=user,

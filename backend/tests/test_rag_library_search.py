@@ -16,6 +16,7 @@ in how the Result is consumed: a mocked session accepts any code shape and
 proves nothing.
 """
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -45,6 +46,7 @@ def _patch_library_search(monkeypatch, session_factory, hits, *, vector=None, ch
         embeddings_supported = True
         configured = chat_enabled
         context_chars = 24000
+        timeout = 120
         effective_embedding_model = "bge-m3"
         embedding_space = "test-space"
 
@@ -55,9 +57,9 @@ def _patch_library_search(monkeypatch, session_factory, hits, *, vector=None, ch
         assert model == "bge-m3"
         return (vector if vector is not None else [0.01] * 1024), []
 
-    async def _fake_similar(db, vector, *, model, space, user, limit=20, exclude_book_id=None):
+    async def _fake_similar(db, vector, *, model, space, user, limit=20, exclude_book_id=None, seen=(), exhaustive=False):
         assert model == "bge-m3"
-        return [row for row in hits if row["book_id"] != exclude_book_id]
+        return [row for row in hits if row["book_id"] != exclude_book_id and row["book_id"] not in seen]
 
     async def _override_db():
         async with session_factory() as session:
@@ -163,6 +165,61 @@ def _axis(index):
 
 
 @pytest.mark.asyncio
+async def test_fulltext_pages_group_chapters_before_limit_and_continue_past_100(monkeypatch, session_factory):
+    docs = [dict(id=f"c{i}", book_id=f"b{i}", title=f"章{i}", _rankingScore=.8) for i in range(131)]
+    await _seed_books(session_factory, *(Book(id=h["book_id"], title=h["title"]) for h in docs))
+    local = discovery.search_service
+    monkeypatch.setattr(local, "_ensure_index", lambda name: None)
+    def index(name):
+        def search(q, options):
+            if name == local.INDEX_BOOKS:
+                return {"hits": []}
+            assert options["distinct"] == "book_id"
+            start = options["offset"]
+            return {"hits": docs[start:start + options["limit"]]}
+        return SimpleNamespace(search=search)
+    monkeypatch.setattr(local.client, "index", index)
+    monkeypatch.setattr(local, "discovery_excerpts", lambda q, books: {c: q for c in books})
+    seen = set()
+    for page in range(6):
+        _patch_library_search(monkeypatch, session_factory, [])
+        response = await _post_library_search(None, 24, "雪", page=page, keyword_only=True)
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["has_more"] == (page < 5)
+        books = {item["book_id"] for item in data["items"]}
+        assert not books & seen
+        seen.update(books)
+    assert len(seen) == len(docs)
+
+
+@pytest.mark.asyncio
+async def test_more_profiles_reuses_anchor_keeps_unverified_candidates(monkeypatch, session_factory):
+    books = [Book(id=f"b{i}", title=str(i)) for i in range(53)]
+    await _seed_books(session_factory, *books)
+    rows = [dict(book_id=b.id, excerpt=b.title, similarity=.8) for b in books]
+    intent = discovery_ai.SearchIntent(scene="雪山", avoid="")
+    interpret = AsyncMock(return_value=intent)
+    embed = AsyncMock(return_value=[_axis(0), _axis(1)])
+    monkeypatch.setattr(discovery, "_embed", embed)
+    monkeypatch.setattr(discovery_ai, "interpret", interpret)
+    monkeypatch.setattr(discovery_ai, "verify", AsyncMock(return_value=[]))
+    token, seen = None, []
+    for page in range(3):
+        _patch_library_search(monkeypatch, session_factory, rows, chat_enabled=True)
+        response = await _post_library_search(None, 24, "暴雪", page=page, use_ai=True, seen_books=seen, anchor_token=token)
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["has_more"] == (page < 2)
+        assert data["ai_status"] == "verified" and all(not row["quote"] for row in data["items"])
+        token = data["anchor_token"]
+        seen.extend(row["book_id"] for row in data["items"])
+    assert len(seen) == len(set(seen)) == 53
+    embed.assert_awaited_once()
+    interpret.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_ai_focus_finds_evidence_before_top_k(monkeypatch, session_factory):
     query = "想看被抓的人靠挑拨守卫脱身，别靠武力。"
     scene = "囚徒离间看守，趁乱逃走"
@@ -249,9 +306,10 @@ async def test_keyword_search_survives_unavailable_providers(monkeypatch, sessio
     monkeypatch.setattr(local, "_ensure_index", lambda name: None)
     monkeypatch.setattr(local.client, "index", index)
     metadata = [{"id": key, "_rankingScore": .7} for key in ("hidden", "comic", "book")]
-    chapter = {"id": "c1", "book_id": "book", "title": "风雪", "_rankingScore": .9,
-               "_formatted": {"content": "暴雪封住了孤岛"}}
-    index.return_value.search.side_effect = [{"hits": metadata}, {"hits": [chapter]}]
+    chapter = {"id": "c1", "book_id": "book", "title": "风雪", "_rankingScore": .9}
+    hits = [dict(chapter, id="hidden-chapter", book_id="hidden"), chapter]
+    cropped = dict(chapter, _formatted={"content": "暴雪封住了孤岛"})
+    index.return_value.search.side_effect = [{"hits": metadata}, {"hits": hits}, {"hits": [cropped]}]
     response = await _post_library_search("seed" if with_seed else None, query="暴雪", use_ai=use_ai)
     assert response.status_code == 200, response.text
     data = response.json()
@@ -261,10 +319,46 @@ async def test_keyword_search_survives_unavailable_providers(monkeypatch, sessio
     assert embed.await_count == int(use_ai and supported)
     if not use_ai:
         config.assert_not_awaited()
-    text, options = index.return_value.search.call_args.args
+    _, recall, hydrate = index.return_value.search.call_args_list
+    text, options = recall.args
+    assert "attributesToCrop" not in options
+    assert hydrate.args[1]["filter"] == 'id IN ["c1"]'
+    assert "excerpts;dur=" in response.headers["server-timing"]
     assert text.startswith("暴雪") and ("运送药品" in text) == with_seed
     assert "is_r18 = false" in options["filter"][0]
     assert ('book_id != "seed"' in options["filter"]) == with_seed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["interpret", "embed", "verify"])
+async def test_slow_discovery_provider_falls_back(monkeypatch, session_factory, stage):
+    _patch_library_search(monkeypatch, session_factory, [
+        {"book_id": "book", "similarity": .8, "excerpt": "绕道过桥"}
+    ], chat_enabled=True)
+    await _seed_books(session_factory, Book(id="book", title="书", is_public=True))
+    never = asyncio.Event()
+    async def chat(messages, **kwargs):
+        if stage == "interpret" or (stage == "verify" and "candidates" in messages[-1]["content"]):
+            await never.wait()
+        return LLMResult('{"scene":"过桥","avoid":""}')
+
+    async def embed(texts, *, batch_size, retries):
+        assert retries == 0
+        if stage == "embed":
+            await never.wait()
+        return [_axis(0) for _ in texts]
+
+    client = SimpleNamespace(chat=chat, embed=embed)
+    monkeypatch.setattr(discovery_ai, "LLMClient", lambda cfg: client)
+    monkeypatch.setattr(discovery, "LLMClient", lambda cfg: client)
+    monkeypatch.setattr(discovery_ai, "INTERPRET_TIMEOUT", .02)
+    monkeypatch.setattr(discovery_ai, "VERIFY_TIMEOUT", .02)
+    monkeypatch.setattr(discovery, "EMBED_TIMEOUT", .02)
+    monkeypatch.setattr(discovery, "keyword_search", AsyncMock(return_value=[]))
+    response = await asyncio.wait_for(_post_library_search(None, query="过桥", use_ai=True), timeout=2)
+    assert response.status_code == 200, response.text
+    expected = {"interpret": "interpret_failed", "embed": "local_fallback", "verify": "verify_failed"}
+    assert response.json()["ai_status"] == expected[stage]
 
 
 @pytest.mark.asyncio

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import exists, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,6 +19,7 @@ from app.services.ai_config import get_ai_config
 from app.services.auth import get_current_user, require_admin
 from app.services.book_kind import KIND_COMIC
 from app.services.rag import RAGService
+from app.services.search import search_service
 from app.services.visibility import ensure_book_visible
 
 
@@ -297,6 +299,10 @@ class LibrarySearchRequest(BaseModel):
     top_k: int = Field(default=10, ge=1, le=30)
     # Older clients omit this field and use embedding search without chat.
     use_ai: bool | None = None
+    page: int | None = Field(default=None, ge=0, description="Zero-based keyword page. Enables progressive results.")
+    keyword_only: bool = False
+    seen_books: list[str] = Field(default_factory=list)
+    anchor_token: str | None = Field(default=None, max_length=64)
 
 
 @router.post("/library/build", dependencies=[Depends(require_admin)])
@@ -320,8 +326,16 @@ async def library_cancel():
     return library_jobs.cancel()
 
 
+async def _timed_search(response, stage, operation):
+    start = time.perf_counter()
+    try:
+        return await operation
+    finally:
+        response.headers.append("Server-Timing", f"{stage};dur={(time.perf_counter() - start) * 1000:.1f}")
+
+
 @router.post("/library/search")
-async def library_search(payload: LibrarySearchRequest,
+async def library_search(payload: LibrarySearchRequest, response: Response,
                          user: User = Depends(get_current_user),
                          db: AsyncSession = Depends(get_db)):
     """Find books whose story resembles a scene, or that book."""
@@ -336,50 +350,73 @@ async def library_search(payload: LibrarySearchRequest,
             raise HTTPException(status_code=404, detail="书籍不存在")
         if seed.kind == KIND_COMIC:
             raise HTTPException(status_code=400, detail="漫画没有可供情节匹配的小说正文。")
-    local_text = payload.use_ai is False and bool(query)
+    paged = payload.page is not None
+    local_text = payload.keyword_only or (payload.use_ai is False and bool(query))
     cfg = None if local_text else await get_ai_config(db)
     use_keywords = cfg is None or not cfg.embeddings_supported
     intent = None
     ai_status = "off"
-    if payload.use_ai and query and not use_keywords:
+    anchor_key = None
+    if paged and not use_keywords:
+        anchor_key = (user.id, payload.book_id, query, payload.use_ai, cfg.embedding_space, cfg.configured)
+    token = payload.anchor_token
+    cached = discovery.read_anchor(token, anchor_key) if paged and token and anchor_key else None
+    if cached:
+        vector, references, intent, ai_status = cached
+    if not cached and payload.use_ai and query and not use_keywords:
         if cfg.configured:
             # This read-only session can return its connection while the chat provider runs.
             await db.close()
             try:
-                intent = await discovery_ai.interpret(cfg, query)
+                intent = await _timed_search(response, "interpret", discovery_ai.interpret(cfg, query))
                 ai_status = "no_candidates"
             except AIError:
                 ai_status = "interpret_failed"
         else:
             ai_status = "unconfigured"
-    if not use_keywords:
+    if not cached and not use_keywords:
         try:
-            vector, references = await discovery.search_anchor(
+            vector, references = await _timed_search(response, "anchor", discovery.search_anchor(
                 db, cfg, seed, query, scene=intent.scene if intent else "", allow_embed=payload.use_ai is not False,
-            )
+            ))
             use_keywords = not vector
+            if paged and vector:
+                token = discovery.save_anchor(anchor_key, (vector, references, intent, ai_status))
         except AIError:
             use_keywords = True
+    has_more = False
     if not use_keywords:
-        rows = await book_profiles.similar_books(
+        rows = await _timed_search(response, "profiles", book_profiles.similar_books(
             db, vector, model=cfg.effective_embedding_model, space=cfg.embedding_space, user=user,
-            limit=discovery.CANDIDATE_BOOKS, exclude_book_id=payload.book_id,
-        )
-        if payload.use_ai is False and not rows:
+            limit=payload.top_k + 1 if paged else discovery.CANDIDATE_BOOKS, exclude_book_id=payload.book_id,
+            **({"seen": payload.seen_books, "exhaustive": True} if paged else {}),
+        ))
+        if payload.use_ai is False and not rows and not payload.seen_books:
             use_keywords = True
     if use_keywords:
-        rows = await discovery.keyword_search(query, seed, user)
+        keywords = discovery.keyword_query(query, seed)
+        if paged and keywords.strip():
+            rows, has_more = await _timed_search(response, "keywords", asyncio.to_thread(
+                search_service.discovery_hits, keywords, user=user, exclude_book_id=payload.book_id,
+                limit=payload.top_k, page=payload.page,
+            ))
+        else:
+            rows = await _timed_search(response, "keywords", discovery.keyword_search(keywords, seed, user))
         intent = None
         ai_status = "off" if payload.use_ai is False else "local_fallback"
     context = {"query": query, "model": None if use_keywords else cfg.effective_embedding_model,
                "ai_status": ai_status, "search_mode": "keyword" if use_keywords else "vector",
                "intent": intent.model_dump() if intent else None,
-               "source_title": seed.title if seed else None}
+               "source_title": seed.title if seed else None,
+               "has_more": has_more, "anchor_token": token if paged and not use_keywords else None}
     best: dict[str, dict[str, Any]] = {}
     for row in rows:
         best.setdefault(row["book_id"], row)
-        if len(best) == discovery.CANDIDATE_BOOKS:
+        if not paged and len(best) == discovery.CANDIDATE_BOOKS:
             break
+    if paged and not use_keywords and len(best) > payload.top_k:
+        context["has_more"] = True
+        best = dict(list(best.items())[:payload.top_k])
     if not best:
         return {"items": [], **context}
 
@@ -395,17 +432,35 @@ async def library_search(payload: LibrarySearchRequest,
     by_id = {book.id: book for book in books if book.id != payload.book_id and book.kind != KIND_COMIC
              and ensure_book_visible(user, book)}
     ranked = [row for book_id, row in best.items() if book_id in by_id]
-    if not use_keywords:
-        ranked = await discovery.rerank(db, ranked, cfg, vector, references)
+    if use_keywords:
+        if not paged:
+            ranked = ranked[:payload.top_k]
+        chapter_books = {row["chapter_id"]: row["book_id"] for row in ranked if row.get("chapter_id")}
+        if chapter_books:
+            excerpts = await _timed_search(response, "excerpts", asyncio.to_thread(
+                search_service.discovery_excerpts, keywords, chapter_books,
+            ))
+            for row in ranked:
+                if row.get("chapter_id") in excerpts:
+                    row["excerpt"] = excerpts[row["chapter_id"]]
+    else:
+        ranked = await _timed_search(response, "rerank", discovery.rerank(db, ranked, cfg, vector, references))
     if intent and ranked:
         await db.close()
         try:
-            ranked = await discovery_ai.verify(cfg, query, intent, ranked, by_id, payload.top_k)
+            verified = await _timed_search(response, "verify", discovery_ai.verify(cfg, query, intent, ranked, by_id, payload.top_k))
+            if paged:
+                verified_ids = {row["book_id"] for row in verified}
+                ranked = verified + [row for row in ranked if row["book_id"] not in verified_ids]
+            else:
+                ranked = verified
             context["ai_status"] = "verified"
         except AIError:
             context["ai_status"] = "verify_failed"
     items = []
-    for row in ranked[:payload.top_k]:
+    if not paged:
+        ranked = ranked[:payload.top_k]
+    for row in ranked:
         book_id = row["book_id"]
         book = by_id[book_id]
         items.append({

@@ -17,6 +17,7 @@ const router = createRouter({
     {
       path: "/discover",
       name: "discover",
+      props: route => ({ bookId: typeof route.query.book_id === "string" ? route.query.book_id.trim() : "" }),
       component: () => import("../pages/DiscoverPage.vue"),
     },
     {

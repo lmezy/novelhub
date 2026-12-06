@@ -242,7 +242,8 @@ async def insert_profiles(db: Any, book_id: str, texts: Sequence[str],
 
 
 async def similar_books(db: Any, vector: Sequence[float], *, model: str, space: str, user: Any, limit: int = 20,
-                        exclude_book_id: str | None = None) -> list[dict[str, Any]]:
+                        exclude_book_id: str | None = None, seen: Sequence[str] = (),
+                        exhaustive: bool = False) -> list[dict[str, Any]]:
     """Nearest profile segments across the whole library, best first.
 
     Returns individual segments; the caller groups by book (a book can match
@@ -262,9 +263,17 @@ async def similar_books(db: Any, vector: Sequence[float], *, model: str, space: 
     )
     if exclude_book_id:
         query = query.where(BookProfile.book_id != exclude_book_id)
-    query = apply_book_visibility(query, user).order_by(distance).limit(limit * PROFILE_SEGMENTS)
+    params = {"query": vector_literal(vector)}
+    if seen:
+        query = query.where(text("book_profiles.book_id != ALL(CAST(:seen AS varchar[]))"))
+        params["seen"] = list(seen)
+    query = apply_book_visibility(query, user).limit(limit * PROFILE_SEGMENTS)
     await db.execute(text("SET LOCAL hnsw.iterative_scan = strict_order"))
-    rows = (await db.execute(query, {"query": vector_literal(vector)})).all()
+    rows = (await db.execute(query.order_by(distance), params)).all()
+    if exhaustive and len({r.book_id for r in rows}) < limit:
+        # Filtering out earlier pages can exhaust the ANN scan budget before
+        # the visible library. Use exact distance before declaring the end.
+        rows = (await db.execute(query.order_by(distance + 0.0, BookProfile.book_id, BookProfile.segment), params)).all()
     results = []
     for book_id, segment, excerpt, model, distance_value in rows:
         results.append({
