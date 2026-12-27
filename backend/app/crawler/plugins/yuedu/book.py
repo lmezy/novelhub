@@ -14,6 +14,7 @@ from app.crawler.base import RemoteChapter
 from app.crawler.plugins.yuedu.common import logger
 from app.crawler.plugins.yuedu.errors import is_transient_transport_error
 from app.crawler.plugins.yuedu.page_kind import PageKindMixin
+from app.crawler.plugins.yuedu.post import article_chapters, read_article, use_article_body
 from app.crawler.plugins.yuedu.selectors import TOC_LINK_PATH_RE
 from app.crawler.plugins.yuedu.selectors import TOC_LINK_TEXTS
 from bs4 import BeautifulSoup
@@ -252,10 +253,19 @@ class BookMixin:
         raw_rule_author = str(info.get("author") or "").strip()
         rule_author = self._clean_author(str(info.get("author") or "").strip())
         generic_author = self._clean_author(str(generic.get("author") or "").strip())
-        labelled_author = self._clean_author(
-            self._extract_labelled_author(BeautifulSoup(html, "lxml"))
-        )
-        if labelled_author and not self._looks_like_invalid_author(labelled_author):
+        soup = BeautifulSoup(html, "lxml")
+        article = None
+        # Some self-post rules search for a common character in the entire
+        # HTML and slice from there. A multi-heading name confirms that the
+        # rule is not scoped to the article. Leave precise rules untouched.
+        if (len(toc) == 1 and "\n" in str(info.get("name") or "")
+                and str(toc[0].get("chapterUrl") or "").rstrip("/") == identity_url.rstrip("/")):
+            article = read_article(soup, str(info["name"]), url)
+        labelled_author = "" if article else self._clean_author(self._extract_labelled_author(soup))
+        if article:
+            info["name"] = article.title
+            info["author"] = rule_author if rule_author and not self._looks_like_invalid_author(rule_author) else article.author
+        elif labelled_author and not self._looks_like_invalid_author(labelled_author):
             info["author"] = labelled_author
         elif not rule_author or self._looks_like_invalid_author(rule_author):
             info["author"] = generic_author or rule_author
@@ -350,11 +360,9 @@ class BookMixin:
             ))
 
         if not chapters and self_chapter_title:
-            self_title = (
-                self_chapter_title
-                if self_chapter_title not in ("", "Chapter 1")
-                else book_title
-            )
+            self_title = self_chapter_title
+            if article or self_title == "Chapter 1":
+                self_title = book_title
             # A post can be the index of a whole work ("…1-23"): its own body
             # links to every other instalment, while ``ruleToc`` only ever saw
             # the thread title.  Keeping this page as the book's *only* chapter
@@ -411,6 +419,8 @@ class BookMixin:
                 chapter_number=1,
             )]
         chapters = self._dedupe_chapters(chapters, identity_url)
+        if article and self_chapter_title and len(chapters) == 1 and use_article_body(self.config.get("ruleContent")):
+            chapters = article_chapters(article, url, book_title)
         if not chapters:
             # The page loaded but gave us nothing to read: remember what the
             # site actually answered so the sync error can say why.
@@ -554,6 +564,7 @@ class BookMixin:
                 title=chapter.title,
                 url=chapter.url,
                 chapter_number=chapter.chapter_number,
+                inline_content=chapter.inline_content,
                 next_url=(
                     chapters[index + 1].url
                     if index + 1 < len(chapters)

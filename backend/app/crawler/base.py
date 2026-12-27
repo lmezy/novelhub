@@ -10,6 +10,8 @@ class RemoteChapter:
     chapter_number: int
     next_url: str | None = None
     previous_url: str | None = None
+    # Several chapters can share a single already fetched article.
+    inline_content: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)

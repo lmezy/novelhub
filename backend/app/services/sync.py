@@ -645,7 +645,12 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         if not is_new:
             if book.author_id and book.author_id != author_id:
                 previous_author = await self._book_author_name(book.author_id)
-                if author_name == "Unknown":
+                if author_name == "Unknown" and not (
+                    isinstance(getattr(remote_book.chapters[0], "inline_content", None), str)
+                    and await self.db.scalar(select(Chapter.id).where(
+                        Chapter.book_id == book.id, Chapter.title.contains("\n"),
+                    ).limit(1))
+                ):
                     author_name = previous_author
                     author_id = book.author_id
             book.title = book_title
@@ -1332,7 +1337,8 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
             if ch.chapter_number is not None
         }
 
-        remote_ids = {str(remote.source_chapter_id or "") for remote in remote_chapters}
+        remote_by_id = {str(remote.source_chapter_id or ""): remote for remote in remote_chapters}
+        remote_ids = set(remote_by_id)
         upgraded = False
         for remote_chapter in remote_chapters:
             source_id = str(remote_chapter.source_chapter_id or "")
@@ -1399,11 +1405,17 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                 if not refetch_content:
                     reason = self._stale_chapter_reason(chapter, book_has_prose=book_has_prose,
                                                         synopsis_catalog=synopsis_catalog, book_title=book_title)
+                # Reparse legacy whole-page dumps even when they are long
+                # enough to pass the normal text health check. Refresh the
+                # existing row to retain bookmarks, progress and the prior file.
+                inline = getattr(remote_by_id[source_id], "inline_content", None)
+                if isinstance(inline, str) and "\n" in (chapter.title or ""):
+                    reason = "page-chrome"
                 if refetch_content or reason or source_id in changed_urls or self._is_truncated_gallery(chapter, gallery_size):
                     ready_ids.discard(source_id)
                     if refresh_rows is not None:
                         refresh_rows[source_id] = chapter.id
-                    if reason in ("foreign", "image-only", "synopsis") and repair_ids is not None:
+                    if reason in ("foreign", "image-only", "synopsis", "page-chrome") and repair_ids is not None:
                         repair_ids.add(source_id)
             elif (
                 self._looks_like_junk_chapter(chapter, remote_hosts)
@@ -1802,6 +1814,9 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         remote_chapter = self._match_remote_chapter(chapter, remote_book.chapters)
         if remote_chapter is None:
             raise ValueError("Chapter not found in source TOC")
+        if (len(remote_book.chapters) > 1 and "\n" in (chapter.title or "")
+                and isinstance(getattr(remote_chapter, "inline_content", None), str)):
+            raise ValueError("这篇文章包含多个章节，请在书籍详情中重新同步整本书，以更新目录和全部正文。")
 
         content = await self._fetch_chapter_with_retry(plugin, remote_chapter)
         content = await self._process_content_images(

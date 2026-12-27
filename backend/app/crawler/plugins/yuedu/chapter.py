@@ -56,6 +56,14 @@ class ChapterMixin:
         if not self.engine:
             raise RuntimeError("YueduPlugin not configured")
 
+        if isinstance(getattr(chapter, "inline_content", None), str):
+            content = chapter.inline_content.strip()
+            if not content or self._content_is_chapter_chrome(content):
+                raise ValueError("文章没有可用正文")
+            if self._content_is_blocked(content):
+                raise self._blocked_page_error(chapter.url)
+            return content
+
         # A plugin can fetch several chapters concurrently. The shared engine
         # stores page-scoped variables (baseUrl/bookUrl), so sharing it here
         # lets one in-flight request overwrite another chapter's context.
