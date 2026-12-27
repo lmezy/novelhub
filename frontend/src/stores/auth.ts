@@ -87,15 +87,27 @@ export const useAuthStore = defineStore("auth", () => {
     return res
   }
 
-  async function fetchMe(): Promise<boolean> {
+  const connectionFailed = ref(false)
+  let checking: Promise<boolean> | null = null
+  function fetchMe(): Promise<boolean> {
+    if (!checking) checking = verifySession().finally(() => { checking = null })
+    return checking
+  }
+
+  async function verifySession(): Promise<boolean> {
     if (!token.value) return false
     try {
-      user.value = await api.get<User>("/auth/me")
+      const session = token.value
+      const profile = await api.get<User>("/auth/me")
+      if (session !== token.value) return false
+      connectionFailed.value = false
+      user.value = profile
       applyUserSettings(user.value)
       emitAuthenticated()
       return true
     } catch {
-      logout()
+      if (localStorage.getItem("novelhub_token")) connectionFailed.value = true
+      else logout()
       return false
     }
   }
@@ -108,10 +120,11 @@ export const useAuthStore = defineStore("auth", () => {
   }
 
   function logout() {
+    connectionFailed.value = false
     token.value = null
     user.value = null
     localStorage.removeItem("novelhub_token")
   }
 
-  return { user, token, isDark, isAuthenticated, isAdmin, isSuperAdmin, toggleDark, setDark, login, register, fetchMe, updateVisibility, logout }
+  return { connectionFailed, user, token, isDark, isAuthenticated, isAdmin, isSuperAdmin, toggleDark, setDark, login, register, fetchMe, updateVisibility, logout }
 })

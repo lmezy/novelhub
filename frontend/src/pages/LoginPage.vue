@@ -72,7 +72,10 @@ async function submit() {
     } else {
       await auth.login(username.value, password.value)
     }
-    router.push("/")
+    const redirect = route.query.redirect
+    const target = typeof redirect === "string" && /^\/(?!\/)/.test(redirect) && !redirect.includes("\\")
+      ? router.resolve(redirect) : null
+    await router.replace(target?.name && target.name !== "login" ? target.fullPath : "/")
   } catch (e) {
     error.value = e instanceof Error ? e.message : i18n.t('login_failed')
   } finally {

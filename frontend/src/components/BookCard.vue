@@ -6,6 +6,7 @@ import BookCover from "./BookCover.vue"
 defineProps<{
   book: Book
   showCover: boolean
+  favoriteBusy?: boolean
   sourceName?: string
   selectable?: boolean
   selected?: boolean
@@ -25,7 +26,7 @@ const i18n = useI18nStore()
     class="group relative flex min-w-0 flex-col rounded-2xl border bg-surface p-2.5 transition-colors hover:border-accent/50 dark:bg-gray-900 sm:p-3"
     :class="selected ? 'border-accent ring-1 ring-accent/35' : 'border-border dark:border-gray-800'"
   >
-    <BookCover v-if="showCover" :src="book.cover" class="mb-3 aspect-[5/7] w-full rounded-xl" />
+    <BookCover v-if="showCover" :src="book.cover" :title="book.title" :author="i18n.authorLabel(book.author_name)" class="mb-3 aspect-[5/7] w-full rounded-xl" />
     <button
       v-if="selectable"
       type="button"
@@ -40,11 +41,13 @@ const i18n = useI18nStore()
     <button
       type="button"
       @click="emit('favorite', book)"
+      :disabled="favoriteBusy"
+      :aria-busy="favoriteBusy"
       class="absolute right-3 top-3 z-10 grid h-9 w-9 place-items-center rounded-full border border-border bg-surface/95 text-lg leading-none shadow-sm dark:border-gray-700 dark:bg-gray-900"
       :class="book.is_favorite ? 'text-amber-700 dark:text-amber-300' : 'text-muted hover:text-accent dark:text-gray-300'"
       :aria-label="book.is_favorite ? i18n.t('books_favorite_on') : i18n.t('books_favorite_off')"
       :title="book.is_favorite ? i18n.t('books_favorite_on') : i18n.t('books_favorite_off')"
-    ><span aria-hidden="true">{{ book.is_favorite ? '★' : '☆' }}</span></button>
+    ><span aria-hidden="true">{{ favoriteBusy ? '…' : book.is_favorite ? '★' : '☆' }}</span></button>
 
     <h3 class="text-sm font-semibold leading-snug text-ink dark:text-gray-100 sm:text-[15px]" :class="{ 'pr-9': !showCover, 'pl-10': !showCover && selectable }">
       <router-link
@@ -53,12 +56,13 @@ const i18n = useI18nStore()
       >{{ book.title }}</router-link>
     </h3>
     <button
-      v-if="book.author_name"
+      v-if="book.author_name && book.author_name !== 'Unknown'"
       type="button"
       @click="emit('search', 'author', book.author_name)"
       class="relative z-10 mt-1 max-w-full self-start truncate text-left text-xs text-muted hover:text-accent dark:text-gray-400 dark:hover:text-emerald-300"
       :title="i18n.t('book_author_search')"
     >{{ book.author_name }}</button>
+    <span v-else class="block text-xs text-muted dark:text-gray-400">{{ i18n.t('admin_unknown_author') }}</span>
     <div
       v-if="book.kind === 'comic' || book.category_names?.length"
       class="mt-2 flex flex-wrap gap-1"
@@ -79,7 +83,7 @@ const i18n = useI18nStore()
       {{ book.description }}
     </p>
     <div class="mt-auto flex min-w-0 items-center gap-2 pt-3 text-[11px] text-muted dark:text-gray-400">
-      <span v-if="book.status">{{ book.status === 'completed' ? i18n.t('home_completed') : i18n.t('home_ongoing') }}</span>
+      <span v-if="book.status">{{ i18n.bookStatus(book.status) }}</span>
       <span v-if="sourceName" class="ml-auto min-w-0 truncate" :title="sourceName">{{ sourceName }}</span>
     </div>
   </article>

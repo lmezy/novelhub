@@ -24,3 +24,13 @@ class ReadingProgressOut(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class RecentReadOut(ReadingProgressOut):
+    book_title: str
+    author_name: str | None = None
+    cover: str | None = None
+    chapter_title: str | None = None
+    chapter_number: int | None = None
+    chapter_hash: str | None = None
+    latest_chapter_number: int | None = None

@@ -805,6 +805,10 @@ onUnmounted(() => {
             </router-link>
           </nav>
 
+      <div v-if="tab === 'sources' && yueduScope === 'personal' && yueduResult?.status !== 'pending_approval' && yueduResult?.sources?.[0]?.id" class="mb-4">
+        <router-link :to="{ path: '/sync', query: { view: 'start', source: yueduResult.sources[0].id } }"
+          class="inline-flex min-h-11 items-center rounded-xl bg-accent px-4 text-sm font-semibold text-white">{{ i18n.t('sync_this_source') }}</router-link>
+      </div>
       <SourcesPanel v-if="tab === 'sources'" />
 
       <section v-if="tab === 'sync'" class="space-y-6">

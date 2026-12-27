@@ -17,7 +17,7 @@ async function fetchResponse(path: string, options: RequestInit = {}): Promise<R
   const res = await fetch(`${BASE}${path}`, { ...options, headers })
   if (!res.ok) {
     const body = await res.json().catch(() => ({}))
-    if (res.status === 401 && path !== "/auth/login" && t) {
+    if (res.status === 401 && path !== "/auth/login" && t && token() === t) {
       localStorage.removeItem("novelhub_token")
       window.dispatchEvent(new CustomEvent("novelhub:unauthorized"))
     }
@@ -49,8 +49,8 @@ export const api = {
   post<T>(path: string, data?: unknown, signal?: AbortSignal): Promise<T> {
     return request<T>(path, { method: "POST", body: data ? JSON.stringify(data) : undefined, signal })
   },
-  put<T>(path: string, data?: unknown): Promise<T> {
-    return request<T>(path, { method: "PUT", body: data ? JSON.stringify(data) : undefined })
+  put<T>(path: string, data?: unknown, options: Pick<RequestInit, "keepalive" | "signal"> = {}): Promise<T> {
+    return request<T>(path, { ...options, method: "PUT", body: data ? JSON.stringify(data) : undefined })
   },
   patch<T>(path: string, data?: unknown): Promise<T> {
     return request<T>(path, { method: "PATCH", body: data ? JSON.stringify(data) : undefined })

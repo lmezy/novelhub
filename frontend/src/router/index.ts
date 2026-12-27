@@ -75,11 +75,11 @@ router.beforeEach(async (to, _from, next) => {
   if (to.name === "login" && token) {
     next({ name: "home" })
   } else if (to.name !== "login" && !token) {
-    next({ name: "login" })
+    next({ name: "login", query: { redirect: to.fullPath } })
   } else {
     if (to.name !== "login" && token && !auth.user) {
       const ok = await auth.fetchMe()
-      if (!ok) {
+      if (!ok && !auth.connectionFailed) {
         next({ name: "login", query: { redirect: to.fullPath } })
         return
       }

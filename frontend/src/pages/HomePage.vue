@@ -4,6 +4,7 @@ import { useRouter } from "vue-router"
 import { useBooksStore, type Book, type ShelfGroup } from "../stores/books"
 import { useAuthStore } from "../stores/auth"
 import { useI18nStore } from "../stores/i18n"
+import { savedAnchor, waitForProgress } from "../utils/readerProgress"
 import { api } from "../api/client"
 import NavBar from "../components/NavBar.vue"
 import BookCover from "../components/BookCover.vue"
@@ -16,9 +17,42 @@ interface ShelfProgress {
   book_id: string
   chapter_id: string | null
   position: number
+  book_title?: string
+  author_name?: string | null
+  cover?: string | null
+  chapter_title?: string | null
+  chapter_number?: number | null
+  chapter_hash?: string | null
+  latest_chapter_number?: number | null
 }
 
-const recentReads = ref<{ book: Book; progress: ShelfProgress }[]>([])
+type RecentBook = Pick<Book, "id" | "title" | "author_name" | "cover">
+const recentReads = ref<{ book: RecentBook; progress: ShelfProgress }[]>([])
+const recentLoading = ref(true)
+const recentFailed = ref(false)
+const showHistory = ref(false)
+
+function chapterName(progress: ShelfProgress) {
+  return progress.chapter_title || (progress.chapter_number ? i18n.t("book_chapter", { n: progress.chapter_number }) : "")
+}
+
+function progressLabel(p: ShelfProgress) {
+  if (auth.user && p.chapter_id && p.chapter_hash) {
+    const anchor = savedAnchor({ user_id: auth.user.id, book_id: p.book_id, chapter_id: p.chapter_id }, p.chapter_hash, p.position)
+    if (anchor?.pages) {
+      const page = Math.round((anchor.pages - 1) * anchor.percent / 100) + 1
+      return i18n.t("home_comic_page", { page, total: anchor.pages })
+    }
+  }
+  return i18n.t("home_chapter_progress", { n: p.position })
+}
+
+const lastReads = computed(() => new Map(recentReads.value
+  .filter(entry => entry.progress.chapter_id)
+  .map(({ progress }) => [progress.book_id, progress])))
+const updatedBooks = computed(() => new Map(recentReads.value
+  .filter(({ progress: p }) => p.latest_chapter_number && p.chapter_number && p.latest_chapter_number > p.chapter_number)
+  .map(({ progress: p }) => [p.book_id, p.latest_chapter_number!])))
 let recentRequest = 0
 const favoriteBooks = ref<Book[]>([])
 const favoriteLoading = ref(true)
@@ -85,7 +119,7 @@ const shelfKinds: { value: ShelfKind; label: string; count: "all" | "novel" | "c
   { value: "comic", label: "kind_comics", count: "comic" },
 ]
 
-function readingLink(book: Book, chapterId: string | null) {
+function readingLink(book: RecentBook, chapterId: string | null) {
   return chapterId
     ? { name: "reader", params: { bookId: book.id, chapterId } }
     : { name: "book-detail", params: { id: book.id } }
@@ -198,12 +232,35 @@ async function loadFavorites() {
   }
 }
 
+const pendingFavorite = ref("")
+const removed = ref<Book | null>(null)
+const changeFailed = ref(false)
+
 async function toggleFavorite(book: Book) {
-  const isFavorite = await store.toggleFavorite(book)
-  if (!isFavorite) {
-    favoriteBooks.value = favoriteBooks.value.filter((b) => b.id !== book.id)
-    selectedIds.value = selectedIds.value.filter((id) => id !== book.id)
+  if (pendingFavorite.value) return
+  pendingFavorite.value = book.id
+  changeFailed.value = false
+  try {
+    const added = await store.toggleFavorite(book)
+    if (added) {
+      removed.value = null
+      try {
+        if (book.shelf_group_ids?.length) {
+          await api.put("/bookshelf/favorites/" + book.id + "/groups", { group_ids: book.shelf_group_ids })
+        }
+      } finally {
+        await loadFavorites()
+      }
+    } else {
+      removed.value = book
+      favoriteBooks.value = favoriteBooks.value.filter(b => b.id !== book.id)
+      selectedIds.value = selectedIds.value.filter(id => id !== book.id)
+    }
     await loadGroups()
+  } catch {
+    changeFailed.value = true
+  } finally {
+    pendingFavorite.value = ""
   }
 }
 
@@ -367,6 +424,8 @@ async function toggleSelfVisibility(key: "r18_enabled" | "non_r18_enabled") {
   try {
     await auth.updateVisibility({ [key]: !auth.user[key] })
     selectedIds.value = []
+    removed.value = null
+    changeFailed.value = false
     await Promise.all([loadFavorites(), loadRecentReads()])
   } catch (e) {
     alert(e instanceof Error ? e.message : i18n.t('home_update_failed'))
@@ -376,28 +435,33 @@ async function toggleSelfVisibility(key: "r18_enabled" | "non_r18_enabled") {
 async function loadRecentReads() {
   if (!auth.user) return
   const request = ++recentRequest
+  recentLoading.value = true
+  recentFailed.value = false
+  showHistory.value = false
   recentReads.value = []
   try {
-    const progress = await api.get<ShelfProgress[]>('/progress?user_id=' + encodeURIComponent(auth.user.id))
-    const pageSize = 4
+    const id = auth.user.id
+    await waitForProgress(id)
+    if (request !== recentRequest || auth.user?.id !== id) return
+    const progress = await api.get<ShelfProgress[]>('/progress?user_id=' + encodeURIComponent(id))
     const visible: typeof recentReads.value = []
-    for (let offset = 0; offset < progress.length && visible.length < pageSize;) {
-      if (request !== recentRequest) return
-      const batch = progress.slice(offset, offset + pageSize - visible.length)
-      offset += batch.length
-      const results = await Promise.all(
-        batch.map(async (entry) => {
-          try {
-            return { book: await store.fetchBook(entry.book_id), progress: entry }
-          } catch {
-            return null
-          }
-        }),
-      )
-      visible.push(...results.filter((entry) => entry !== null))
-    }
+    // Older servers only return IDs. Keep their existing four-book fallback.
+    const rows = progress.every(p => p.book_title) ? progress : progress.slice(0, 4)
+    const entries = await Promise.all(rows.map(async p => {
+      try {
+        const book = p.book_title
+          ? { id: p.book_id, title: p.book_title, author_name: p.author_name ?? null, cover: p.cover ?? null }
+          : await store.fetchBook(p.book_id)
+        return { book, progress: p }
+      } catch { return null }
+    }))
+    for (const entry of entries) if (entry) visible.push(entry)
     if (request === recentRequest) recentReads.value = visible
-  } catch { /* non-critical */ }
+  } catch {
+    if (request === recentRequest) recentFailed.value = true
+  } finally {
+    if (request === recentRequest) recentLoading.value = false
+  }
 }
 
 onMounted(() => {
@@ -411,55 +475,68 @@ onMounted(() => {
   <div class="min-h-screen bg-paper text-ink dark:bg-gray-950 dark:text-gray-100">
     <NavBar />
 
-    <main class="mx-auto max-w-6xl space-y-8 px-4 py-6 sm:space-y-10 sm:px-6 sm:py-10">
+    <main class="mx-auto max-w-6xl space-y-5 px-4 py-4 sm:space-y-7 sm:px-6 sm:py-7">
       <header class="flex flex-wrap items-center justify-between gap-3">
-        <h1 class="font-serif text-4xl font-semibold tracking-tight sm:text-5xl">{{ i18n.t('home_library') }}</h1>
+        <h1 class="font-serif text-2xl font-semibold tracking-tight sm:text-4xl">{{ i18n.t('home_library') }}</h1>
         <router-link to="/books" class="shelf-button border-accent/35 text-accent dark:border-emerald-300/35 dark:text-emerald-200">
           {{ i18n.t('home_goto_books') }} <span aria-hidden="true">↗</span>
         </router-link>
       </header>
 
-      <section v-if="recentReads.length" aria-labelledby="shelf-continue-title">
-        <h2 id="shelf-continue-title" class="mb-3 text-lg font-semibold">{{ i18n.t('home_continue') }}</h2>
-        <div class="grid gap-3" :class="{ 'md:grid-cols-[1.1fr_1fr]': recentReads.length > 1 }">
+      <section v-if="recentLoading || recentFailed || recentReads.length" aria-labelledby="shelf-continue-title">
+        <div class="mb-2 flex min-h-10 items-center justify-between">
+          <h2 id="shelf-continue-title" class="text-lg font-semibold">{{ i18n.t('home_continue') }}</h2>
+          <button v-if="recentReads.length > 1" class="min-h-10 text-sm text-accent dark:text-emerald-300" :aria-expanded="showHistory" @click="showHistory = !showHistory">
+            {{ i18n.t('home_history') }} {{ showHistory ? '−' : '+' }}
+          </button>
+        </div>
+        <div v-if="recentLoading" role="status" class="grid h-36 place-items-center rounded-2xl bg-[#23493f]/10 text-sm text-muted dark:bg-gray-900 dark:text-gray-400 sm:h-44">{{ i18n.t('home_loading') }}</div>
+        <div v-else-if="recentFailed" role="alert" class="grid h-36 place-content-center text-center text-sm sm:h-44">
+          {{ i18n.t('home_recent_failed') }}
+          <button class="min-h-11 text-accent" @click="loadRecentReads">{{ i18n.t('try_again') }}</button>
+        </div>
+        <div v-else class="grid gap-3">
           <router-link
             :to="readingLink(recentReads[0].book, recentReads[0].progress.chapter_id)"
-            class="flex min-w-0 items-center gap-4 rounded-2xl bg-[#23493f] p-4 text-white no-underline transition-colors hover:bg-[#2b584c] sm:gap-5 sm:p-5"
+            class="flex h-36 min-w-0 items-center gap-3 rounded-2xl bg-[#23493f] p-4 sm:h-44 text-white no-underline transition-colors hover:bg-[#2b584c] sm:gap-5 sm:p-5"
           >
             <BookCover
               v-if="showCovers"
               :src="recentReads[0].book.cover"
+              :title="recentReads[0].book.title"
+              :author="i18n.authorLabel(recentReads[0].book.author_name)"
               priority
               class="h-28 w-20 shrink-0 rounded-lg shadow-lg sm:h-36 sm:w-24"
             />
             <div class="min-w-0 flex-1">
-              <h3 class="line-clamp-2 break-words font-serif text-xl font-semibold sm:text-2xl">{{ recentReads[0].book.title }}</h3>
-              <p v-if="recentReads[0].book.author_name" class="mt-1 truncate text-sm text-[#cbdfd5]">{{ recentReads[0].book.author_name }}</p>
-              <div v-if="recentReads[0].progress.chapter_id" class="mt-3 flex items-center gap-2">
+              <h3 class="truncate font-serif text-xl font-semibold sm:text-2xl">{{ recentReads[0].book.title }}</h3>
+              <p class="mt-1 truncate text-sm text-[#cbdfd5]">{{ i18n.authorLabel(recentReads[0].book.author_name) }}</p>
+              <p v-if="chapterName(recentReads[0].progress)" class="mt-1 truncate text-sm text-[#e3f0e8]">{{ chapterName(recentReads[0].progress) }}</p>
+              <div v-if="recentReads[0].progress.chapter_id" class="mt-2 flex items-center gap-2">
                 <progress
                   :value="recentReads[0].progress.position"
                   max="100"
                   :aria-label="i18n.t('reader_reading_progress')"
                   class="shelf-progress min-w-0 max-w-48 flex-1"
                 />
-                <span class="text-xs tabular-nums text-[#e3f0e8]">{{ recentReads[0].progress.position }}%</span>
+                <span class="text-xs tabular-nums text-[#e3f0e8]">{{ progressLabel(recentReads[0].progress) }}</span>
               </div>
             </div>
             <span aria-hidden="true" class="shrink-0 text-lg text-[#e3f0e8]">→</span>
           </router-link>
-          <div v-if="recentReads.length > 1" class="divide-y divide-border overflow-hidden rounded-2xl border border-border bg-surface dark:divide-gray-800 dark:border-gray-800 dark:bg-gray-900">
+          <div v-if="showHistory" class="divide-y divide-border overflow-hidden rounded-2xl border border-border bg-surface dark:divide-gray-800 dark:border-gray-800 dark:bg-gray-900">
             <router-link
               v-for="entry in recentReads.slice(1)"
               :key="entry.book.id"
               :to="readingLink(entry.book, entry.progress.chapter_id)"
               class="flex min-w-0 items-center gap-3 px-4 py-2.5 no-underline hover:bg-accent/5 dark:hover:bg-gray-800"
             >
-              <BookCover v-if="showCovers" :src="entry.book.cover" class="h-9 w-7 shrink-0 rounded" />
+              <BookCover v-if="showCovers" :src="entry.book.cover" :title="entry.book.title" :author="i18n.authorLabel(entry.book.author_name)" class="h-9 w-7 shrink-0 rounded" />
               <span class="min-w-0 flex-1">
                 <span class="block truncate text-sm font-semibold">{{ entry.book.title }}</span>
-                <small v-if="entry.book.author_name" class="block truncate text-xs text-muted dark:text-gray-400">{{ entry.book.author_name }}</small>
+                <small class="block truncate text-xs text-muted dark:text-gray-400">{{ chapterName(entry.progress) || i18n.authorLabel(entry.book.author_name) }}</small>
               </span>
-              <span v-if="entry.progress.chapter_id" class="text-xs tabular-nums text-muted dark:text-gray-400">{{ entry.progress.position }}%</span>
+              <span v-if="entry.progress.chapter_id" class="text-xs tabular-nums text-muted dark:text-gray-400">{{ progressLabel(entry.progress) }}</span>
               <span aria-hidden="true" class="shrink-0 text-accent dark:text-emerald-200">→</span>
             </router-link>
           </div>
@@ -473,7 +550,6 @@ onMounted(() => {
             <span v-if="!favoriteLoading" class="text-xs tabular-nums text-muted dark:text-gray-400">{{ i18n.t('home_books_count', { n: shelfBooks.length }) }}</span>
           </div>
           <button
-            v-if="shelfBooks.length || managingShelf || (auth.user?.can_manage_visibility && !auth.isAdmin)"
             type="button"
             class="shelf-button"
             :aria-pressed="managingShelf"
@@ -497,8 +573,8 @@ onMounted(() => {
               <span class="ml-1 text-[11px] opacity-75">{{ shelfKindCounts[kind.count] }}</span>
             </button>
           </div>
-          <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 sm:flex-nowrap sm:px-4">
-            <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          <div v-if="groups.length || managingShelf" class="flex items-center justify-between gap-2 px-3 py-2 sm:px-4">
+            <div class="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto whitespace-nowrap [&>button]:shrink-0">
               <span class="mr-1 text-xs font-medium text-muted dark:text-gray-400">{{ i18n.t('home_group_books') }}</span>
               <button type="button" class="shelf-filter" :aria-pressed="!activeGroupId" @click="selectGroup('')">{{ i18n.t('home_group_all') }}</button>
               <button
@@ -510,7 +586,7 @@ onMounted(() => {
                 @click="selectGroup(group.id)"
               >{{ group.name }} <span class="ml-1 text-[11px] opacity-75">{{ group.count }}</span></button>
             </div>
-            <button type="button" class="shelf-button shrink-0" @click="startManageGroups">{{ i18n.t('home_group_manage') }}</button>
+            <button v-if="managingShelf" type="button" class="shelf-button shrink-0" @click="startManageGroups">{{ i18n.t('home_group_manage') }}</button>
           </div>
         </div>
 
@@ -535,11 +611,17 @@ onMounted(() => {
           </template>
         </div>
 
+        <div v-if="removed || changeFailed" class="fixed inset-x-4 bottom-6 z-50 mx-auto flex max-w-md items-center gap-3 rounded-2xl bg-gray-800 px-4 py-2 text-sm text-white shadow-lg" role="status">
+          <span class="min-w-0 flex-1 truncate">{{ changeFailed ? i18n.t('favorite_failed') : i18n.t('home_removed', { title: removed?.title ?? '' }) }}</span>
+          <button v-if="removed" class="min-h-10 text-emerald-200 underline" :disabled="!!pendingFavorite" @click="toggleFavorite(removed)">{{ i18n.t('undo') }}</button>
+          <button class="h-10 w-8 text-lg" :aria-label="i18n.t('reader_close')" @click="removed = null; changeFailed = false">×</button>
+        </div>
         <p v-if="favoriteLoading" role="status" class="py-10 text-center text-sm text-muted dark:text-gray-400">{{ i18n.t('home_loading') }}</p>
-        <p v-else-if="favoriteError" role="alert" class="py-10 text-center text-sm text-red-600 dark:text-red-300">{{ favoriteError }}</p>
+        <p v-else-if="favoriteError" role="alert" class="py-10 text-center text-sm text-red-600 dark:text-red-300">{{ favoriteError }} <button class="ml-2 underline" @click="loadFavorites">{{ i18n.t('try_again') }}</button></p>
         <div v-else-if="!shelfBooks.length" class="rounded-2xl border border-dashed border-border bg-surface px-4 py-10 text-center dark:border-gray-800 dark:bg-gray-900">
-          <p class="font-semibold">{{ i18n.t(favoriteBooks.length ? 'home_shelf_kind_empty' : 'home_shelf_empty') }}</p>
-          <p class="mx-auto mt-1 max-w-xs text-sm text-muted dark:text-gray-400">{{ i18n.t(favoriteBooks.length ? 'home_shelf_kind_empty_hint' : 'home_shelf_empty_hint') }}</p>
+          <p class="font-semibold">{{ i18n.t(favoriteBooks.length ? 'home_shelf_kind_empty' : activeGroupId ? 'home_group_no_books' : 'home_shelf_empty') }}</p>
+          <button v-if="activeGroupId" class="shelf-button mt-3" @click="selectGroup('')">{{ i18n.t('home_group_all') }}</button>
+          <p v-else class="mx-auto mt-1 max-w-xs text-sm text-muted dark:text-gray-400">{{ i18n.t(favoriteBooks.length ? 'home_shelf_kind_empty_hint' : 'home_shelf_empty_hint') }}</p>
           <router-link to="/books" class="shelf-button mt-4 text-accent dark:text-emerald-200">{{ i18n.t('home_goto_books') }}</router-link>
         </div>
         <div v-else class="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
@@ -558,7 +640,7 @@ onMounted(() => {
                 @change="toggleSelect(book.id)"
               />
             </label>
-            <BookCover v-if="showCovers" :src="book.cover" class="h-24 w-[4.25rem] shrink-0 rounded-lg sm:h-28 sm:w-20" />
+            <BookCover v-if="showCovers" :src="book.cover" :title="book.title" :author="i18n.authorLabel(book.author_name)" class="h-24 w-[4.25rem] shrink-0 rounded-lg sm:h-28 sm:w-20" />
             <div class="min-w-0 flex-1">
               <h3 class="pr-9 text-sm font-semibold leading-snug sm:text-base">
                 <router-link
@@ -567,13 +649,17 @@ onMounted(() => {
                 >{{ book.title }}</router-link>
               </h3>
               <button
-                v-if="book.author_name"
+                v-if="book.author_name && book.author_name !== 'Unknown'"
                 type="button"
                 class="relative z-10 mt-1 max-w-full truncate text-left text-xs text-muted hover:text-accent dark:text-gray-400 dark:hover:text-emerald-200"
                 :title="i18n.t('book_author_search')"
                 @click="searchByField('author', book.author_name)"
               >{{ book.author_name }}</button>
-              <p v-if="book.description" class="mt-1 line-clamp-2 text-xs leading-5 text-muted dark:text-gray-400">{{ book.description }}</p>
+              <span v-else class="block text-xs text-muted dark:text-gray-400">{{ i18n.t('admin_unknown_author') }}</span>
+              <router-link v-if="lastReads.has(book.id)" :to="readingLink(book, lastReads.get(book.id)!.chapter_id)"
+                class="relative z-10 mt-1 block truncate text-xs leading-5 text-accent hover:underline dark:text-emerald-300">
+                {{ chapterName(lastReads.get(book.id)!) || i18n.t('home_continue') }} · {{ progressLabel(lastReads.get(book.id)!) }}
+              </router-link>
               <div v-if="book.shelf_group_ids?.length || book.tag_names?.length || book.custom_tags?.length || book.kind === 'comic'" class="mt-2 flex flex-wrap gap-1.5">
                 <span v-if="book.kind === 'comic'" class="rounded-md bg-[#f1e5d8] px-1.5 py-0.5 text-[11px] text-[#704c35] dark:bg-[#473628] dark:text-[#edd7ba]">{{ i18n.t('kind_comics') }}</span>
                 <span
@@ -599,7 +685,8 @@ onMounted(() => {
                 >{{ tag.name }}<template v-if="tag.count > 1"> ×{{ tag.count }}</template></button>
               </div>
               <div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted dark:text-gray-400">
-                <span v-if="book.status">{{ book.status === 'completed' ? i18n.t('home_completed') : book.status }}</span>
+                <span v-if="book.status">{{ i18n.bookStatus(book.status) }}</span>
+                <span v-if="updatedBooks.has(book.id)" class="font-semibold text-accent dark:text-emerald-300">{{ i18n.t('home_latest_chapter', { n: updatedBooks.get(book.id)! }) }}</span>
                 <span v-if="book.updated_at">{{ new Date(book.updated_at).toLocaleDateString() }}</span>
                 <button v-if="auth.isAdmin && managingShelf" type="button" class="relative z-10 text-red-600 hover:underline dark:text-red-300" @click="deleteBook(book.id, book.title)">{{ i18n.t('home_delete_title') }}</button>
               </div>
@@ -609,8 +696,9 @@ onMounted(() => {
               class="absolute right-2 top-2 z-10 grid h-9 w-9 place-items-center rounded-full text-lg text-amber-700 hover:bg-amber-100 dark:text-amber-300 dark:hover:bg-amber-900/40"
               :title="i18n.t('home_favorite_remove')"
               :aria-label="i18n.t('home_favorite_remove')"
+              :disabled="!!pendingFavorite"
               @click="toggleFavorite(book)"
-            ><span aria-hidden="true">★</span></button>
+            ><span aria-hidden="true">{{ pendingFavorite === book.id ? '…' : '★' }}</span></button>
           </article>
         </div>
       </section>

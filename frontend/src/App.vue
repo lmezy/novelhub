@@ -12,23 +12,26 @@ const notice = ref("")
 const onUnauthorized = () => {
   auth.logout()
   notice.value = i18n.t('auth_required')
-  router.push("/login")
+  const current = router.currentRoute.value
+  if (current.name && current.name !== "login") {
+    void router.replace({ name: "login", query: { redirect: current.fullPath } })
+  }
 }
 
 const onAuthenticated = () => {
   notice.value = ""
 }
 
-onMounted(async () => {
+const reconnecting = ref(false)
+async function retrySession() {
+  reconnecting.value = true
+  try { await auth.fetchMe() }
+  finally { reconnecting.value = false }
+}
+
+onMounted(() => {
   window.addEventListener("novelhub:unauthorized", onUnauthorized)
   window.addEventListener("novelhub:authenticated", onAuthenticated)
-  if (auth.token) {
-    const ok = await auth.fetchMe()
-    if (!ok) {
-      notice.value = i18n.t('auth_required')
-      router.push("/login")
-    }
-  }
 })
 
 onUnmounted(() => {
@@ -42,7 +45,13 @@ onUnmounted(() => {
     v-if="notice"
     class="fixed top-4 left-1/2 -translate-x-1/2 z-[100] px-4 py-2 rounded-lg bg-red-600 text-white text-sm shadow-lg"
   >{{ notice }}</p>
-  <router-view v-slot="{ Component, route }">
+  <main v-if="auth.connectionFailed" class="flex min-h-screen flex-col items-center justify-center gap-5 p-6 text-center">
+    <p role="alert">{{ i18n.t('auth_check_failed') }}</p>
+    <button :disabled="reconnecting" @click="retrySession" class="min-h-11 rounded-xl bg-accent px-6 text-white">
+      {{ i18n.t(reconnecting ? 'auth_retrying' : 'try_again') }}
+    </button>
+  </main>
+  <router-view v-else v-slot="{ Component, route }">
     <KeepAlive :key="JSON.stringify([auth.user?.id, auth.user?.role, auth.user?.r18_enabled, auth.user?.non_r18_enabled])" :max="4">
       <component v-if="route.name === 'discover' && auth.user" :is="Component" :key="route.fullPath" />
     </KeepAlive>

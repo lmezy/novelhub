@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from "vue"
+import { computed, nextTick, onMounted, onBeforeUnmount, ref, shallowRef, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { useBooksStore, type Chapter, type ChapterContent } from "../stores/books"
 import { useAuthStore } from "../stores/auth"
 import { useI18nStore } from "../stores/i18n"
+import { savedAnchor, storePosition, waitForProgress } from "../utils/readerProgress"
 import { api } from "../api/client"
+import { hasChapterPrefix } from "../utils/useChunkedList"
 import ChapterDirectory from "../components/ChapterDirectory.vue"
 import AIChat from "../components/AIChat.vue"
 import AISelectionToolbar from "../components/AISelectionToolbar.vue"
@@ -352,43 +354,67 @@ const chapterBodyHtml = computed(() => chapterBody.value?.html ?? "")
 const comicPages = computed(() => showContentImages.value ? chapterBody.value?.comicPages ?? [] : [])
 const pagedComic = computed(() => pageMode.value !== "scroll" && comicPages.value.length > 0)
 
+// The API percentage spans the whole chapter, even when only a prefix
+// has arrived. Server offsets count Unicode code points, not UTF-16 units.
+const loadedFraction = computed(() => nextContentOffset.value !== null && contentTotalLength.value
+  ? Math.min(1, nextContentOffset.value / contentTotalLength.value) : 1)
+const restoredPage = ref<{ index: number; percent: number; count: number } | null>(null)
 const pageProgress = computed(() => {
-  if (pageCount.value <= 1) return 100
-  return Math.round((currentPage.value / (pageCount.value - 1)) * 100)
+  const saved = restoredPage.value
+  if (saved && saved.index === currentPage.value && saved.count === pageCount.value) return saved.percent
+  return pageCount.value <= 1 ? 100 : (currentPage.value / (pageCount.value - 1)) * 100
 })
-const mobileProgress = computed(() => pageMode.value === "scroll" ? mobileScrollProgress.value : pageProgress.value)
+const mobileProgress = computed(() => Math.round(pendingRestorePercent.value ??
+  (pageMode.value === "scroll" ? mobileScrollProgress.value : pageProgress.value) * loadedFraction.value))
 const mobileProgressLabel = computed(() => pageMode.value === "scroll"
-  ? `${mobileScrollProgress.value}%`
-  : `${currentPage.value + 1} / ${pageCount.value}`)
+  ? mobileProgress.value + "%"
+  : (currentPage.value + 1) + " / " + pageCount.value)
 
-function savePosition(position: number) {
-  if (!auth.user || !chapter.value || !readLocation.value) return
-  api.put("/progress", {
-    user_id: auth.user.id,
-    book_id: readLocation.value.book_id,
-    chapter_id: readLocation.value.chapter_id,
-    position,
-  }).catch(() => {})
+const lastGood = ref<{ book_id: string; chapter_id: string; position: number } | null>(null)
+const progressUnavailable = ref(false)
+const saveFailed = ref(false)
+let lastWrite = ""
+
+function canSave() {
+  return !loading.value && !error.value && !progressUnavailable.value &&
+    pendingRestorePercent.value === null && readLocation.value?.chapter_id === chapter.value?.id
+}
+
+function savePosition() {
+  if (!auth.user || !readLocation.value || !canSave()) return
+  const percent = currentPosition()
+  const key = readLocation.value.chapter_id + ":" + percent.toFixed(5)
+  if (key === lastWrite) return
+  lastWrite = key
+  const seq = chapterLoadSeq
+  const pages = pagedComic.value && !contentHasMore.value && isMobileLayout.value ? pageCount.value : undefined
+  storePosition({ ...readLocation.value, user_id: auth.user.id }, contentVersion.value, percent, pages)
+    .then(() => { if (seq === chapterLoadSeq) saveFailed.value = false })
+    .catch(() => {
+      if (key !== lastWrite || seq !== chapterLoadSeq) return
+      lastWrite = ""
+      saveFailed.value = true
+    })
 }
 
 function desktopScrollPercent(): number {
   const max = document.documentElement.scrollHeight - window.innerHeight
-  if (max <= 0) return 100
-  return Math.round((window.scrollY / max) * 100)
+  return max <= 0 ? 100 : Math.min(100, Math.max(0, (window.scrollY / max) * 100))
 }
 function currentPosition(): number {
-  return isMobileLayout.value ? mobileProgress.value : desktopScrollPercent()
+  if (pendingRestorePercent.value !== null) return pendingRestorePercent.value
+  const local = !isMobileLayout.value ? desktopScrollPercent()
+    : pageMode.value === "scroll" ? mobileScrollProgress.value : pageProgress.value
+  return Math.min(100, Math.max(0, local * loadedFraction.value))
 }
 function onScroll() {
-  desktopProgress.value = desktopScrollPercent()
+  if (!chapter.value || isMobileLayout.value) return
+  desktopProgress.value = Math.round(currentPosition())
   if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 900) {
     scheduleContentAutoLoad()
   }
   clearTimeout(scrollTimer)
-  scrollTimer = setTimeout(() => {
-    if (!auth.user || isMobileLayout.value) return
-    savePosition(desktopScrollPercent())
-  }, 2000)
+  scrollTimer = setTimeout(savePosition, 1200)
 }
 
 function applyPageTransform() {
@@ -409,14 +435,7 @@ async function measurePages() {
   const gap = parseFloat(styles.columnGap) || 32
   const count = Math.max(1, Math.round((el.scrollWidth + gap) / (columnWidth + gap)))
   pageCount.value = count
-  if (pendingPage.value !== null) {
-    currentPage.value = pendingPage.value === "last"
-      ? count - 1
-      : Math.min(pendingPage.value, count - 1)
-    pendingPage.value = null
-  } else {
-    currentPage.value = Math.min(currentPage.value, count - 1)
-  }
+  currentPage.value = Math.min(currentPage.value, count - 1)
   if (currentPage.value < 0) currentPage.value = 0
   applyPageTransform()
 }
@@ -427,11 +446,6 @@ async function refreshMobileLayout() {
   if (pageMode.value === "scroll") {
     const el = scrollViewport.value
     if (!el) return
-    if (pendingPage.value === "last") el.scrollTop = el.scrollHeight
-    else if (typeof pendingPage.value === "number" && pendingPage.value > 0) {
-      el.scrollTop = (pendingPage.value / 100) * Math.max(0, el.scrollHeight - el.clientHeight)
-    }
-    pendingPage.value = null
     updateMobileScrollProgress()
     return
   }
@@ -443,20 +457,18 @@ function setPageMode(mode: MobilePageMode) {
     showPageModeMenu.value = false
     return
   }
+  const position = currentPosition()
   pageMode.value = mode
   localStorage.setItem("novelhub_page_mode", mode)
-  currentPage.value = 0
-  mobileScrollProgress.value = 0
-  pendingPage.value = 0
   showPageModeMenu.value = false
-  nextTick(refreshMobileLayout)
+  void restoreLayout(position)
 }
 
 function updateMobileScrollProgress() {
   const el = scrollViewport.value
   if (!el || pageMode.value !== "scroll") return
   const max = Math.max(0, el.scrollHeight - el.clientHeight)
-  mobileScrollProgress.value = max === 0 ? 100 : Math.round((el.scrollTop / max) * 100)
+  mobileScrollProgress.value = max === 0 ? 100 : Math.min(100, Math.max(0, (el.scrollTop / max) * 100))
 }
 
 function onMobileScroll() {
@@ -466,69 +478,40 @@ function onMobileScroll() {
     scheduleContentAutoLoad()
   }
   clearTimeout(progressTimer)
-  progressTimer = setTimeout(() => savePosition(mobileScrollProgress.value), 800)
+  progressTimer = setTimeout(savePosition, 800)
 }
 
 function seekMobileProgress(event: Event) {
-  const value = Number((event.target as HTMLInputElement).value)
-  if (pageMode.value === "scroll") {
-    const el = scrollViewport.value
-    if (!el) return
-    el.scrollTop = (value / 100) * Math.max(0, el.scrollHeight - el.clientHeight)
-    updateMobileScrollProgress()
-  } else {
-    currentPage.value = pageCount.value <= 1
-      ? 0
-      : Math.round((value / 100) * (pageCount.value - 1))
-    applyPageTransform()
-  }
+  pendingRestorePercent.value = Number((event.target as HTMLInputElement).value)
+  applyRestoredPosition()
+  if (pendingRestorePercent.value !== null) void loadRemainingContent()
   queuePageProgress()
 }
 
 function queuePageProgress() {
   clearTimeout(progressTimer)
   progressTimer = setTimeout(() => {
-    if (isMobileLayout.value) savePosition(mobileProgress.value)
+    if (isMobileLayout.value) savePosition()
   }, 800)
 }
 
 function flushPageProgress() {
   clearTimeout(progressTimer)
-  if (!auth.user || !chapter.value) return
-  savePosition(currentPosition())
-}
-
-// Keepalive flush used on page hide so progress survives tab/browser close.
-function flushPageProgressKeepalive() {
-  clearTimeout(progressTimer)
-  if (!auth.user || !chapter.value || !readLocation.value) return
-  const payload = JSON.stringify({
-    user_id: auth.user.id,
-    book_id: readLocation.value.book_id,
-    chapter_id: readLocation.value.chapter_id,
-    position: Math.round(currentPosition()),
-  })
-  try {
-    fetch("/api/progress", {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": "Bearer " + (localStorage.getItem("novelhub_token") || ""),
-      },
-      body: payload,
-      keepalive: true,
-    }).catch(() => {})
-  } catch { /* ignore */ }
+  clearTimeout(scrollTimer)
+  savePosition()
 }
 
 // ---------------- bookmarks ----------------
 
 async function loadBookmarks() {
   if (!auth.user) return
+  const id = bookId.value
+  bookmarks.value = []
   try {
-    bookmarks.value = await api.get<BookmarkItem[]>("/bookmarks?book_id=" + encodeURIComponent(bookId.value))
+    const items = await api.get<BookmarkItem[]>("/bookmarks?book_id=" + encodeURIComponent(id))
+    if (id === bookId.value) bookmarks.value = items
   } catch {
-    bookmarks.value = []
+    if (id === bookId.value) bookmarks.value = []
   }
 }
 
@@ -585,46 +568,64 @@ function jumpToBookmark(bm: BookmarkItem) {
   pendingBookmarkPosition.value = target
   openChapter(bm.chapter_id, 0)
 }
-async function restoreChapterProgress() {
-  pendingRestorePercent.value = null
-  if (!auth.user || !chapter.value) return
+async function restoreChapterProgress(id: string, seq: number) {
+  if (!auth.user) return
+  const location = { user_id: auth.user.id, book_id: bookId.value, chapter_id: id }
   try {
-    const res = await api.get<any>("/progress/" + bookId.value)
-    if (
-      res &&
-      res.chapter_id === chapter.value.id &&
-      typeof res.position === "number"
-    ) {
-      pendingRestorePercent.value = Math.min(100, Math.max(0, res.position))
-    }
+    await waitForProgress(location.user_id, location.book_id)
+    if (seq !== chapterLoadSeq) return
+    const res = await api.get<{ chapter_id: string; position: number } | null>("/progress/" + location.book_id)
+    if (seq !== chapterLoadSeq || res?.chapter_id !== id || !Number.isFinite(res.position)) return
+    pendingRestorePercent.value = Math.min(100, Math.max(0, savedAnchor(location, contentVersion.value, res.position)?.percent ?? res.position))
   } catch {
-    /* no saved progress */
+    if (seq === chapterLoadSeq) progressUnavailable.value = true
   }
 }
+
+async function restoreLayout(position: number) {
+  const seq = chapterLoadSeq
+  pendingRestorePercent.value = position
+  await nextTick()
+  if (seq !== chapterLoadSeq) return
+  await refreshMobileLayout()
+  if (seq === chapterLoadSeq) applyRestoredPosition()
+}
+
 function applyRestoredPosition() {
-  const percent = pendingRestorePercent.value
-  if (percent === null || !chapter.value) return
-  if (isMobileLayout.value) {
-    if (pageMode.value === "scroll") {
-      const el = scrollViewport.value
-      if (el) {
-        el.scrollTop = (percent / 100) * Math.max(0, el.scrollHeight - el.clientHeight)
-        updateMobileScrollProgress()
-        pendingRestorePercent.value = null
-      }
-    } else if (pageCount.value > 1) {
-      currentPage.value = Math.min(
-        Math.round((percent / 100) * (pageCount.value - 1)),
-        pageCount.value - 1,
-      )
-      applyPageTransform()
-      pendingRestorePercent.value = null
-    }
+  const target = pendingRestorePercent.value
+  if (target === null || !chapter.value) return
+  const percent = Math.min(100, target / (loadedFraction.value || 1))
+  if (!isMobileLayout.value) {
+    const max = Math.max(0, document.documentElement.scrollHeight - window.innerHeight)
+    window.scrollTo(0, (percent / 100) * max)
+    desktopProgress.value = Math.round(target)
+  } else if (pageMode.value === "scroll") {
+    const el = scrollViewport.value
+    if (!el) return
+    el.scrollTop = (percent / 100) * Math.max(0, el.scrollHeight - el.clientHeight)
+    updateMobileScrollProgress()
   } else {
-    const max = document.documentElement.scrollHeight - window.innerHeight
-    window.scrollTo(0, max > 0 ? (percent / 100) * max : 0)
-    pendingRestorePercent.value = null
+    currentPage.value = Math.round((percent / 100) * Math.max(0, pageCount.value - 1))
+    // Rounding to the closest page must not move a bookmark on exit.
+    restoredPage.value = pageCount.value > 1
+      ? { index: currentPage.value, percent, count: pageCount.value } : null
+    applyPageTransform()
   }
+  // Re-apply after appends. Never save the end of a prefix as the end of a book.
+  if (nextContentOffset.value === null || target === 0) pendingRestorePercent.value = null
+}
+
+function interruptRestore() {
+  if (readLocation.value) {
+    pendingRestorePercent.value = null
+    restoredPage.value = null
+  }
+}
+
+function returnToLastChapter() {
+  if (!lastGood.value) return
+  pendingBookmarkPosition.value = lastGood.value.position
+  openChapter(lastGood.value.chapter_id, 0, lastGood.value.book_id)
 }
 function onContentLoad() {
   if (pendingRestorePercent.value === null) return
@@ -644,15 +645,13 @@ function openChapter(id: string, page: number | "last" = 0, targetBookId = bookI
   closeMenu()
   showToc.value = false
   showAI.value = false
+  if (id === chapterId.value && targetBookId === bookId.value) return
   pendingPage.value = page
-  if (id === chapterId.value && targetBookId === bookId.value) {
-    if (isMobileLayout.value) nextTick(refreshMobileLayout)
-    return
-  }
   router.replace("/books/" + targetBookId + "/chapters/" + id)
 }
 
 function nextPageOrChapter() {
+  interruptRestore()
   if (pageMode.value === "scroll") {
     const el = scrollViewport.value
     if (el && el.scrollTop < el.scrollHeight - el.clientHeight - 4) {
@@ -687,6 +686,7 @@ function nextPageOrChapter() {
 }
 
 function prevPageOrChapter() {
+  interruptRestore()
   if (pageMode.value === "scroll") {
     const el = scrollViewport.value
     if (el && el.scrollTop > 4) {
@@ -836,22 +836,21 @@ function goBackToBook() {
 function updateMobileLayout() {
   const next = window.matchMedia("(max-width: 900px) and (pointer: coarse), (max-width: 700px)").matches
   if (next === isMobileLayout.value) return
+  const position = chapter.value ? currentPosition() : null
   isMobileLayout.value = next
   document.documentElement.classList.toggle("reader-locked", next)
-  if (next) {
-    currentPage.value = 0
-    nextTick(refreshMobileLayout)
-  }
+  if (position !== null) void restoreLayout(position)
 }
 
 function onResize() {
   clearTimeout(resizeTimer)
   resizeTimer = setTimeout(() => {
-    if (isMobileLayout.value) nextTick(refreshMobileLayout)
+    if (chapter.value && isMobileLayout.value) void restoreLayout(currentPosition())
   }, 150)
 }
 
 async function loadNextContentChunk(): Promise<boolean> {
+  const seq = chapterLoadSeq
   const offset = nextContentOffset.value
   if (offset === null || contentChunkLoading.value || !chapter.value) return false
   contentChunkLoading.value = true
@@ -863,13 +862,8 @@ async function loadNextContentChunk(): Promise<boolean> {
       CHUNK_LIMIT,
       contentVersion.value,
     )
-    if (!chapter.value || chapter.value.id !== chunk.id) return false
-    // Guard against a duplicate append when two callers raced.
-    if (chunk.offset < (chapter.value.content?.length || 0)) {
-      nextContentOffset.value = chunk.next_offset
-      contentTotalLength.value = chunk.total_length
-      return false
-    }
+    if (seq !== chapterLoadSeq || !chapter.value || chapter.value.id !== chunk.id) return false
+    if (chunk.offset !== offset || nextContentOffset.value !== offset) throw new Error(i18n.t("reader_chunk_failed"))
     chapter.value = {
       ...chapter.value,
       content: chapter.value.content + chunk.content,
@@ -877,19 +871,25 @@ async function loadNextContentChunk(): Promise<boolean> {
     }
     nextContentOffset.value = chunk.next_offset
     contentTotalLength.value = chunk.total_length
+    await nextTick()
+    if (seq !== chapterLoadSeq) return false
     if (isMobileLayout.value) await refreshMobileLayout()
+    if (seq !== chapterLoadSeq) return false
+    applyRestoredPosition()
+    desktopProgress.value = Math.round(currentPosition())
     return true
   } catch (e) {
+    if (seq !== chapterLoadSeq) return false
     // Swallowing this silently is what made a long chapter look truncated with
     // no explanation; show it and offer a retry instead.
     contentChunkError.value = e instanceof Error ? e.message : i18n.t("reader_chunk_failed")
     return false
   } finally {
-    contentChunkLoading.value = false
+    if (seq === chapterLoadSeq) contentChunkLoading.value = false
   }
 }
 
-const contentLoadedLength = computed(() => chapter.value?.content?.length || 0)
+const contentLoadedLength = computed(() => nextContentOffset.value ?? contentTotalLength.value)
 const contentHasMore = computed(() => nextContentOffset.value !== null)
 const contentRemaining = computed(() =>
   Math.max(0, contentTotalLength.value - contentLoadedLength.value),
@@ -907,12 +907,15 @@ function scheduleContentAutoLoad() {
     while (
       nextContentOffset.value !== null &&
       !contentChunkError.value &&
-      loaded < AUTO_LOAD_MAX_CHUNKS
+      (loaded < AUTO_LOAD_MAX_CHUNKS || (pendingRestorePercent.value !== null &&
+        pendingRestorePercent.value > 100 * loadedFraction.value && loaded < 200))
     ) {
       const ok = await loadNextContentChunk()
       if (!ok) break
       loaded += 1
     }
+    if (loaded >= AUTO_LOAD_MAX_CHUNKS && pendingRestorePercent.value !== null &&
+        pendingRestorePercent.value <= 100 * loadedFraction.value) pendingRestorePercent.value = null
   }, 400)
 }
 
@@ -927,13 +930,22 @@ async function loadRemainingContent() {
 }
 
 async function loadChapter(id: string) {
-  const seq = ++chapterLoadSeq
-  hasPrevious.value = false
+  if (readLocation.value && canSave()) lastGood.value = { ...readLocation.value, position: currentPosition() }
   flushPageProgress()
+  const seq = ++chapterLoadSeq
+  readLocation.value = null
+  chapter.value = null
+  lastWrite = ""
+  saveFailed.value = false
+  progressUnavailable.value = false
+  contentChunkLoading.value = false
+  desktopProgress.value = 0
+  hasPrevious.value = false
   loading.value = true
   error.value = ""
   viewedImage.value = null
   currentPage.value = 0
+  restoredPage.value = null
   pageCount.value = 1
   mobileScrollProgress.value = 0
   pendingRestorePercent.value = null
@@ -965,22 +977,23 @@ async function loadChapter(id: string) {
     chapter.value = loaded
     nextContentOffset.value = loaded.next_offset
     contentTotalLength.value = loaded.total_length || contentTotalLength.value
-    readLocation.value = { book_id: bookId.value, chapter_id: id }
-    loading.value = false
-    const hasPendingPage = pendingPage.value !== null
-    if (isMobileLayout.value) await refreshMobileLayout()
-    await nextTick()
-    if (seq !== chapterLoadSeq) return
-    if (!hasPendingPage) {
-      await restoreChapterProgress()
-      if (seq !== chapterLoadSeq) return
-      applyRestoredPosition()
-    } else if (pendingBookmarkPosition.value !== null) {
-      pendingRestorePercent.value = Math.min(100, Math.max(0, pendingBookmarkPosition.value))
-      pendingBookmarkPosition.value = null
-      if (seq !== chapterLoadSeq) return
-      applyRestoredPosition()
+    const requested = route.query.position
+    if (pendingBookmarkPosition.value !== null) {
+      pendingRestorePercent.value = pendingBookmarkPosition.value
+    } else if (pendingPage.value !== null) {
+      pendingRestorePercent.value = pendingPage.value === "last" ? 100 : 0
+    } else if (typeof requested === "string" && requested !== "" && Number.isFinite(Number(requested))) {
+      pendingRestorePercent.value = Math.max(0, Math.min(100, Number(requested)))
+    } else {
+      await restoreChapterProgress(id, seq)
     }
+    if (seq !== chapterLoadSeq) return
+    pendingPage.value = null
+    pendingBookmarkPosition.value = null
+    loading.value = false
+    await restoreLayout(pendingRestorePercent.value ?? 0)
+    if (seq !== chapterLoadSeq) return
+    readLocation.value = { book_id: bookId.value, chapter_id: id }
     // Only now start prefetching the rest of a long chapter.
     if (nextContentOffset.value !== null) scheduleContentAutoLoad()
   } catch (e) {
@@ -1025,27 +1038,36 @@ async function resyncChapter() {
 }
 
 async function loadAlternates() {
+  const id = bookId.value
+  alternates.value = []
   try {
-    const res = await api.get<any>("/books/" + bookId.value + "/sources")
-    alternates.value = res.sources || []
+    const res = await api.get<any>("/books/" + id + "/sources")
+    if (id === bookId.value) alternates.value = res.sources || []
   } catch { /* non-critical */ }
 }
 
 async function switchSource(alt: any) {
   showSourceMenu.value = false
-  if (alt.is_current || !chapter.value) return
+  if (alt.is_current) return
+  const seq = chapterLoadSeq
+  const origin = chapter.value ?? chapters.value.find(c => c.id === chapterId.value)
   try {
     const targetChapters = await store.fetchChapters(alt.id)
-    const sameNumber = targetChapters.find(
-      (c) => c.chapter_number === chapter.value?.chapter_number,
+    if (seq !== chapterLoadSeq) return
+    const title = origin?.title?.trim()
+    const sameTitle = title ? targetChapters.filter(c => c.title?.trim() === title) : []
+    const sameNumber = sameTitle.length === 1 ? sameTitle[0] : targetChapters.find(
+      (c) => c.chapter_number === origin?.chapter_number,
     )
     if (sameNumber) {
+      if (chapter.value) pendingBookmarkPosition.value = currentPosition()
       openChapter(sameNumber.id, 0, alt.id)
     } else {
       closeMenu()
       router.replace("/books/" + alt.id)
     }
   } catch {
+    if (seq !== chapterLoadSeq) return
     closeMenu()
     router.replace("/books/" + alt.id)
   }
@@ -1163,10 +1185,15 @@ onMounted(() => {
   void loadAlternates()
   void loadBookmarks()
   void requestAutoRagIndex(bookId.value)
-  window.addEventListener("pagehide", flushPageProgressKeepalive)
+  window.addEventListener("pagehide", flushPageProgress)
 })
 
-onUnmounted(() => {
+onBeforeUnmount(() => {
+  // The scroll range disappears once Vue removes the article.
+  flushPageProgress()
+  readLocation.value = null
+  chapterLoadSeq++
+  clearTimeout(bookmarkToastTimer)
   window.removeEventListener("scroll", onScroll)
   window.removeEventListener("resize", onResize)
   mediaQuery?.removeEventListener?.("change", mediaListener as EventListener)
@@ -1174,18 +1201,35 @@ onUnmounted(() => {
   clearTimeout(scrollTimer)
   clearTimeout(resizeTimer)
   clearTimeout(contentAutoLoadTimer)
-  window.removeEventListener("pagehide", flushPageProgressKeepalive)
-  flushPageProgress()
+  window.removeEventListener("pagehide", flushPageProgress)
 })
 </script>
 
 <template>
-  <div class="reader-canvas min-h-screen" :style="readerCanvasStyle">
+  <div class="reader-canvas min-h-screen" @wheel.passive="interruptRestore" @touchmove.passive="interruptRestore" :style="readerCanvasStyle">
     <div
       v-if="bookmarkToast"
       class="bookmark-toast"
       :class="isDark ? 'bookmark-toast-dark' : 'bookmark-toast-light'"
     >{{ bookmarkToast }}</div>
+    <div v-if="error" role="alert" class="fixed inset-x-0 top-1/3 z-20 mx-auto max-w-md px-6 text-center">
+      <p class="mb-2 font-semibold">{{ i18n.t('reader_load_help') }}</p>
+      <p class="mb-4 break-words text-sm opacity-70">{{ error }}</p>
+      <button class="min-h-11 rounded-xl bg-accent px-5 text-white" @click="loadChapter(chapterId)">{{ i18n.t('try_again') }}</button>
+      <button v-if="lastGood && lastGood.chapter_id !== chapterId" class="ml-4 min-h-11 underline" @click="returnToLastChapter">{{ i18n.t('reader_back_good') }}</button>
+      <details v-if="alternates.some(alt => !alt.is_current)" class="mt-4">
+        <summary class="cursor-pointer">{{ i18n.t('book_switch_source') }}</summary>
+        <button v-for="alt in alternates.filter(alt => !alt.is_current)" :key="alt.id"
+          class="mx-2 min-h-11 underline" @click="switchSource(alt)">{{ alt.source_name || alt.source_id }}</button>
+      </details>
+    </div>
+    <div v-else-if="!loading && (progressUnavailable || saveFailed || pendingRestorePercent !== null && contentHasMore)"
+      class="fixed inset-x-0 top-16 z-30 mx-auto w-fit max-w-[92%] rounded-xl bg-gray-800 px-4 py-2 text-sm text-white" role="status">
+      <button v-if="progressUnavailable" @click="loadChapter(chapterId)">{{ i18n.t('reader_restore_failed') }} · {{ i18n.t('try_again') }}</button>
+      <button v-else-if="saveFailed" @click="savePosition">{{ i18n.t('reader_save_failed') }}</button>
+      <button v-else-if="contentChunkError" @click="loadRemainingContent">{{ i18n.t('reader_chunk_retry') }}</button>
+      <button v-else @click="loadRemainingContent">{{ i18n.t('reader_restoring', { n: Math.round(pendingRestorePercent ?? 0) }) }}</button>
+    </div>
     <div v-if="isMobileLayout" class="mobile-reader">
       <header v-if="!menuVisible || loading || error" class="reader-quickbar">
         <button type="button" @click="goBackToBook" class="reader-quick-action">
@@ -1199,8 +1243,6 @@ onUnmounted(() => {
         v-if="loading"
         class="absolute inset-0 flex items-center justify-center text-sm opacity-70"
       >{{ i18n.t('reader_loading') }}</p>
-      <p v-else-if="error" class="absolute inset-0 flex items-center justify-center px-8 text-sm text-red-500">{{ error }}</p>
-
       <template v-else-if="chapter">
         <div
           v-if="pageMode !== 'scroll'"
@@ -1269,7 +1311,7 @@ onUnmounted(() => {
                 ? i18n.t('reader_chunk_retry')
                 : i18n.t('reader_chunk_load_rest', { n: contentRemaining }) }}</div>
           </article>
-          <div class="scroll-page-meta">{{ mobileScrollProgress }}%</div>
+          <div class="scroll-page-meta">{{ mobileProgress }}%</div>
         </div>
 
         <div
@@ -1514,8 +1556,6 @@ onUnmounted(() => {
 
       <main class="max-w-3xl mx-auto px-4 py-10">
         <p v-if="loading" class="text-center py-16">{{ i18n.t('reader_loading') }}</p>
-        <p v-else-if="error" class="text-center py-16 text-red-500">{{ error }}</p>
-
         <article
           v-else-if="chapter"
           ref="desktopTextRef"
@@ -1590,7 +1630,7 @@ onUnmounted(() => {
       >
         <div
           class="w-72 max-w-[85vw] h-full overflow-y-auto shadow-xl p-4"
-          :class="isDark ? 'bg-gray-900' : 'bg-surface'"
+          :class="[isDark ? 'bg-gray-900' : 'bg-surface', { 'flex flex-col': tocTab === 'toc' }]"
         >
           <div class="flex items-center justify-between mb-4">
             <div class="flex items-center gap-1">
@@ -1608,7 +1648,7 @@ onUnmounted(() => {
             <button @click="showToc = false" class="text-muted text-lg">&times;</button>
           </div>
 
-          <ChapterDirectory v-if="tocTab === 'toc'" :key="bookId" :chapters="chapters" :display-title="chapterLabel" v-slot="{ chapter: ch }">
+          <ChapterDirectory v-if="tocTab === 'toc'" class="flex min-h-0 flex-1 flex-col" :key="bookId" :chapters="chapters" :current-id="chapterId" auto-locate :display-title="chapterLabel" v-slot="{ chapter: ch }">
             <button
               :aria-current="ch.id === chapterId ? 'page' : undefined"
               @click="openChapter(ch.id)"
@@ -1619,7 +1659,7 @@ onUnmounted(() => {
                   ? 'text-accent font-medium'
                   : isDark ? 'text-gray-400 hover:text-gray-200' : 'text-muted hover:text-ink'
               "
-            >{{ ch.chapter_number }}. {{ chapterLabel(ch) }}</button>
+            ><span v-if="hasChapterPrefix(ch)">{{ ch.chapter_number }}. </span>{{ chapterLabel(ch) }}</button>
           </ChapterDirectory>
 
           <template v-else>

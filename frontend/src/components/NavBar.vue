@@ -127,7 +127,7 @@ onUnmounted(() => document.removeEventListener("pointerdown", onOutsidePointer))
   backdrop-filter: blur(14px);
 }
 
-:global(.dark) .site-header {
+.dark .site-header {
   --header-surface: #101816;
   --header-ink: #f2f6ef;
   --header-muted: #aebeb5;

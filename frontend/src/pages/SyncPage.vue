@@ -127,11 +127,21 @@ function statusText(status: string) {
   return map[status] || status
 }
 
+const sourcesLoading = ref(true)
+const sourcesFailed = ref(false)
 async function loadSources() {
+  sourcesLoading.value = true
+  sourcesFailed.value = false
   try {
     sources.value = await api.get<any[]>("/sources")
+    const requested = route.query.source
+    if (typeof requested === "string" && syncableSources.value.some(s => s.id === requested)) {
+      selectedSourceIds.value = [requested]
+    }
   } catch {
-    sources.value = []
+    sourcesFailed.value = true
+  } finally {
+    sourcesLoading.value = false
   }
 }
 
@@ -500,7 +510,14 @@ watch(syncView, (view) => {
               >{{ i18n.t('admin_sync_interval_badge', { seconds: s.sync_interval_seconds }) }}</span>
             </span>
           </label>
-          <p v-if="syncableSources.length === 0" class="col-span-full text-sm text-muted dark:text-gray-400 py-4 text-center">{{ i18n.t('sync_no_sources') }}</p>
+          <p v-if="sourcesLoading" class="col-span-full py-4 text-center text-sm">{{ i18n.t('home_loading') }}</p>
+          <p v-else-if="sourcesFailed" class="col-span-full py-4 text-center text-sm" role="alert">
+            {{ i18n.t('sources_failed') }}
+            <button class="ml-3 text-accent underline" @click="loadSources">{{ i18n.t('try_again') }}</button>
+          </p>
+          <p v-else-if="syncableSources.length === 0" class="col-span-full text-sm text-muted dark:text-gray-400 py-4 text-center">{{ i18n.t('sync_no_sources') }}
+            <router-link class="ml-2 text-accent underline" to="/settings?tab=yuedu">{{ i18n.t('admin_yuedu_import_personal') }}</router-link>
+          </p>
         </div>
 
         <div class="flex flex-wrap items-center gap-3 mb-1">

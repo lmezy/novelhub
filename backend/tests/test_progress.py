@@ -122,8 +122,53 @@ async def test_list_progress_serializes_a_cleared_chapter_pointer():
     )
     row.updated_at = datetime(2026, 9, 19, 10, 0, 0)
     db = AsyncMock()
-    db.scalars.return_value = [row]
+    from app.models import Book
+    book = Book(id="book-1", title="山风", cover="local.jpg")
+    db.execute.return_value = [(row, book, None, None, None, None, None, 12)]
 
     result = await list_progress("u1", _admin(), db)
 
     assert ReadingProgressOut.model_validate(result[0]).chapter_id is None
+    assert result[0].book_title == "山风"
+    assert result[0].cover == "/api/books/book-1/cover"
+    assert result[0].latest_chapter_number == 12
+    db.execute.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_recent_reads_use_one_query_scoped_to_visible_books():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from app.api.routes.progress import list_progress
+    from app.models import Author, Book, Chapter, ReadingProgress
+
+    engine = create_engine("sqlite://")
+    for model in (Author, Book, Chapter, ReadingProgress):
+        model.__table__.create(engine)
+    with Session(engine) as session:
+        session.add_all([
+            Author(id="a", name="云舟"),
+            Book(id="b", title="山风", author_id="a"),
+            Book(id="other", title="别人的书", owner_id="u2"),
+            Book(id="hidden", title="下架的书", hidden=True),
+            Book(id="stale", title="旧进度"),
+            Chapter(id="c1", book_id="b", title="初雪", chapter_number=1, hash="digest"),
+            Chapter(id="c2", book_id="b", title="归途", chapter_number=2),
+            Chapter(id="c3", book_id="other", title="不可见", chapter_number=3),
+            ReadingProgress(id="p1", user_id="u1", book_id="b", chapter_id="c1", position=33),
+            ReadingProgress(id="p2", user_id="u1", book_id="other", chapter_id="c3"),
+            ReadingProgress(id="p3", user_id="u1", book_id="hidden"),
+            ReadingProgress(id="p4", user_id="u1", book_id="stale", chapter_id="c3"),
+        ])
+        session.commit()
+        db = AsyncMock()
+        db.execute.side_effect = session.execute
+        recent = {item.book_id: item for item in await list_progress("u1", _user(), db)}
+        db.execute.assert_awaited_once()
+        assert set(recent) == {"b", "stale"}
+        assert recent["b"].author_name == "云舟"
+        assert recent["b"].chapter_title == "初雪"
+        assert recent["b"].chapter_hash == "digest"
+        assert recent["b"].chapter_number == 1 and recent["b"].latest_chapter_number == 2
+        assert recent["stale"].chapter_id is None and recent["stale"].chapter_title is None

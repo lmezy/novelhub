@@ -5,6 +5,41 @@ type Locale = "zh" | "en"
 
 const messages: Record<Locale, Record<string, string>> = {
   zh: {
+    home_comic_page: "第 {page} / {total} 页",
+    read_from_start: "从头阅读",
+    search_in_field: "搜索{field}",
+    search_with_sources: "用「{q}」搜书源",
+    search_incomplete: "上次搜索未完成",
+    sources_failed: "书源加载失败",
+    sync_this_source: "同步这个书源",
+    books_filters: "筛选",
+    books_clear: "清除筛选",
+    books_density: "切换每行书籍数量",
+    books_more_columns: "紧凑",
+    books_less_columns: "宽松",
+    home_history: "最近阅读",
+    home_chapter_progress: "本章 {n}%",
+    home_latest_chapter: "更新至第 {n} 章",
+    home_removed: "已从书架移除《{title}》",
+    undo: "撤销",
+    home_group_no_books: "此分组还没有书",
+    home_recent_failed: "最近阅读加载失败",
+    auth_check_failed: "暂时无法连接服务器，登录信息已保留。",
+    auth_retrying: "正在重新连接…",
+    reader_back_good: "返回上次阅读处",
+    reader_load_help: "本章暂时无法加载，请检查连接后重试。",
+    reader_restore_failed: "进度暂时不可用，已暂停自动保存。",
+    reader_save_failed: "进度未保存，请检查连接后重试",
+    reader_restoring: "正在定位到本章 {n}%",
+    toc_start: "首章",
+    toc_current: "当前章",
+    toc_end: "末章",
+    toc_earlier: "加载前面的章节",
+    book_resume_wait: "正在读取进度…",
+    book_resume_retry: "重试读取进度",
+    book_resume_chapter: "继续阅读 · 第 {n} 章",
+    favorite_failed: "书架更新失败，请重试。",
+    try_again: "重试",
     nav_search: "搜索",
     nav_shelf: "书架",
     nav_discover: "发现",
@@ -1067,6 +1102,41 @@ admin_source_name_required: "请输入书源名称",
     book_bookmarks_empty: "暂无书签",
   },
   en: {
+    home_comic_page: "Page {page} of {total}",
+    read_from_start: "Read from start",
+    search_in_field: "Search {field}",
+    search_with_sources: "Search sources for “{q}”",
+    search_incomplete: "Search interrupted",
+    sources_failed: "Could not load sources",
+    sync_this_source: "Sync this source",
+    books_filters: "Filter",
+    books_clear: "Clear filters",
+    books_density: "Change books per row",
+    books_more_columns: "Compact",
+    books_less_columns: "Roomy",
+    home_history: "Recently read",
+    home_chapter_progress: "Chapter {n}%",
+    home_latest_chapter: "Latest chapter {n}",
+    home_removed: "Removed “{title}” from shelf",
+    undo: "Undo",
+    home_group_no_books: "This group has no books yet",
+    home_recent_failed: "Could not load recent reads",
+    auth_check_failed: "Server unavailable. Your sign-in has been kept.",
+    auth_retrying: "Reconnecting…",
+    reader_back_good: "Back to last chapter",
+    reader_load_help: "This chapter could not be loaded. Check your connection and retry.",
+    reader_restore_failed: "Progress unavailable. Autosave is paused.",
+    reader_save_failed: "Progress not saved. Check your connection and retry.",
+    reader_restoring: "Restoring to {n}% of this chapter",
+    toc_start: "First",
+    toc_current: "Current",
+    toc_end: "Last",
+    toc_earlier: "Load earlier chapters",
+    book_resume_wait: "Checking progress…",
+    book_resume_retry: "Retry progress",
+    book_resume_chapter: "Resume · Ch. {n}",
+    favorite_failed: "Could not update the shelf. Please retry.",
+    try_again: "Retry",
     nav_search: "Search",
     nav_shelf: "Bookshelf",
     nav_discover: "Discover",
@@ -2154,5 +2224,15 @@ export const useI18nStore = defineStore("i18n", () => {
 
   const isZh = computed(() => locale.value === "zh")
 
-  return { locale, t, setLocale, toggleLocale, isZh }
+  function authorLabel(name?: string | null) {
+    return !name || name === "Unknown" ? t("admin_unknown_author") : name
+  }
+
+  function bookStatus(status?: string | null) {
+    if (status === "completed") return t("home_completed")
+    if (status === "ongoing") return t("home_ongoing")
+    return !status || status.toLowerCase() === "unknown" ? t("book_unknown_status") : status
+  }
+
+  return { locale, t, setLocale, toggleLocale, isZh, bookStatus, authorLabel }
 })

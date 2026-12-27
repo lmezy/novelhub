@@ -4,7 +4,10 @@ import { useRoute, useRouter } from "vue-router"
 import { useBooksStore, type Book, type Chapter, type CustomTagOnBook, type ShelfGroup } from "../stores/books"
 import { useAuthStore } from "../stores/auth"
 import { useI18nStore } from "../stores/i18n"
+import { waitForProgress } from "../utils/readerProgress"
 import { api } from "../api/client"
+import { hasChapterPrefix } from "../utils/useChunkedList"
+import BookCover from "../components/BookCover.vue"
 import ChapterDirectory from "../components/ChapterDirectory.vue"
 import NavBar from "../components/NavBar.vue"
 import ImageViewer from "../components/ImageViewer.vue"
@@ -20,6 +23,35 @@ const chapters = ref<Chapter[]>([])
 const loading = ref(true)
 const error = ref("")
 const savedChapterId = ref<string | null>(null)
+const savedChapter = computed(() => chapters.value.find(ch => ch.id === savedChapterId.value))
+const resumeLabel = computed(() => {
+  const ch = savedChapter.value
+  if (!ch) return i18n.t("book_start_reading")
+  const marker = ch.title?.match(/^第\s*[零〇一二三四五六七八九十百千两兩\d]+\s*[章节節回話话卷]/)?.[0]
+  if (i18n.isZh && marker) return i18n.t("book_continue_reading") + " · " + marker
+  return i18n.t("book_resume_chapter", { n: ch.chapter_number })
+})
+const progressPending = ref(false)
+const progressFailed = ref(false)
+const favoriteBusy = ref(false)
+const favoriteError = ref(false)
+let loadSeq = 0
+
+async function loadProgress(id: string, seq: number) {
+  progressFailed.value = false
+  progressPending.value = !!auth.user
+  if (!auth.user) return
+  try {
+    await waitForProgress(auth.user.id, id)
+    if (seq !== loadSeq) return
+    const progress = await api.get<{ chapter_id: string } | null>("/progress/" + id)
+    if (seq === loadSeq) savedChapterId.value = progress?.chapter_id ?? null
+  } catch {
+    if (seq === loadSeq) progressFailed.value = true
+  } finally {
+    if (seq === loadSeq) progressPending.value = false
+  }
+}
 interface BookmarkItem {
   id: string
   book_id: string
@@ -122,17 +154,30 @@ function goBack() {
 }
 
 async function toggleFavorite() {
-  if (!book.value) return
-  favorite.value = await store.toggleFavorite(book.value)
-  await loadBookGroups()
+  if (!book.value || favoriteBusy.value) return
+  const seq = loadSeq
+  favoriteBusy.value = true
+  favoriteError.value = false
+  try {
+    const added = await store.toggleFavorite(book.value)
+    if (seq !== loadSeq) return
+    favorite.value = added
+    await loadBookGroups()
+  } catch {
+    if (seq === loadSeq) favoriteError.value = true
+  } finally {
+    if (seq === loadSeq) favoriteBusy.value = false
+  }
 }
 
 async function loadCustomTags() {
+  const seq = loadSeq
   if (!book.value) return
   try {
-    customTags.value = await api.get<CustomTagOnBook[]>("/custom-tags/books/" + book.value.id)
+    const tags = await api.get<CustomTagOnBook[]>("/custom-tags/books/" + book.value.id)
+    if (seq === loadSeq) customTags.value = tags
   } catch {
-    customTags.value = []
+    if (seq === loadSeq) customTags.value = []
   }
 }
 
@@ -302,11 +347,13 @@ async function resetCover() {
 }
 
 async function loadBookmarks() {
+  const seq = loadSeq
   if (!book.value) return
   try {
-    bookmarks.value = await api.get<BookmarkItem[]>("/bookmarks?book_id=" + book.value.id)
+    const items = await api.get<BookmarkItem[]>("/bookmarks?book_id=" + book.value.id)
+    if (seq === loadSeq) bookmarks.value = items
   } catch {
-    bookmarks.value = []
+    if (seq === loadSeq) bookmarks.value = []
   }
 }
 
@@ -318,8 +365,9 @@ async function removeBookmark(id: string) {
 }
 
 function startReading() {
-  if (!book.value) return
-  const target = savedChapterId.value || (chapters.value.length ? chapters.value[0].id : null)
+  if (!book.value || progressPending.value) return
+  if (progressFailed.value) return void loadProgress(book.value.id, loadSeq)
+  const target = savedChapter.value?.id || chapters.value[0]?.id
   if (target) router.push("/books/" + book.value.id + "/chapters/" + target)
 }
 
@@ -332,15 +380,16 @@ async function loadShelfGroups() {
 }
 
 async function loadBookGroups() {
+  const seq = loadSeq
   if (!book.value || !favorite.value) {
     bookGroupIds.value = []
     return
   }
   try {
     const res = await api.get<{ group_ids: string[] }>("/bookshelf/favorites/" + book.value.id + "/groups")
-    bookGroupIds.value = res.group_ids || []
+    if (seq === loadSeq && favorite.value) bookGroupIds.value = res.group_ids || []
   } catch {
-    bookGroupIds.value = []
+    if (seq === loadSeq) bookGroupIds.value = []
   }
 }
 
@@ -437,7 +486,7 @@ async function loadAlternates(bookId?: string) {
   const id = bookId || (route.params.id as string)
   try {
     const res = await api.get<any>("/books/" + id + "/sources")
-    alternates.value = res.sources || []
+    if (route.params.id === id) alternates.value = res.sources || []
   } catch { /* non-critical */ }
 }
 
@@ -462,6 +511,10 @@ function switchSource(id: string) {
  * changed, the component was reused, and nothing re-read the id).
  */
 async function loadBook(bookId: string) {
+  const seq = ++loadSeq
+  favoriteError.value = false
+  favoriteBusy.value = false
+  void loadProgress(bookId, seq)
   loading.value = true
   error.value = ""
   // Reset every per-book piece of state before the new data arrives, so a slow
@@ -485,33 +538,22 @@ async function loadBook(bookId: string) {
   kindStatus.value = ""
   kindError.value = ""
   try {
-    book.value = await store.fetchBook(bookId)
-    kindOverride.value = book.value.kind_override ?? ""
-    favorite.value = book.value.is_favorite || false
-    chapters.value = await store.fetchChapters(bookId)
+    const [details, list] = await Promise.all([store.fetchBook(bookId), store.fetchChapters(bookId)])
+    if (seq !== loadSeq) return
+    book.value = details
+    chapters.value = list
+    kindOverride.value = details.kind_override ?? ""
+    favorite.value = details.is_favorite || false
   } catch (e) {
-    error.value = e instanceof Error ? e.message : i18n.t('book_load_failed')
+    if (seq === loadSeq) error.value = e instanceof Error ? e.message : i18n.t('book_load_failed')
+    return
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
   void (async () => {
     try {
-      // "继续阅读" points at the saved chapter, so it is the one piece of the
-      // secondary data worth asking for first.
-      if (auth.user) {
-        const p = await api.get<any>('/progress/' + bookId)
-        if (p && route.params.id === bookId) savedChapterId.value = p.chapter_id
-      }
-      // Everything below belongs to the book that is on screen now; drop the
-      // results of a request the user already navigated away from.
-      if (route.params.id !== bookId) return
-      await loadCustomTags()
-      await loadCategories()
-      initCategorySelection()
-      await loadShelfGroups()
-      await loadBookGroups()
-      await loadAlternates(bookId)
-      await loadBookmarks()
+      await Promise.all([loadCustomTags(), loadCategories(), loadShelfGroups(), loadBookGroups(), loadAlternates(bookId), loadBookmarks()])
+      if (seq === loadSeq) initCategorySelection()
     } catch { /* secondary data must never break the page */ }
   })()
 }
@@ -549,19 +591,21 @@ watch(
               :title="i18n.t('image_viewer_open')"
               class="relative aspect-[2/3] w-24 shrink-0 cursor-zoom-in overflow-hidden rounded-xl bg-paper shadow-md dark:bg-gray-800 sm:w-36"
             >
-              <img :src="book.cover" :alt="book.title" class="h-full w-full object-cover" />
+              <BookCover :src="book.cover" :title="book.title" :author="i18n.authorLabel(book.author_name)" priority class="h-full w-full" />
               <span aria-hidden="true" class="absolute bottom-1.5 right-1.5 rounded-md bg-black/65 px-1.5 py-0.5 text-sm text-white">
                 ⤢
               </span>
             </button>
+            <BookCover v-else-if="showCovers" :title="book.title" :author="i18n.authorLabel(book.author_name)" class="aspect-[2/3] w-24 shrink-0 rounded-xl sm:w-36" />
             <div class="min-w-0 flex-1">
               <h1 class="mb-2 break-words text-xl font-bold leading-tight sm:text-3xl">{{ book.title }}</h1>
               <button
-                v-if="book.author_name"
+                v-if="book.author_name && book.author_name !== 'Unknown'"
                 @click="searchByField('author', book.author_name)"
                 :title="i18n.t('book_author_search')"
                 class="mb-2 break-words text-left text-sm text-muted transition-colors hover:text-accent dark:text-gray-400"
               >{{ book.author_name }}</button>
+              <span v-else class="block text-xs text-muted dark:text-gray-400">{{ i18n.t('admin_unknown_author') }}</span>
               <div class="flex flex-wrap items-center gap-1.5">
                 <span
                   v-if="book.kind"
@@ -572,7 +616,7 @@ watch(
                   :class="book.status === 'completed'
                     ? 'bg-green-100 text-green-800 dark:bg-green-900/60 dark:text-green-200'
                     : 'bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300'"
-                >{{ book.status || i18n.t('book_unknown_status') }}</span>
+                >{{ i18n.bookStatus(book.status) }}</span>
                 <span
                   v-if="book.is_public && book.all_ages_confirmed"
                   class="rounded-full bg-green-100 px-2 py-1 text-xs text-green-800 dark:bg-green-900/60 dark:text-green-200"
@@ -587,12 +631,15 @@ watch(
           <div class="mt-4 flex flex-wrap items-stretch gap-2">
             <button
               @click="startReading"
-              :disabled="chapters.length === 0"
+              :disabled="progressPending || chapters.length === 0"
               class="inline-flex min-h-11 flex-1 items-center justify-center whitespace-nowrap rounded-xl bg-accent px-4 text-sm font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-40 sm:flex-none"
-            >{{ savedChapterId ? i18n.t('book_continue_reading') : i18n.t('book_start_reading') }}</button>
+            >{{ progressPending ? i18n.t('book_resume_wait') : progressFailed ? i18n.t('book_resume_retry')
+              : resumeLabel }}</button>
+            <router-link v-if="progressFailed && chapters.length" class="detail-action" :to="'/books/' + book.id + '/chapters/' + chapters[0].id + '?position=0'">{{ i18n.t('read_from_start') }}</router-link>
             <button
               @click="toggleFavorite"
               :aria-pressed="favorite"
+              :disabled="favoriteBusy"
               class="detail-action"
               :class="{ 'text-accent': favorite }"
             >{{ favorite ? i18n.t('book_favorite_added') : i18n.t('book_favorite') }}</button>
@@ -601,6 +648,7 @@ watch(
             </a>
           </div>
 
+          <p v-if="favoriteError" role="alert" class="mt-2 text-sm text-red-500">{{ i18n.t('favorite_failed') }}</p>
           <div v-if="book.tag_names?.length || book.category_names?.length" class="mt-4 flex flex-wrap gap-1.5">
             <template
               v-for="tag in book.tag_names"
@@ -645,7 +693,7 @@ watch(
           <p class="whitespace-pre-line break-words text-sm leading-relaxed text-muted dark:text-gray-300">{{ book.description }}</p>
         </section>
 
-        <div class="mb-8 space-y-2">
+        <div class="mb-5 space-y-2">
           <div class="flex flex-wrap items-center gap-2">
             <button
               v-if="alternates.length > 1"
@@ -794,8 +842,8 @@ watch(
           <p v-if="categoryError" class="text-xs text-red-600 mt-2">{{ categoryError }}</p>
         </section>
 
-        <section class="mb-8">
-          <h2 class="text-lg font-semibold mb-3">{{ i18n.t('book_custom_tags') }}</h2>
+        <details v-if="editing || customTags.length" class="mb-5" :open="editing">
+          <summary class="mb-3 cursor-pointer text-base font-semibold">{{ i18n.t('book_custom_tags') }} ({{ customTags.length }})</summary>
           <div v-if="customTags.length" class="flex flex-wrap gap-2 mb-3">
             <template
               v-for="tag in customTags"
@@ -852,10 +900,10 @@ watch(
             >{{ i18n.t('book_tag_add') }}</button>
           </div>
           <p v-if="tagError" class="text-xs text-red-600 mt-2">{{ tagError }}</p>
-        </section>
+        </details>
 
-        <section v-if="favorite" class="mb-8">
-          <h2 class="text-lg font-semibold mb-3">{{ i18n.t('book_shelf_groups') }}</h2>
+        <details v-if="favorite && editing" open class="mb-5">
+          <summary class="mb-3 cursor-pointer text-base font-semibold">{{ i18n.t('book_shelf_groups') }} ({{ bookGroupIds.length }})</summary>
           <div v-if="shelfGroups.length" class="flex flex-wrap gap-3 mb-3">
             <label v-for="g in shelfGroups" :key="g.id" class="inline-flex items-center gap-1.5 text-sm cursor-pointer">
               <input type="checkbox" :value="g.id" v-model="bookGroupIds" class="rounded" />
@@ -869,15 +917,15 @@ watch(
             class="px-3 py-1.5 rounded bg-accent text-white text-xs font-medium hover:opacity-90 disabled:opacity-50"
           >{{ i18n.t('book_group_save') }}</button>
           <p v-if="groupError" class="text-xs text-red-600 mt-2">{{ groupError }}</p>
-        </section>
+        </details>
 
-        <section class="mb-8">
+        <section v-if="bookmarks.length || editing" class="mb-5">
           <h2 class="text-lg font-semibold mb-3">{{ i18n.t('book_bookmarks_title') }} ({{ bookmarks.length }})</h2>
           <p v-if="bookmarks.length === 0" class="text-xs text-muted dark:text-gray-400">{{ i18n.t('book_bookmarks_empty') }}</p>
           <div v-else class="divide-y divide-border border border-border dark:border-gray-700 rounded-lg bg-surface dark:bg-gray-900">
             <div v-for="bm in bookmarks" :key="bm.id" class="flex items-center gap-2 px-4 py-2.5">
               <router-link
-                :to="'/books/' + book.id + '/chapters/' + bm.chapter_id"
+                :to="'/books/' + book.id + '/chapters/' + bm.chapter_id + '?position=' + bm.position"
                 class="min-w-0 flex-1 no-underline"
               >
                 <span class="block truncate text-sm hover:text-accent">
@@ -894,7 +942,7 @@ watch(
           </div>
         </section>
 
-        <section id="book-chapters" class="scroll-mt-20">
+        <section id="book-chapters" class="scroll-mt-28 sm:scroll-mt-20">
           <h2 class="text-lg font-semibold mb-3">
             {{ i18n.t('book_chapters') }}
             <span class="text-sm font-normal text-muted dark:text-gray-400">({{ chapters.length }})</span>
@@ -902,15 +950,17 @@ watch(
 
           <p v-if="chapters.length === 0" class="text-muted dark:text-gray-400 text-sm">{{ i18n.t('book_no_chapters') }}</p>
 
-          <ChapterDirectory v-else :key="book.id" :chapters="chapters" v-slot="{ chapter: ch }"
+          <ChapterDirectory v-else :key="book.id" :chapters="chapters" :current-id="savedChapterId" v-slot="{ chapter: ch }"
             class="rounded-2xl border border-border bg-surface p-3 dark:border-gray-800 dark:bg-gray-900"
           >
             <router-link
               :to="'/books/' + book.id + '/chapters/' + ch.id"
+              :aria-current="ch.id === savedChapterId ? 'page' : undefined"
+              :class="{ 'text-accent font-semibold bg-accent/5': ch.id === savedChapterId }"
               class="flex min-h-12 items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-accent/5"
             >
               <span class="flex min-w-0 items-baseline gap-2 text-sm">
-                <span class="shrink-0 tabular-nums text-muted dark:text-gray-400">{{ ch.chapter_number }}.</span>
+                <span v-if="hasChapterPrefix(ch)" class="shrink-0 tabular-nums text-muted dark:text-gray-400">{{ ch.chapter_number }}.</span>
                 <span class="break-words">{{ ch.title || i18n.t('book_chapter', { n: ch.chapter_number }) }}</span>
               </span>
               <span aria-hidden="true" class="shrink-0 text-xs text-muted dark:text-gray-400">&rarr;</span>
