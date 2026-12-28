@@ -25,6 +25,8 @@ class RemoteBook:
     tags: list[str] = field(default_factory=list)
     cover_url: str | None = None
     is_r18: bool = False
+    # A forum account is not necessarily the credited author of a work.
+    submitter: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)

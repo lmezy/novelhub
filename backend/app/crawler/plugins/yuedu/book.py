@@ -14,7 +14,9 @@ from app.crawler.base import RemoteChapter
 from app.crawler.plugins.yuedu.common import logger
 from app.crawler.plugins.yuedu.errors import is_transient_transport_error
 from app.crawler.plugins.yuedu.page_kind import PageKindMixin
-from app.crawler.plugins.yuedu.post import article_chapters, read_article, use_article_body
+from app.crawler.plugins.yuedu.post import (
+    apply_article_rules, article_chapters, article_selector, read_article, use_article_body,
+)
 from app.crawler.plugins.yuedu.selectors import TOC_LINK_PATH_RE
 from app.crawler.plugins.yuedu.selectors import TOC_LINK_TEXTS
 from bs4 import BeautifulSoup
@@ -255,16 +257,27 @@ class BookMixin:
         generic_author = self._clean_author(str(generic.get("author") or "").strip())
         soup = BeautifulSoup(html, "lxml")
         article = None
-        # Some self-post rules search for a common character in the entire
-        # HTML and slice from there. A multi-heading name confirms that the
-        # rule is not scoped to the article. Leave precise rules untouched.
-        if (len(toc) == 1 and "\n" in str(info.get("name") or "")
+        content_rules = self.config.get("ruleContent") or {}
+        selector = article_selector(content_rules)
+        # Only use an inline body when one TOC entry unambiguously refers to
+        # this page and its heading agrees with the selected article.
+        if (len(toc) == 1 and (selector or "\n" in str(info.get("name") or ""))
                 and str(toc[0].get("chapterUrl") or "").rstrip("/") == identity_url.rstrip("/")):
-            article = read_article(soup, str(info["name"]), url)
+            article = read_article(soup, str(info.get("name") or ""), url, selector)
         labelled_author = "" if article else self._clean_author(self._extract_labelled_author(soup))
+        submitter = None
         if article:
             info["name"] = article.title
-            info["author"] = rule_author if rule_author and not self._looks_like_invalid_author(rule_author) else article.author
+            # A forum's generic page author can be the uploader. Preserve
+            # dedicated work-author rules when they identify a different person.
+            if selector == "forum":
+                poster = soup.select_one("meta[name=author][content]")
+                if poster:
+                    submitter = self._clean_author(poster["content"]) or None
+            info["author"] = article.author or ("" if rule_author == submitter else rule_author)
+        elif (rule_author and labelled_author != rule_author and labelled_author.startswith(rule_author)
+                and self._matches_author_link(soup, rule_author)):
+            info["author"] = rule_author
         elif labelled_author and not self._looks_like_invalid_author(labelled_author):
             info["author"] = labelled_author
         elif not rule_author or self._looks_like_invalid_author(rule_author):
@@ -334,7 +347,7 @@ class BookMixin:
                 ch_url = self._make_absolute(ch_url, identity_url)
             if urlparse(ch_url).scheme not in ("http", "https"):
                 continue
-            title = str(title or "").strip() or f"Chapter {chapter_num + 1}"
+            title = re.sub(r"[ \t]*\t[ \t]*", " ", str(title or "").strip()) or f"Chapter {chapter_num + 1}"
             # Forum sources frequently model a post as a one-chapter book and
             # intentionally return the same URL from ruleToc. Keep it as a
             # fallback rather than discarding it as a book-detail URL.
@@ -419,8 +432,12 @@ class BookMixin:
                 chapter_number=1,
             )]
         chapters = self._dedupe_chapters(chapters, identity_url)
-        if article and self_chapter_title and len(chapters) == 1 and use_article_body(self.config.get("ruleContent")):
-            chapters = article_chapters(article, url, book_title)
+        if article and self_chapter_title and chapters and (selector or use_article_body(content_rules)):
+            if selector:
+                article = apply_article_rules(article, content_rules, self.engine._apply_replace_regex)
+            # A real linked table of contents takes precedence over headings
+            # inside the opening instalment. Keep every linked part intact.
+            chapters[:1] = article_chapters(article, url, book_title, split=len(chapters) == 1)
         if not chapters:
             # The page loaded but gave us nothing to read: remember what the
             # site actually answered so the sync error can say why.
@@ -440,6 +457,7 @@ class BookMixin:
             chapters=chapters,
             tags=tags,
             cover_url=cover_url or None,
+            submitter=submitter,
         )
 
     async def _extend_paginated_toc(

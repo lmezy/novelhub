@@ -1,6 +1,7 @@
 """Resolve a self-referencing TOC on a page with one structured article."""
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
@@ -43,14 +44,43 @@ def use_article_body(rules: object) -> bool:
     )
 
 
-def read_article(soup: BeautifulSoup, raw_name: str, url: str) -> Article | None:
+def article_selector(rules: dict) -> str:
+    """Recognise only direct selectors for the body of a self-referencing post."""
+    if not isinstance(rules, dict) or rules.get("nextContentUrl") or rules.get("sourceRegex"):
+        return ""
+    target = str(rules.get("content") or "").split("||", 1)[0].split("##", 1)[0]
+    target = target.strip().removeprefix("@css:").strip()
+    return {
+        "#content-section pre@text": "forum",
+        ".content-section pre@text": "forum",
+        "class.post-body@html": "blog",
+        ".post-body@html": "blog",
+        ".entry-content p@text": "paragraphs",
+    }.get(target, "")
+
+
+def read_article(soup: BeautifulSoup, raw_name: str, url: str, selector: str = "") -> Article | None:
     # Only trust a unique, matching article. Multi-post archive pages, and
     # rules addressing other fields, keep the source's ordinary behaviour.
-    entries = soup.select(".post > .entry, .post > .entry-content, article > .entry-content")
+    if selector == "forum":
+        entries = soup.select("#content-section pre, .content-section pre")
+    elif selector == "blog":
+        entries = soup.select(".post-body")
+    elif selector == "paragraphs":
+        entries = soup.select("article .entry-content")
+    else:
+        entries = soup.select(".post > .entry, .post > .entry-content, article > .entry-content")
     if len(entries) != 1:
         return None
     entry = entries[0]
-    heading = entry.parent.find(["h1", "h2"], recursive=False)
+    if selector == "forum":
+        headings = soup.select(".main-title")
+        heading = headings[0] if len(headings) == 1 else None
+    elif selector in ("blog", "paragraphs"):
+        parent = entry.find_parent("article") or entry.find_parent(class_="post") or entry.parent
+        heading = parent.select_one(".post-title, .entry-title, h1, h2, h3")
+    else:
+        heading = entry.parent.find(["h1", "h2"], recursive=False)
     if not heading:
         return None
 
@@ -76,7 +106,8 @@ def read_article(soup: BeautifulSoup, raw_name: str, url: str) -> Article | None
 
     for node in entry.select(
         "script, style, iframe, noscript, ins, nav, aside, footer, .navigation, "
-        ".postmetadata, .post-meta, .entry-footer, .advertisement, .ads, .ad, .related-posts"
+        ".postmetadata, .post-meta, .entry-footer, .advertisement, .ads, .ad, .related-posts, "
+        ".blog-pager, .post-navigation, .relatedChapterList"
     ):
         node.decompose()
     for image in entry.select("img"):
@@ -97,7 +128,15 @@ def read_article(soup: BeautifulSoup, raw_name: str, url: str) -> Article | None
     for node in entry.select("p, div, h1, h2, h3, h4, pre, li"):
         node.insert_before("\n")
         node.insert_after("\n")
-    lines = [s.strip() for s in entry.get_text().splitlines() if s.strip()]
+    if selector == "paragraphs":
+        text = "\n".join(node.get_text() for node in entry.select("p, h2, h3, h4"))
+    else:
+        text = entry.get_text()
+    lines = [s.strip() for s in text.splitlines() if s.strip()]
+    if selector == "forum":
+        # A category badge and the thread subject often precede the byline.
+        while lines and re.fullmatch(r"#[^\s#]{1,12}", lines[0]):
+            lines.pop(0)
     if lines and compact(lines[0]) in (title, heading_text):
         lines.pop(0)
     for index, line in enumerate(lines[:6]):
@@ -111,15 +150,39 @@ def read_article(soup: BeautifulSoup, raw_name: str, url: str) -> Article | None
     return Article(title, author, lines)
 
 
-def article_chapters(article: Article, url: str, book_title: str) -> list[RemoteChapter]:
+def apply_article_rules(article: Article, rules: dict, replace: Callable[[str, str], str]) -> Article:
+    # An HTML rule like '作者…\n' can consume every paragraph on a minified
+    # page. Run replacements on the extracted lines, before identifying headings.
+    text = "\n".join(article.lines)
+    selector = str(rules.get("content") or "").split("||", 1)[0]
+    if "##" in selector:
+        text = replace(text, selector)
+    if rules.get("replaceRegex"):
+        text = replace(text, rules["replaceRegex"])
+    return Article(article.title, article.author, [line.strip() for line in text.splitlines() if line.strip()])
+
+
+def article_chapters(article: Article, url: str, book_title: str, *, split: bool = True) -> list[RemoteChapter]:
     """Use explicit standalone headings only. Never follow previous/next post links."""
     lines = article.lines
     if not lines:
         raise ValueError("文章正文为空，请检查书源的正文规则")
     heads = [i for i, line in enumerate(lines) if len(line) <= 48 and _HEADING.fullmatch(line)]
+    # Some posts list the entire TOC and then repeat the exact headings over
+    # the text. Remove that prefix only after matching every item in order.
+    if split and re.fullmatch(r"目\s*[录錄]\s*[:：]?", lines[0]) and len(heads) >= 4 and len(heads) % 2 == 0:
+        count = len(heads) // 2
+        index = heads[:count]
+        sections = heads[count:]
+        names = [re.sub(r"\s+", "", lines[i]) for i in heads]
+        if (index == list(range(1, count + 1)) and names[:count] == names[count:]
+                and len(set(names[:count])) == count
+                and all(b > a + 1 for a, b in zip(sections, [*sections[1:], len(lines)]))):
+            lines = lines[count + 1:]
+            heads = [i - count - 1 for i in sections]
     # A lone reference in the middle of a story or a list of chapter names
     # without bodies is not a TOC. Keep all introductory paragraphs.
-    if (not heads or heads[0] > 5 or (len(heads) == 1 and heads[0] != 0)
+    if (not split or not heads or heads[0] > 5 or (len(heads) == 1 and heads[0] != 0)
             or any(b <= a + 1 for a, b in zip(heads, [*heads[1:], len(lines)]))):
         return [RemoteChapter(url, book_title, url, 1, inline_content="\n".join(lines))]
     chapters = []

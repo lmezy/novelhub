@@ -21,6 +21,17 @@ IMAGE_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
 ALT_RE = re.compile(r"""alt\s*=\s*["']([^"']*)["']""", re.IGNORECASE)
 TAG_RE = re.compile(r"<[^>]+>")
 
+# Three consecutive controls at the very end, including the keyboard arrows.
+# An isolated reference to turning a page in the story is ordinary text.
+_READER_PAGER = re.compile(
+    r"(?:^|\n)\s*(?:上一[章页頁]|没有了|沒有了)\s*[(（]←[)）]\s*"
+    r"(?:返回)?目[录錄]\s*(?P<next>下一[章页頁]|没有了|沒有了)\s*[(（]→[)）]\s*$"
+)
+
+
+def reader_pager(text: str) -> re.Match | None:
+    return _READER_PAGER.search(text, max(0, len(text) - 200))
+
 #: Below this many visible characters the body is "images only".
 MIN_TEXT_CHARS = 40
 #: How many *other* book titles must appear as alt text before it is a wall.

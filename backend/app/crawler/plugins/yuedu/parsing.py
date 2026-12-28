@@ -521,6 +521,18 @@ class ParsingMixin:
             if content:
                 return content.split(",")[0].strip()
         return ""
+
+    def _matches_author_link(self, soup: BeautifulSoup, author: str) -> bool:
+        """Prefer a rule reading the book's own author profile over SEO prose."""
+        rule = str((self.config.get("ruleBookInfo") or {}).get("author") or "")
+        if "/author/" not in rule:
+            return False
+        return any(
+            not self._inside_navigation(link) and not link.find_parent("aside")
+            and self._clean_author(link.get_text(" ", strip=True)) == author
+            for link in soup.select("a[href*='/author/']")
+        )
+
     def _clean_author(self, author: str | None) -> str:
         text = str(author or "").strip()
         if not text:

@@ -9,6 +9,7 @@ the chapter.
 
 from app.crawler.base import RemoteChapter
 from app.services.book_kind import is_comic_content, is_comic_source
+from app.services.content_quality import reader_pager
 from app.crawler.plugins.yuedu.common import logger
 from app.crawler.plugins.yuedu.rule_engine import YueduRuleEngine
 from app.crawler.plugins.yuedu.selectors import CHAPTER_CHROME_PHRASES
@@ -18,7 +19,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from itertools import groupby
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import parse_qsl, urljoin
 from urllib.parse import urlparse
 import asyncio
 import json
@@ -27,6 +28,36 @@ import re
 
 
 IMAGE_LINE = re.compile(r"!\[[^\]]*\]\((\S+)\)")
+
+
+def _next_prose_page(html: str, first: str, current: str, number: int) -> str:
+    """A reader footer may paginate prose even when nextContentUrl is absent."""
+    original = urlparse(first)
+    stem, dot, ext = original.path.rpartition(".")
+    original_query = dict(parse_qsl(original.query, keep_blank_values=True))
+    soup = BeautifulSoup(html, "lxml")
+    for link in soup.select("#chapter-content a[href], .chapter-content a[href], article.reader-body a[href]"):
+        label = re.sub(r"\s+", "", link.get_text())
+        if not re.fullmatch(r"下一[页頁](?:[(（]→[)）])?", label):
+            continue
+        try:
+            target = urljoin(current, link["href"]).split("#", 1)[0]
+            parsed = urlparse(target)
+        except ValueError:
+            continue
+        if (parsed.scheme, parsed.netloc, parsed.params) != (original.scheme, original.netloc, original.params):
+            continue
+        query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        # Follow only the next numbered page of this chapter. An arbitrary
+        # same-site link, even one labelled "下一页", may start another book.
+        if dot and ext in ("html", "htm", "shtml") and query == original_query:
+            if parsed.path in (f"{stem}_{number}.{ext}", f"{stem}-{number}.{ext}"):
+                return target
+        if parsed.path == original.path:
+            for key in ("page", "p"):
+                if query == {**original_query, key: str(number)}:
+                    return target
+    return ""
 
 
 class ChapterMixin:
@@ -104,6 +135,11 @@ class ChapterMixin:
             "tag": str(getattr(chapter, "tags", "") or ""),
         })
         content = self._extract_chapter_page(chapter_engine, html, fetch_url)
+        footer = reader_pager(content)
+        if footer:
+            content = content[:footer.start()].strip()
+            if not content:
+                raise ValueError("章节页只有翻页按钮，没有正文")
         parts = [content] if content else []
 
         # Follow nextContentUrl for multi-page chapters.  Manga/photo albums
@@ -117,9 +153,9 @@ class ChapterMixin:
         gallery_mode = has_manifest or image_source or is_comic_content(content)
         # A declared pagination rule is authoritative for ordinary image
         # sources. Manifest-based albums also expose a separate viewer link.
-        use_gallery_link = has_manifest or (
-            gallery_mode and not (self.config.get("ruleContent") or {}).get("nextContentUrl")
-        )
+        next_rule = (self.config.get("ruleContent") or {}).get("nextContentUrl")
+        use_gallery_link = has_manifest or (gallery_mode and not next_rule)
+        infer_prose_pages = not gallery_mode and not next_rule
         limit_setting = "YUEDU_GALLERY_MAX_PAGES" if gallery_mode else "YUEDU_CONTENT_MAX_PAGES"
         max_pages = self._page_limit(limit_setting, 0 if gallery_mode else 200)
         parallelism = self._thread_count()
@@ -164,8 +200,13 @@ class ChapterMixin:
                 seen.add(page_key(neighbour))
         pending: deque[str] = deque()
 
-        def enqueue(page_html: str, page_url: str) -> None:
+        def enqueue(page_html: str, page_url: str, pager: re.Match | None, next_number: int) -> None:
             links = chapter_engine.get_next_content_urls(page_html, page_url)
+            if infer_prose_pages and pager and pager["next"] in ("下一页", "下一頁"):
+                link = _next_prose_page(page_html, fetch_url, page_url, next_number)
+                if not link or page_key(link) in seen:
+                    raise ValueError("正文仍有下一页，但未找到同章的连续分页链接，请检查书源分页规则")
+                links.append(link)
             if use_gallery_link:
                 gallery_next = self._gallery_next_url(
                     page_html, page_url, require_page_label=not (has_manifest or image_source),
@@ -179,7 +220,7 @@ class ChapterMixin:
                         seen.add(key)
                         pending.append(link)
 
-        enqueue(html, fetch_url)
+        enqueue(html, fetch_url, footer, 2)
         pages_fetched = 0
         seen_parts = {content}
         repeats = 0
@@ -203,14 +244,19 @@ class ChapterMixin:
                     raise ValueError(f"章节分页在源站已被删除：{next_url}")
                 chapter_engine.set_page_url(next_url)
                 next_part = self._extract_chapter_page(chapter_engine, next_html, next_url)
+                pager = reader_pager(next_part)
+                if pager:
+                    next_part = next_part[:pager.start()].strip()
                 if (not next_part.strip() or self._content_is_chapter_chrome(next_part)
                         or (next_part == next_html and re.search(r"<(?:html|!doctype)\b", next_html, re.I))):
                     raise ValueError(f"章节分页未解析出正文：{next_url}")
                 if self._content_is_blocked(next_part):
                     raise self._blocked_page_error(next_url)
+                if infer_prose_pages and next_part in seen_parts:
+                    raise ValueError("章节分页返回相同内容，请检查书源分页规则")
                 parts.append(next_part)
                 pages_fetched += 1
-                enqueue(next_html, next_url)
+                enqueue(next_html, next_url, pager, pages_fetched + 2)
                 # A broken next rule can mint a fresh URL forever for the
                 # same viewer page. Report the loop instead of saving a
                 # partial album as a successful chapter.
