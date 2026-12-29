@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue"
-import { useRouter } from "vue-router"
-import { useBooksStore, type Book, type ShelfGroup } from "../stores/books"
+import { computed, nextTick, onMounted, ref, watch } from "vue"
+import { onBeforeRouteLeave, useRouter } from "vue-router"
+import { useBooksStore, type Book, type FavoriteBook, type ShelfGroup, type ShelfProgress } from "../stores/books"
 import { useAuthStore } from "../stores/auth"
 import { useI18nStore } from "../stores/i18n"
-import { savedAnchor, waitForProgress } from "../utils/readerProgress"
+import { savedComicPage, waitForProgress } from "../utils/readerProgress"
 import { api } from "../api/client"
 import NavBar from "../components/NavBar.vue"
 import BookCover from "../components/BookCover.vue"
@@ -13,17 +13,10 @@ const store = useBooksStore()
 const auth = useAuthStore()
 const i18n = useI18nStore()
 const router = useRouter()
-interface ShelfProgress {
-  book_id: string
-  chapter_id: string | null
-  position: number
+interface RecentProgress extends ShelfProgress {
   book_title?: string
   author_name?: string | null
   cover?: string | null
-  chapter_title?: string | null
-  chapter_number?: number | null
-  chapter_hash?: string | null
-  latest_chapter_number?: number | null
 }
 
 type RecentBook = Pick<Book, "id" | "title" | "author_name" | "cover">
@@ -38,23 +31,32 @@ function chapterName(progress: ShelfProgress) {
 
 function progressLabel(p: ShelfProgress) {
   if (auth.user && p.chapter_id && p.chapter_hash) {
-    const anchor = savedAnchor({ user_id: auth.user.id, book_id: p.book_id, chapter_id: p.chapter_id }, p.chapter_hash, p.position)
-    if (anchor?.pages) {
-      const page = Math.round((anchor.pages - 1) * anchor.percent / 100) + 1
-      return i18n.t("home_comic_page", { page, total: anchor.pages })
-    }
+    const page = savedComicPage({ user_id: auth.user.id, book_id: p.book_id, chapter_id: p.chapter_id }, p.chapter_hash, p.position)
+    if (page) return i18n.t("home_comic_page", page)
   }
   return i18n.t("home_chapter_progress", { n: p.position })
 }
 
-const lastReads = computed(() => new Map(recentReads.value
-  .filter(entry => entry.progress.chapter_id)
-  .map(({ progress }) => [progress.book_id, progress])))
-const updatedBooks = computed(() => new Map(recentReads.value
-  .filter(({ progress: p }) => p.latest_chapter_number && p.chapter_number && p.latest_chapter_number > p.chapter_number)
-  .map(({ progress: p }) => [p.book_id, p.latest_chapter_number!])))
+const lastReads = computed(() => {
+  const byBook = new Map<string, ShelfProgress>()
+  for (const book of favoriteBooks.value) {
+    if (book.progress?.chapter_id) byBook.set(book.id, book.progress)
+  }
+  // The recent list waits for saves from a just-closed reader. It also
+  // provides a fallback for servers without progress on favorites.
+  for (const { progress } of recentReads.value) {
+    if (progress.chapter_id) byBook.set(progress.book_id, progress)
+    else byBook.delete(progress.book_id)
+  }
+  return byBook
+})
+function laterChapter(id: string) {
+  const p = lastReads.value.get(id)
+  return p?.chapter_number != null && p.latest_chapter_number != null && p.latest_chapter_number > p.chapter_number
+    ? p.latest_chapter_number : null
+}
 let recentRequest = 0
-const favoriteBooks = ref<Book[]>([])
+const favoriteBooks = ref<FavoriteBook[]>([])
 const favoriteLoading = ref(true)
 const favoriteError = ref("")
 let favoritesRequest = 0
@@ -63,7 +65,9 @@ const managingShelf = ref(false)
 const batchDeleting = ref(false)
 const batchRemoving = ref(false)
 const groups = ref<ShelfGroup[]>([])
-const activeGroupId = ref("")
+const scope = computed(() => JSON.stringify([auth.user?.id, auth.user?.role, auth.user?.r18_enabled, auth.user?.non_r18_enabled]))
+const previous = history.state?.shelf?.scope === scope.value ? history.state.shelf : null
+const activeGroupId = ref<string>(previous?.group || "")
 const groupName = ref("")
 const groupCreating = ref(false)
 const groupSaving = ref(false)
@@ -81,12 +85,45 @@ const invitesLoaded = ref(false)
 // The shelf shows novels and comics on the same page; this keeps them apart
 // without hiding either.  ``all`` keeps the previous mixed behaviour.
 type ShelfKind = "" | "novel" | "comic"
-const shelfKind = ref<ShelfKind>((localStorage.getItem("novelhub_shelf_kind") as ShelfKind) || "")
-const shelfBooks = computed(() =>
-  shelfKind.value
-    ? favoriteBooks.value.filter((book) => (book.kind || "novel") === shelfKind.value)
-    : favoriteBooks.value
-)
+const shelfKind = ref<ShelfKind>(previous?.kind ?? (localStorage.getItem("novelhub_shelf_kind") || ""))
+const shelfQuery = ref<string>(previous?.query || "")
+const readingFilter = ref<"" | "unread" | "read" | "more">(previous?.reading || "")
+const shelfSort = ref<"added" | "read" | "updated" | "title">(previous?.sort || "added")
+const shelfBooks = computed(() => {
+  const term = shelfQuery.value.trim().toLocaleLowerCase()
+  const books = favoriteBooks.value.filter(book => {
+    if (shelfKind.value && (book.kind || "novel") !== shelfKind.value) return false
+    if (readingFilter.value === "more" && !laterChapter(book.id)) return false
+    if (readingFilter.value === "read" && !lastReads.value.has(book.id)) return false
+    if (readingFilter.value === "unread" && lastReads.value.has(book.id)) return false
+    return !term || [book.title, book.author_name, ...(book.tag_names || []), ...(book.category_names || []),
+      ...(book.custom_tags || []).map(t => t.name)].some(value => value?.toLocaleLowerCase().includes(term))
+  })
+  if (shelfSort.value === "read") {
+    const time = (id: string) => lastReads.value.get(id)?.updated_at || ""
+    books.sort((a, b) => time(b.id).localeCompare(time(a.id)))
+  } else if (shelfSort.value === "updated") {
+    books.sort((a, b) => (b.updated_at || "").localeCompare(a.updated_at || ""))
+  } else if (shelfSort.value === "title") {
+    const collator = new Intl.Collator(i18n.isZh ? "zh" : "en", { numeric: true })
+    books.sort((a, b) => collator.compare(a.title, b.title))
+  }
+  return books
+})
+const filtered = computed(() => !!(shelfQuery.value.trim() || readingFilter.value || shelfKind.value || activeGroupId.value))
+function clearShelfFilters() {
+  shelfQuery.value = ""
+  readingFilter.value = ""
+  setShelfKind("")
+  if (activeGroupId.value) void selectGroup("")
+}
+
+// Batch actions must never operate on books hidden by a changed filter.
+watch(shelfBooks, books => {
+  if (!selectedIds.value.length) return
+  const visible = new Set(books.map(book => book.id))
+  selectedIds.value = selectedIds.value.filter(id => visible.has(id))
+})
 const shelfKindCounts = computed(() => ({
   all: favoriteBooks.value.length,
   novel: favoriteBooks.value.filter((book) => (book.kind || "novel") === "novel").length,
@@ -443,7 +480,7 @@ async function loadRecentReads() {
     const id = auth.user.id
     await waitForProgress(id)
     if (request !== recentRequest || auth.user?.id !== id) return
-    const progress = await api.get<ShelfProgress[]>('/progress?user_id=' + encodeURIComponent(id))
+    const progress = await api.get<RecentProgress[]>('/progress?user_id=' + encodeURIComponent(id))
     const visible: typeof recentReads.value = []
     // Older servers only return IDs. Keep their existing four-book fallback.
     const rows = progress.every(p => p.book_title) ? progress : progress.slice(0, 4)
@@ -464,10 +501,21 @@ async function loadRecentReads() {
   }
 }
 
-onMounted(() => {
-  void loadGroups()
-  void loadFavorites()
-  void loadRecentReads()
+onBeforeRouteLeave((_to, from) => {
+  if (history.state?.current !== from.fullPath) return
+  history.replaceState({ ...history.state, shelf: {
+    scope: scope.value, kind: shelfKind.value, group: activeGroupId.value, query: shelfQuery.value,
+    reading: readingFilter.value, sort: shelfSort.value, expanded: showHistory.value,
+  } }, "")
+})
+
+onMounted(async () => {
+  const y = previous && history.state?.scroll?.top
+  await Promise.all([loadGroups(), loadFavorites(), loadRecentReads()])
+  if (!previous || router.currentRoute.value.name !== "home") return
+  showHistory.value = !!previous.expanded
+  await nextTick()
+  if (y && window.scrollY === 0) window.scrollTo(0, y)
 })
 </script>
 
@@ -475,7 +523,7 @@ onMounted(() => {
   <div class="min-h-screen bg-paper text-ink dark:bg-gray-950 dark:text-gray-100">
     <NavBar />
 
-    <main class="mx-auto max-w-6xl space-y-5 px-4 py-4 sm:space-y-7 sm:px-6 sm:py-7">
+    <main class="mx-auto max-w-6xl space-y-3 px-4 py-3 sm:space-y-6 sm:px-6 sm:py-7">
       <header class="flex flex-wrap items-center justify-between gap-3">
         <h1 class="font-serif text-2xl font-semibold tracking-tight sm:text-4xl">{{ i18n.t('home_library') }}</h1>
         <router-link to="/books" class="shelf-button border-accent/35 text-accent dark:border-emerald-300/35 dark:text-emerald-200">
@@ -544,11 +592,17 @@ onMounted(() => {
       </section>
 
       <section aria-labelledby="shelf-favorites-title">
-        <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-baseline gap-2">
             <h2 id="shelf-favorites-title" class="text-lg font-semibold">{{ i18n.t('home_favorites_title') }}</h2>
             <span v-if="!favoriteLoading" class="text-xs tabular-nums text-muted dark:text-gray-400">{{ i18n.t('home_books_count', { n: shelfBooks.length }) }}</span>
           </div>
+          <select v-model="shelfSort" :aria-label="i18n.t('home_sort')" class="shelf-select ml-auto">
+            <option value="added">{{ i18n.t('home_sort_added') }}</option>
+            <option value="read">{{ i18n.t('home_history') }}</option>
+            <option value="updated">{{ i18n.t('home_sort_updated') }}</option>
+            <option value="title">{{ i18n.t('home_sort_title') }}</option>
+          </select>
           <button
             type="button"
             class="shelf-button"
@@ -559,8 +613,9 @@ onMounted(() => {
           </button>
         </div>
 
-        <div class="mb-4 divide-y divide-border rounded-2xl border border-border bg-surface dark:divide-gray-800 dark:border-gray-800 dark:bg-gray-900">
-          <div class="flex flex-wrap items-center gap-2 px-3 py-2 sm:px-4">
+        <div v-if="favoriteLoading || favoriteBooks.length || filtered || managingShelf || groups.length"
+          class="mb-3 grid gap-2 rounded-2xl border border-border bg-surface p-2 dark:border-gray-800 dark:bg-gray-900 lg:grid-cols-2">
+          <div class="flex flex-wrap items-center gap-0.5">
             <button
               v-for="kind in shelfKinds"
               :key="kind.value"
@@ -572,25 +627,30 @@ onMounted(() => {
               {{ i18n.t(kind.label) }}
               <span class="ml-1 text-[11px] opacity-75">{{ shelfKindCounts[kind.count] }}</span>
             </button>
-          </div>
-          <div v-if="groups.length || managingShelf" class="flex items-center justify-between gap-2 px-3 py-2 sm:px-4">
-            <div class="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto whitespace-nowrap [&>button]:shrink-0">
-              <span class="mr-1 text-xs font-medium text-muted dark:text-gray-400">{{ i18n.t('home_group_books') }}</span>
-              <button type="button" class="shelf-filter" :aria-pressed="!activeGroupId" @click="selectGroup('')">{{ i18n.t('home_group_all') }}</button>
-              <button
+            <select v-if="groups.length || activeGroupId" :value="activeGroupId" :aria-label="i18n.t('home_group_books')"
+              class="shelf-select ml-auto max-w-[42%]" @change="selectGroup(($event.target as HTMLSelectElement).value)">
+              <option value="">{{ i18n.t('home_all_groups') }}</option>
+              <option
                 v-for="group in groups.filter(group => group.show || group.id === activeGroupId)"
                 :key="group.id"
-                type="button"
-                class="shelf-filter max-w-full truncate"
-                :aria-pressed="activeGroupId === group.id"
-                @click="selectGroup(group.id)"
-              >{{ group.name }} <span class="ml-1 text-[11px] opacity-75">{{ group.count }}</span></button>
-            </div>
-            <button v-if="managingShelf" type="button" class="shelf-button shrink-0" @click="startManageGroups">{{ i18n.t('home_group_manage') }}</button>
+                :value="group.id"
+              >{{ group.name }} ({{ group.count }})</option>
+            </select>
+          </div>
+          <div class="flex min-w-0 items-center gap-2">
+            <input v-model="shelfQuery" type="search" :placeholder="i18n.t('home_search_shelf')" :aria-label="i18n.t('home_search_shelf')"
+              class="min-h-10 min-w-0 flex-1 rounded-lg border border-border bg-paper px-3 text-base placeholder:text-sm focus:border-accent dark:border-gray-700 dark:bg-gray-800 sm:text-sm" />
+            <select v-model="readingFilter" :aria-label="i18n.t('reader_reading_progress')" class="shelf-select max-w-[45%]">
+              <option value="">{{ i18n.t('home_all_progress') }}</option>
+              <option value="unread">{{ i18n.t('home_unread') }}</option>
+              <option value="read">{{ i18n.t('home_read') }}</option>
+              <option value="more">{{ i18n.t('home_has_more') }}</option>
+            </select>
           </div>
         </div>
 
         <div v-if="managingShelf" class="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-accent/25 bg-accent/5 p-3 text-xs dark:border-gray-700 dark:bg-gray-900">
+          <button type="button" class="shelf-button" @click="startManageGroups">{{ i18n.t('home_group_manage') }}</button>
           <template v-if="shelfBooks.length && !favoriteLoading">
             <label class="mr-2 inline-flex min-h-9 cursor-pointer items-center gap-2">
               <input type="checkbox" :checked="allSelected" class="accent-accent" @change="allSelected ? clearSelection() : selectAll()" />
@@ -619,9 +679,9 @@ onMounted(() => {
         <p v-if="favoriteLoading" role="status" class="py-10 text-center text-sm text-muted dark:text-gray-400">{{ i18n.t('home_loading') }}</p>
         <p v-else-if="favoriteError" role="alert" class="py-10 text-center text-sm text-red-600 dark:text-red-300">{{ favoriteError }} <button class="ml-2 underline" @click="loadFavorites">{{ i18n.t('try_again') }}</button></p>
         <div v-else-if="!shelfBooks.length" class="rounded-2xl border border-dashed border-border bg-surface px-4 py-10 text-center dark:border-gray-800 dark:bg-gray-900">
-          <p class="font-semibold">{{ i18n.t(favoriteBooks.length ? 'home_shelf_kind_empty' : activeGroupId ? 'home_group_no_books' : 'home_shelf_empty') }}</p>
-          <button v-if="activeGroupId" class="shelf-button mt-3" @click="selectGroup('')">{{ i18n.t('home_group_all') }}</button>
-          <p v-else class="mx-auto mt-1 max-w-xs text-sm text-muted dark:text-gray-400">{{ i18n.t(favoriteBooks.length ? 'home_shelf_kind_empty_hint' : 'home_shelf_empty_hint') }}</p>
+          <p class="font-semibold">{{ i18n.t(filtered ? 'home_no_matches' : 'home_shelf_empty') }}</p>
+          <button v-if="filtered" class="shelf-button mt-3 mr-2" @click="clearShelfFilters">{{ i18n.t('books_clear') }}</button>
+          <p v-else class="mx-auto mt-1 max-w-xs text-sm text-muted dark:text-gray-400">{{ i18n.t('home_shelf_empty_hint') }}</p>
           <router-link to="/books" class="shelf-button mt-4 text-accent dark:text-emerald-200">{{ i18n.t('home_goto_books') }}</router-link>
         </div>
         <div v-else class="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
@@ -657,8 +717,9 @@ onMounted(() => {
               >{{ book.author_name }}</button>
               <span v-else class="block text-xs text-muted dark:text-gray-400">{{ i18n.t('admin_unknown_author') }}</span>
               <router-link v-if="lastReads.has(book.id)" :to="readingLink(book, lastReads.get(book.id)!.chapter_id)"
-                class="relative z-10 mt-1 block truncate text-xs leading-5 text-accent hover:underline dark:text-emerald-300">
-                {{ chapterName(lastReads.get(book.id)!) || i18n.t('home_continue') }} · {{ progressLabel(lastReads.get(book.id)!) }}
+                class="relative z-10 mt-1 flex min-h-8 items-center gap-2 rounded-lg bg-accent/5 px-2 text-xs text-accent hover:underline dark:bg-emerald-300/10 dark:text-emerald-300">
+                <span class="truncate">{{ chapterName(lastReads.get(book.id)!) || i18n.t('home_continue') }}</span>
+                <span class="ml-auto shrink-0 tabular-nums">{{ progressLabel(lastReads.get(book.id)!) }} ›</span>
               </router-link>
               <div v-if="book.shelf_group_ids?.length || book.tag_names?.length || book.custom_tags?.length || book.kind === 'comic'" class="mt-2 flex flex-wrap gap-1.5">
                 <span v-if="book.kind === 'comic'" class="rounded-md bg-[#f1e5d8] px-1.5 py-0.5 text-[11px] text-[#704c35] dark:bg-[#473628] dark:text-[#edd7ba]">{{ i18n.t('kind_comics') }}</span>
@@ -686,7 +747,7 @@ onMounted(() => {
               </div>
               <div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted dark:text-gray-400">
                 <span v-if="book.status">{{ i18n.bookStatus(book.status) }}</span>
-                <span v-if="updatedBooks.has(book.id)" class="font-semibold text-accent dark:text-emerald-300">{{ i18n.t('home_latest_chapter', { n: updatedBooks.get(book.id)! }) }}</span>
+                <span v-if="laterChapter(book.id)" class="font-semibold text-accent dark:text-emerald-300">{{ i18n.t('home_latest_chapter', { n: laterChapter(book.id)! }) }}</span>
                 <span v-if="book.updated_at">{{ new Date(book.updated_at).toLocaleDateString() }}</span>
                 <button v-if="auth.isAdmin && managingShelf" type="button" class="relative z-10 text-red-600 hover:underline dark:text-red-300" @click="deleteBook(book.id, book.title)">{{ i18n.t('home_delete_title') }}</button>
               </div>
@@ -787,7 +848,11 @@ onMounted(() => {
 }
 
 .shelf-filter {
-  @apply min-h-9 rounded-lg px-2.5 text-xs font-medium text-muted hover:bg-accent/10 dark:text-gray-400 dark:hover:bg-gray-800;
+  @apply min-h-9 rounded-lg px-2 text-xs font-medium text-muted hover:bg-accent/10 dark:text-gray-400 dark:hover:bg-gray-800;
+}
+
+.shelf-select {
+  @apply min-h-9 min-w-0 rounded-lg border border-border bg-surface px-2 text-xs font-medium dark:border-gray-700 dark:bg-gray-900;
 }
 
 .shelf-filter[aria-pressed="true"] {

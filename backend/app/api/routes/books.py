@@ -5,14 +5,17 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse, Response
 from pydantic import BaseModel
-from sqlalchemy import delete, func, or_, select
-from sqlalchemy.orm import selectinload
+from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy.orm import lazyload, selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.file_response import cached_file_response
 from app.core.config import settings
 from app.core.database import get_db
-from app.models import Book, BookCategory, BookFavorite, BookFavoriteGroup, BookTag, Category, Chapter, Source, Tag, User
+from app.models import (
+    Book, BookCategory, BookFavorite, BookFavoriteGroup, BookTag, Category,
+    Chapter, ReadingProgress, Source, Tag, User,
+)
 from app.services.book_enrichment import analyze_book_text
 from app.services.book_kind import KINDS, classify_stored_book, normalize_kind, refresh_search_kinds
 from app.services import reclassify_progress
@@ -41,6 +44,8 @@ from app.schemas.book import (
     BookPageOut,
     BookSourceAlternate,
     BookSourceAlternatesOut,
+    FavoriteBookOut,
+    FavoriteProgressOut,
     ManualAnalyzeRequest,
     ManualAnalyzeResult,
     ManualBookCreate,
@@ -198,7 +203,7 @@ async def get_books_home(
         _apply_kind_filter(_apply_book_visibility(
             select(Book).options(selectinload(Book.tags), selectinload(Book.categories)),
             user,
-        ), kind).order_by(Book.updated_at.desc()).limit(section_limit)
+        ), kind).order_by(Book.updated_at.desc(), Book.id).limit(section_limit)
     )
     latest_books = list(latest_rows.unique().all())
 
@@ -331,7 +336,7 @@ async def browse_books(
         _apply_kind_filter(_apply_book_visibility(
             query.options(selectinload(Book.tags), selectinload(Book.categories)),
             user,
-        ), kind).order_by(Book.updated_at.desc()).offset(offset).limit(limit)
+        ), kind).order_by(Book.updated_at.desc(), Book.id).offset(offset).limit(limit)
     )
     books = list(rows.unique().all())
     return BookPageOut(
@@ -546,54 +551,59 @@ async def create_book(payload: BookCreate, user: User = Depends(get_current_user
     return book
 
 
-@router.get("/favorites", response_model=list[BookOut])
+@router.get("/favorites", response_model=list[FavoriteBookOut])
 async def list_favorite_books(
     group_id: str | None = None,
     kind: str | None = Query(None, description="novel | comic"),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    # The recent reads endpoint only returns 20 books. Attach the current
+    # user's position to every favorite without fetching chapters per book.
+    latest = (
+        select(func.max(Chapter.chapter_number))
+        .where(Chapter.book_id == Book.id)
+        .correlate(Book)
+        .scalar_subquery()
+    )
     query = (
-        select(Book)
+        select(
+            Book, ReadingProgress, Chapter.id, Chapter.title, Chapter.chapter_number,
+            Chapter.hash, latest,
+        )
+        .select_from(Book)
         .join(BookFavorite, BookFavorite.book_id == Book.id)
+        .outerjoin(ReadingProgress, and_(
+            ReadingProgress.book_id == Book.id, ReadingProgress.user_id == user.id,
+        ))
+        .outerjoin(Chapter, and_(
+            Chapter.id == ReadingProgress.chapter_id, Chapter.book_id == Book.id,
+        ))
         .where(BookFavorite.user_id == user.id)
-        .options(selectinload(Book.tags))
-        .order_by(BookFavorite.created_at.desc())
+        .options(selectinload(Book.tags), lazyload(Book.custom_tags))
+        .order_by(BookFavorite.created_at.desc(), Book.id)
     )
     if group_id:
         query = query.join(
             BookFavoriteGroup,
             BookFavoriteGroup.favorite_id == BookFavorite.id,
         ).where(BookFavoriteGroup.group_id == group_id)
-    if user.role not in ("admin", "super_admin"):
-        query = query.where(or_(
-            Book.owner_id.is_(None),
-            Book.owner_id == user.id,
-            Book.is_public == True,
-        ))
-    query = _apply_kind_filter(query, kind)
-    conditions = []
-    if can_view_all_ages(user):
-        conditions.append(Book.is_r18 == False)
-    if can_view_r18(user):
-        conditions.append(Book.is_r18 == True)
-    query = query.where(or_(*conditions)) if conditions else query.where(Book.id == "__none__")
-    result = await db.scalars(query)
-    books = list(result)
-    custom_tags = await list_book_custom_tags_map(
-        db,
-        [book.id for book in books],
-        user,
-    )
-    shelf_groups = await favorite_group_ids_by_book(
-        db,
-        user.id,
-        [book.id for book in books],
-    )
-    return [
-        _serialize_book(book, user, True, custom_tags, shelf_groups)
-        for book in books
-    ]
+    result = await db.execute(_apply_kind_filter(apply_book_visibility(query, user), kind))
+    rows = result.unique().all()
+    book_ids = [row[0].id for row in rows]
+    custom_tags = await list_book_custom_tags_map(db, book_ids, user)
+    shelf_groups = await favorite_group_ids_by_book(db, user.id, book_ids)
+    favorites = []
+    for book, progress, chapter_id, title, number, digest, last in rows:
+        item = FavoriteBookOut.model_validate(_serialize_book(book, user, True, custom_tags, shelf_groups))
+        if chapter_id:
+            item.progress = FavoriteProgressOut(
+                book_id=book.id, chapter_id=chapter_id, position=progress.position,
+                updated_at=progress.updated_at, chapter_title=title, chapter_number=number,
+                chapter_hash=digest, latest_chapter_number=last,
+            )
+        favorites.append(item)
+    return favorites
 
 
 @router.get("/{book_id}/cover")

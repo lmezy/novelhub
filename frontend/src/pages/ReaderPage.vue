@@ -7,6 +7,7 @@ import { useI18nStore } from "../stores/i18n"
 import { savedAnchor, storePosition, waitForProgress } from "../utils/readerProgress"
 import { api } from "../api/client"
 import { hasChapterPrefix } from "../utils/useChunkedList"
+import { useChapterList } from "../utils/useChapterList"
 import ChapterDirectory from "../components/ChapterDirectory.vue"
 import AIChat from "../components/AIChat.vue"
 import AISelectionToolbar from "../components/AISelectionToolbar.vue"
@@ -46,7 +47,6 @@ const auth = useAuthStore()
 const i18n = useI18nStore()
 
 const chapter = ref<ChapterContent | null>(null)
-const chapters = ref<Chapter[]>([])
 const loading = ref(true)
 const error = ref("")
 const appearance = ref(readReaderAppearance())
@@ -63,6 +63,11 @@ const readingLanguage = computed(() => {
   return undefined
 })
 const showToc = ref(false)
+const tocDialog = ref<HTMLDialogElement | null>(null)
+watch(showToc, open => {
+  if (open) tocDialog.value?.showModal()
+  else tocDialog.value?.close()
+}, { flush: "post" })
 const showAI = ref(false)
 // Text container the selected-passage AI toolbar attaches to (desktop article
 // or the mobile scroll article; the paged mobile layout is column-based).
@@ -126,6 +131,9 @@ interface BookmarkItem {
 }
 
 const bookmarks = ref<BookmarkItem[]>([])
+const bookmarksFailed = ref(false)
+const bookmarksLoading = ref(false)
+const bookmarkError = ref(false)
 const bookmarkBusy = ref(false)
 const bookmarkToast = ref("")
 const tocTab = ref<"toc" | "bookmarks">("toc")
@@ -222,6 +230,7 @@ const enFontStack: Record<string, string> = {
 
 const bookId = computed(() => route.params.bookId as string)
 const chapterId = computed(() => route.params.chapterId as string)
+const { chapters, chaptersPending, chaptersFailed, loadChapterList } = useChapterList(() => bookId.value)
 
 const currentIndex = computed(() => chapters.value.findIndex((c) => c.id === chapterId.value))
 const prevChapter = computed(() =>
@@ -481,7 +490,7 @@ function onMobileScroll() {
   progressTimer = setTimeout(savePosition, 800)
 }
 
-function seekMobileProgress(event: Event) {
+function seekProgress(event: Event) {
   pendingRestorePercent.value = Number((event.target as HTMLInputElement).value)
   applyRestoredPosition()
   if (pendingRestorePercent.value !== null) void loadRemainingContent()
@@ -506,12 +515,17 @@ function flushPageProgress() {
 async function loadBookmarks() {
   if (!auth.user) return
   const id = bookId.value
+  bookmarksLoading.value = true
+  bookmarksFailed.value = false
+  bookmarkError.value = false
   bookmarks.value = []
   try {
     const items = await api.get<BookmarkItem[]>("/bookmarks?book_id=" + encodeURIComponent(id))
     if (id === bookId.value) bookmarks.value = items
   } catch {
-    if (id === bookId.value) bookmarks.value = []
+    if (id === bookId.value) bookmarksFailed.value = true
+  } finally {
+    if (id === bookId.value) bookmarksLoading.value = false
   }
 }
 
@@ -526,12 +540,20 @@ function showBookmarkToast(msg: string) {
 }
 
 async function toggleBookmark() {
-  if (!auth.user || !chapter.value || bookmarkBusy.value) return
+  if (!auth.user || !chapter.value || bookmarkBusy.value || bookmarksLoading.value) return
+  if (bookmarksFailed.value) {
+    showToc.value = true
+    tocTab.value = "bookmarks"
+    closeMenu()
+    return
+  }
+  const id = bookId.value
   const existing = currentBookmark()
   bookmarkBusy.value = true
   try {
     if (existing) {
       await api.delete("/bookmarks/" + existing.id)
+      if (id !== bookId.value) return
       bookmarks.value = bookmarks.value.filter((b) => b.id !== existing.id)
       showBookmarkToast(i18n.t("reader_bookmark_removed"))
     } else {
@@ -540,19 +562,30 @@ async function toggleBookmark() {
         chapter_id: chapterId.value,
         position: Math.round(currentPosition()),
       })
+      if (id !== bookId.value) return
       bookmarks.value = [created, ...bookmarks.value.filter((b) => b.id !== created.id)]
       showBookmarkToast(i18n.t("reader_bookmark_added"))
     }
-  } catch { /* non-critical */ } finally {
+  } catch {
+    if (id === bookId.value) showBookmarkToast(i18n.t("reader_bookmark_failed"))
+  } finally {
     bookmarkBusy.value = false
   }
 }
 
 async function removeBookmark(id: string) {
+  if (bookmarkBusy.value) return
+  const book = bookId.value
+  bookmarkBusy.value = true
+  bookmarkError.value = false
   try {
     await api.delete("/bookmarks/" + id)
-    bookmarks.value = bookmarks.value.filter((b) => b.id !== id)
-  } catch { /* non-critical */ }
+    if (book === bookId.value) bookmarks.value = bookmarks.value.filter(b => b.id !== id)
+  } catch {
+    if (book === bookId.value) bookmarkError.value = true
+  } finally {
+    bookmarkBusy.value = false
+  }
 }
 
 function jumpToBookmark(bm: BookmarkItem) {
@@ -563,6 +596,8 @@ function jumpToBookmark(bm: BookmarkItem) {
     // Same chapter: restore the position directly.
     pendingRestorePercent.value = target
     applyRestoredPosition()
+    if (pendingRestorePercent.value !== null) void loadRemainingContent()
+    queuePageProgress()
     return
   }
   pendingBookmarkPosition.value = target
@@ -1157,17 +1192,12 @@ async function requestAutoRagIndex(id: string | null | undefined) {
   } catch { /* best effort; chat still works in window mode */ }
 }
 
-async function loadChapterList(id: string) {
-  chapters.value = []
-  try {
-    const loaded = await store.fetchChapters(id)
-    if (bookId.value === id) chapters.value = loaded
-  } catch { /* non-fatal */ }
+function saveWhenHidden() {
+  if (document.hidden) flushPageProgress()
 }
 
 watch(bookId, (id) => {
   if (!id) return
-  void loadChapterList(id)
   void loadAlternates()
   void loadBookmarks()
   void requestAutoRagIndex(id)
@@ -1181,11 +1211,11 @@ onMounted(() => {
   mediaQuery.addEventListener?.("change", mediaListener)
   updateMobileLayout()
   void loadChapter(chapterId.value)
-  void loadChapterList(bookId.value)
   void loadAlternates()
   void loadBookmarks()
   void requestAutoRagIndex(bookId.value)
   window.addEventListener("pagehide", flushPageProgress)
+  document.addEventListener("visibilitychange", saveWhenHidden)
 })
 
 onBeforeUnmount(() => {
@@ -1202,6 +1232,7 @@ onBeforeUnmount(() => {
   clearTimeout(resizeTimer)
   clearTimeout(contentAutoLoadTimer)
   window.removeEventListener("pagehide", flushPageProgress)
+  document.removeEventListener("visibilitychange", saveWhenHidden)
 })
 </script>
 
@@ -1209,6 +1240,7 @@ onBeforeUnmount(() => {
   <div class="reader-canvas min-h-screen" @wheel.passive="interruptRestore" @touchmove.passive="interruptRestore" :style="readerCanvasStyle">
     <div
       v-if="bookmarkToast"
+      role="status"
       class="bookmark-toast"
       :class="isDark ? 'bookmark-toast-dark' : 'bookmark-toast-light'"
     >{{ bookmarkToast }}</div>
@@ -1342,7 +1374,7 @@ onBeforeUnmount(() => {
             >{{ i18n.t('reader_sources_short') }}</button>
             <button
               @click="toggleBookmark"
-              :disabled="bookmarkBusy"
+              :disabled="bookmarkBusy || bookmarksLoading"
               class="reader-top-action disabled:opacity-50"
               :class="currentBookmark() ? 'text-amber-400' : ''"
               :title="currentBookmark() ? i18n.t('reader_bookmark_remove') : i18n.t('reader_bookmark_add')"
@@ -1430,10 +1462,14 @@ onBeforeUnmount(() => {
               <p v-else-if="tapAreaSaved" class="text-xs text-green-600 mt-2">{{ i18n.t('reader_tap_area_saved') }}</p>
             </div>
 
+            <p v-if="chaptersFailed" role="alert" class="px-3 text-center text-sm">
+              {{ i18n.t('toc_load_failed') }}
+              <button class="ml-2 min-h-10 underline" @click="loadChapterList">{{ i18n.t('try_again') }}</button>
+            </p>
             <div class="reader-chapter-row">
               <button @click="prevChapter && openChapter(prevChapter.id, pageMode === 'scroll' ? 'last' : 0)" :disabled="!prevChapter" class="reader-chapter-btn">{{ i18n.t('reader_previous_chapter') }}</button>
               <div class="reader-progress-wrap">
-                <input type="range" min="0" max="100" :value="mobileProgress" @input="seekMobileProgress" class="reader-progress" :title="i18n.t('reader_reading_progress')" />
+                <input type="range" min="0" max="100" :value="mobileProgress" @input="seekProgress" class="reader-progress" :title="i18n.t('reader_reading_progress')" />
                 <span>{{ mobileProgressLabel }}</span>
               </div>
               <button @click="nextChapter && openChapter(nextChapter.id)" :disabled="!nextChapter" class="reader-chapter-btn">{{ i18n.t('reader_next_chapter') }}</button>
@@ -1511,13 +1547,15 @@ onBeforeUnmount(() => {
               </button>
             </div>
           </div>
+          <input v-if="chapter && !loading" type="range" min="0" max="100" :value="desktopProgress"
+            class="hidden h-6 w-32 cursor-pointer accent-accent xl:block" :aria-label="i18n.t('reader_reading_progress')" @input="seekProgress" />
           <span
             class="text-xs text-muted dark:text-gray-400 w-12 text-right tabular-nums"
             :title="i18n.t('reader_reading_progress')"
           >{{ i18n.t('reader_reading_position', { n: desktopProgress }) }}</span>
           <button
             @click="toggleBookmark"
-            :disabled="bookmarkBusy || !chapter"
+            :disabled="bookmarkBusy || bookmarksLoading || !chapter"
             class="w-7 h-7 flex items-center justify-center rounded hover:bg-black/10 dark:hover:bg-white/10 transition-colors text-sm disabled:opacity-50"
             :class="currentBookmark() ? 'text-amber-400' : ''"
             :title="currentBookmark() ? i18n.t('reader_bookmark_remove') : i18n.t('reader_bookmark_add')"
@@ -1593,8 +1631,13 @@ onBeforeUnmount(() => {
               : i18n.t('reader_chunk_load_rest', { n: contentRemaining }) }}</button>
         </div>
 
+        <p v-if="chapter && chaptersFailed" role="alert" class="mt-10 text-center text-sm">
+          {{ i18n.t('toc_load_failed') }}
+          <button class="ml-2 min-h-10 underline" @click="loadChapterList">{{ i18n.t('try_again') }}</button>
+        </p>
+        <p v-else-if="chapter && chaptersPending" role="status" class="mt-10 text-center text-sm">{{ i18n.t('toc_loading') }}</p>
         <nav
-          v-if="chapter"
+          v-else-if="chapter"
           class="flex items-center justify-between mt-12 pt-6 border-t"
           :class="isDark ? 'border-gray-800' : 'border-border'"
         >
@@ -1623,47 +1666,56 @@ onBeforeUnmount(() => {
     </template>
 
     <Teleport to="body">
-      <div
-        v-if="showToc"
-        class="fixed inset-0 z-[60] flex"
-        @click.self="showToc = false"
-      >
-        <div
-          class="w-72 max-w-[85vw] h-full overflow-y-auto shadow-xl p-4"
-          :class="[isDark ? 'bg-gray-900' : 'bg-surface', { 'flex flex-col': tocTab === 'toc' }]"
-        >
-          <div class="flex items-center justify-between mb-4">
-            <div class="flex items-center gap-1">
-              <button
-                @click="tocTab = 'toc'"
-                class="px-2 py-1 text-xs rounded transition-colors"
-                :class="tocTab === 'toc' ? 'bg-accent text-white' : (isDark ? 'text-gray-400 hover:bg-gray-800' : 'text-muted hover:bg-gray-100')"
-              >{{ i18n.t('reader_toc_tab_toc') }}</button>
-              <button
-                @click="tocTab = 'bookmarks'"
-                class="px-2 py-1 text-xs rounded transition-colors"
-                :class="tocTab === 'bookmarks' ? 'bg-accent text-white' : (isDark ? 'text-gray-400 hover:bg-gray-800' : 'text-muted hover:bg-gray-100')"
-              >{{ i18n.t('reader_toc_tab_bookmarks') }} ({{ bookmarks.length }})</button>
-            </div>
-            <button @click="showToc = false" class="text-muted text-lg">&times;</button>
+      <dialog ref="tocDialog" :aria-label="i18n.t('reader_toc')"
+        class="reader-toc fixed inset-0 m-0 h-full max-h-none w-full max-w-none bg-transparent p-0"
+        @cancel.prevent="showToc = false" @click.self="showToc = false"
+        @touchmove.self.prevent @wheel.self.prevent>
+        <div v-if="showToc" class="flex h-full w-[23rem] max-w-[92vw] flex-col overflow-y-auto overscroll-contain p-4 shadow-xl"
+          :class="isDark ? 'bg-gray-900 text-gray-100' : 'bg-surface text-ink'">
+          <div class="mb-2 flex shrink-0 items-center justify-between gap-1 border-b border-border pb-2 dark:border-gray-700">
+            <button @click="tocTab = 'toc'" :aria-pressed="tocTab === 'toc'"
+              class="min-h-10 rounded-lg px-3 text-sm font-semibold"
+              :class="tocTab === 'toc' ? 'bg-accent text-white' : 'text-muted dark:text-gray-400'">
+              {{ i18n.t('reader_toc_tab_toc') }} <span v-if="chapters.length" class="ml-1 text-xs">{{ chapters.length }}</span>
+            </button>
+            <button @click="tocTab = 'bookmarks'" :aria-pressed="tocTab === 'bookmarks'"
+              class="min-h-10 rounded-lg px-3 text-sm font-semibold"
+              :class="tocTab === 'bookmarks' ? 'bg-accent text-white' : 'text-muted dark:text-gray-400'">
+              {{ i18n.t('reader_toc_tab_bookmarks') }} <span v-if="!bookmarksFailed && !bookmarksLoading" class="ml-1 text-xs">{{ bookmarks.length }}</span>
+            </button>
+            <button autofocus @click="showToc = false" :aria-label="i18n.t('reader_close')" class="ml-auto h-10 w-10 shrink-0 rounded-lg text-xl hover:bg-accent/10">&times;</button>
           </div>
-
-          <ChapterDirectory v-if="tocTab === 'toc'" class="flex min-h-0 flex-1 flex-col" :key="bookId" :chapters="chapters" :current-id="chapterId" auto-locate :display-title="chapterLabel" v-slot="{ chapter: ch }">
+          <p v-if="tocTab === 'toc' && chaptersPending" role="status" class="py-6 text-center text-sm">{{ i18n.t('toc_loading') }}</p>
+          <p v-else-if="tocTab === 'toc' && chaptersFailed" role="alert" class="py-6 text-center text-sm">
+            {{ i18n.t('toc_load_failed') }}
+            <button class="ml-2 min-h-10 text-accent underline" @click="loadChapterList">{{ i18n.t('try_again') }}</button>
+          </p>
+          <p v-else-if="tocTab === 'toc' && !chapters.length" class="py-6 text-center text-sm">{{ i18n.t('book_no_chapters') }}</p>
+          <ChapterDirectory v-else-if="tocTab === 'toc'" class="flex min-h-0 flex-1 flex-col" :key="bookId" :chapters="chapters" :current-id="chapterId" auto-locate :display-title="chapterLabel" v-slot="{ chapter: ch }">
             <button
               :aria-current="ch.id === chapterId ? 'page' : undefined"
               @click="openChapter(ch.id)"
-              class="block min-h-10 w-full text-left py-2 text-sm break-words"
+              class="flex min-h-11 w-full items-center gap-2 break-words px-2 py-2 text-left text-sm"
               :lang="readingLanguage"
               :class="
                 ch.id === chapterId
-                  ? 'text-accent font-medium'
+                  ? 'rounded-lg bg-accent/10 font-semibold text-accent dark:bg-emerald-300/10'
                   : isDark ? 'text-gray-400 hover:text-gray-200' : 'text-muted hover:text-ink'
               "
-            ><span v-if="hasChapterPrefix(ch)">{{ ch.chapter_number }}. </span>{{ chapterLabel(ch) }}</button>
+            >
+              <span class="min-w-0 flex-1"><template v-if="hasChapterPrefix(ch)">{{ ch.chapter_number }}. </template>{{ chapterLabel(ch) }}</span>
+              <span v-if="ch.id === chapterId" class="text-xs tabular-nums">{{ isMobileLayout ? mobileProgress : desktopProgress }}%</span>
+            </button>
           </ChapterDirectory>
 
           <template v-else>
-            <p v-if="bookmarks.length === 0" class="text-xs text-muted dark:text-gray-400 py-6 text-center">{{ i18n.t('reader_bookmark_empty') }}</p>
+            <p v-if="bookmarksLoading" role="status" class="py-6 text-sm">{{ i18n.t('home_loading') }}</p>
+            <p v-else-if="bookmarksFailed" role="alert" class="py-6 text-sm">
+              {{ i18n.t('reader_bookmark_load_failed') }}
+              <button class="ml-2 min-h-10 text-accent underline" @click="loadBookmarks">{{ i18n.t('try_again') }}</button>
+            </p>
+            <p v-else-if="bookmarkError" role="alert" class="py-2 text-sm text-red-600 dark:text-red-300">{{ i18n.t('reader_bookmark_failed') }}</p>
+            <p v-else-if="bookmarks.length === 0" class="text-xs text-muted dark:text-gray-400 py-6 text-center">{{ i18n.t('reader_bookmark_empty') }}</p>
             <div v-for="bm in bookmarks" :key="bm.id" class="flex items-center gap-2 py-1.5 border-b border-border dark:border-gray-700 last:border-0">
               <button
                 @click="jumpToBookmark(bm)"
@@ -1675,14 +1727,14 @@ onBeforeUnmount(() => {
               </button>
               <button
                 @click="removeBookmark(bm.id)"
-                class="shrink-0 text-xs text-red-400 hover:text-red-600 px-1.5"
+                :disabled="bookmarkBusy"
+                class="h-10 w-10 shrink-0 text-lg text-red-500 hover:text-red-600 dark:text-red-300"
                 :title="i18n.t('reader_bookmark_delete')"
               >&times;</button>
             </div>
           </template>
         </div>
-        <div class="flex-1" @click="showToc = false" />
-      </div>
+      </dialog>
     </Teleport>
 
     <Teleport to="body">
@@ -1728,6 +1780,12 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.reader-toc::backdrop { background: rgb(0 0 0 / 44%); }
+.reader-toc > div {
+  padding-top: max(1rem, env(safe-area-inset-top));
+  padding-bottom: max(1rem, env(safe-area-inset-bottom));
+}
+
 .reader-canvas,
 .mobile-reader {
   background: var(--reader-background);

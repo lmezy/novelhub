@@ -43,8 +43,8 @@ export const api = {
   async getBlob(path: string): Promise<Blob> {
     return (await fetchResponse(path)).blob()
   },
-  get<T>(path: string): Promise<T> {
-    return request<T>(path)
+  get<T>(path: string, signal?: AbortSignal): Promise<T> {
+    return request<T>(path, { signal })
   },
   post<T>(path: string, data?: unknown, signal?: AbortSignal): Promise<T> {
     return request<T>(path, { method: "POST", body: data ? JSON.stringify(data) : undefined, signal })

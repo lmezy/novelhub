@@ -86,7 +86,7 @@ async function stream(
   const res = await fetch(`${BASE}${path}`, init)
 
   if (!res.ok) {
-    if (res.status === 401 && token()) {
+    if (res.status === 401 && token() && new Headers(init.headers).get("Authorization") === `Bearer ${token()}`) {
       localStorage.removeItem("novelhub_token")
       window.dispatchEvent(new CustomEvent("novelhub:unauthorized"))
     }

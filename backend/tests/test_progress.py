@@ -172,3 +172,47 @@ async def test_recent_reads_use_one_query_scoped_to_visible_books():
         assert recent["b"].chapter_hash == "digest"
         assert recent["b"].chapter_number == 1 and recent["b"].latest_chapter_number == 2
         assert recent["stale"].chapter_id is None and recent["stale"].chapter_title is None
+
+
+@pytest.mark.asyncio
+async def test_favorites_include_older_progress_without_per_book_lookups(session_factory):
+    from sqlalchemy import event
+
+    from app.api.routes.books import list_favorite_books
+    from app.api.routes.progress import list_progress
+    from app.models import Book, BookFavorite, Chapter, ReadingProgress
+
+    async with session_factory() as db:
+        for n in range(22):
+            db.add_all([
+                Book(id=f"b{n}", title=f"山风 {n}"),
+                BookFavorite(id=f"f{n}", user_id="u1", book_id=f"b{n}"),
+                Chapter(id=f"c{n}", book_id=f"b{n}", chapter_number=2, title="初雪", hash="v2"),
+                ReadingProgress(id=f"p{n}", user_id="u1", book_id=f"b{n}", chapter_id=f"c{n}",
+                                position=35, updated_at=datetime(2026, 1, n + 1)),
+            ])
+        db.add_all([
+            Chapter(id="last", book_id="b0", chapter_number=8),
+            Book(id="other", title="私有", owner_id="u2"),
+            Book(id="hidden", title="已隐藏", hidden=True),
+            Book(id="stale", title="章节已更换"),
+            Book(id="new", title="新书", kind="comic"),
+            ReadingProgress(id="wrong", user_id="u1", book_id="stale", chapter_id="c1"),
+            ReadingProgress(id="other", user_id="u2", book_id="b0", chapter_id="last", position=80),
+        ])
+        for key in ("other", "hidden", "stale", "new"):
+            db.add(BookFavorite(id=key, user_id="u1", book_id=key))
+        await db.commit()
+        assert "b0" not in {p.book_id for p in await list_progress("u1", _user(), db)}
+        statements = []
+        event.listen(db.bind.sync_engine, "before_cursor_execute",
+                     lambda conn, cursor, sql, *args: statements.append(sql))
+        books = {b.id: b for b in await list_favorite_books(kind=None, user=_user(), db=db)}
+        assert len(statements) <= 6
+        assert len(books) == 24 and "hidden" not in books and "other" not in books
+        assert books["stale"].progress is None and books["new"].progress is None
+        progress = books["b0"].progress
+        assert (progress.chapter_id, progress.position, progress.chapter_title) == ("c0", 35, "初雪")
+        assert (progress.chapter_number, progress.latest_chapter_number, progress.chapter_hash) == (2, 8, "v2")
+        comics = await list_favorite_books(kind="comic", user=_user(), db=db)
+        assert [b.id for b in comics] == ["new"]

@@ -87,6 +87,21 @@ class BookOut(BaseModel):
     shelf_group_ids: list[str] = []
 
 
+class FavoriteProgressOut(BaseModel):
+    book_id: str
+    chapter_id: str
+    position: int
+    updated_at: datetime
+    chapter_title: str | None
+    chapter_number: int | None
+    chapter_hash: str | None
+    latest_chapter_number: int | None
+
+
+class FavoriteBookOut(BookOut):
+    progress: FavoriteProgressOut | None = None
+
+
 class BookPageOut(BaseModel):
     items: list[BookOut]
     total: int

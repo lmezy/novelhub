@@ -30,8 +30,20 @@ class Library:
         self.errors = {}
         self.delay = {}
         self.sources = [SOURCE]
+        self.favorites = [BOOK]
+        self.groups = []
+        self.home = {"total": 0, "latest": [], "sections": []}
+        self.browse = []
+        self.searches = []
+        self.syncs = []
+        self.events = [
+            {"type": "start", "sources": 1},
+            dict(type="source", source_id="s", source_name="书源甲", error="超时", results=[]),
+            {"type": "done"},
+        ]
         self.progress = dict(book_id="b", chapter_id="c365", position=62, book_title=BOOK["title"],
                              chapter_number=365, chapter_title="第365章 山路", latest_chapter_number=520)
+        self.recent = [self.progress]
         self.content = ("一封信从远山寄来，路边的灯已经亮了。" * 5 + "\n") * 90
 
     async def serve(self, route):
@@ -59,10 +71,11 @@ class Library:
         data = {
             "/auth/me": USER, "/auth/login": {"user": USER, "access_token": "fixture"},
             "/books/b": BOOK, "/books/b/chapters": CHAPTERS, "/books/b/sources": {"sources": []},
-            "/sources": self.sources, "/books/favorites": [BOOK],
-            "/books/home": {"total": 0, "latest": [], "sections": []},
+            "/sources": self.sources, "/books/favorites": self.favorites,
+            "/books/home": self.home, "/bookshelf/groups": self.groups,
+            "/categories": [dict(id="urban", name="都市")],
             "/bookmarks": [dict(id="m", chapter_id="c24", chapter_title="第24章 旧信", position=75)],
-            "/progress/b": self.progress, "/progress": [self.progress],
+            "/progress/b": self.progress, "/progress": self.recent,
             "/bookshelf/favorites/b/groups": {"group_ids": ["g"]},
             "/sync/book": {"book_id": "b"},
         }.get(path, [])
@@ -79,19 +92,25 @@ class Library:
                 data.update(CHAPTERS[number - 1])
                 data.update(offset=start, next_offset=stop if stop < len(self.content) else None,
                             content=self.content[start:stop])
+        elif path == "/sync/book":
+            self.syncs.append(req.post_data_json)
+        elif path == "/books/browse":
+            start, size = int(args.get("offset", [0])[0]), int(args["limit"][0])
+            data = dict(items=self.browse[start:start+size], offset=start, limit=size, total=len(self.browse))
         elif path == "/search/advanced":
             body = req.post_data_json
+            self.searches.append(body)
             term = body["conditions"][0]["value"]
             if term == "旧":
                 await asyncio.sleep(0.55)
             hits = [] if term == "空" else [dict(type="book", id="b", title=term + "结果")]
             data = dict(total=len(hits), hits=hits)
+            if term.startswith("分页"):
+                page = body["offset"] // 40 + 1
+                data = dict(total=81, hits=[dict(type="book", id="b", title=f"{term}结果{page}")])
         elif path == "/sources/search/stream":
-            events = [{"type": "start", "total": 1},
-                      dict(type="source", source_id="s", source_name="书源甲", error="超时", results=[]),
-                      {"type": "done"}]
             return await route.fulfill(content_type="text/event-stream",
-                                       body="".join(f"data: {json.dumps(e)}\n\n" for e in events))
+                                       body="".join(f"data: {json.dumps(e)}\n\n" for e in self.events))
         elif path == "/sources/s/search":
             data = dict(total=1, results=[dict(source_id="s", source_name="书源甲", name="空山",
                                                url="https://example.invalid/1", in_library=False)])
@@ -294,12 +313,213 @@ async def shelf_and_import(browser):
         await expect(page.locator("input[value=s]")).to_be_visible()
 
 
+async def shelf_filters(browser):
+    lib = Library()
+    lib.recent = [dict(lib.progress, book_id="z", book_title="新书", latest_chapter_number=365)]
+    lib.groups = [dict(id="g", name="待读", show=True, count=3)]
+    lib.favorites = [
+        dict(BOOK, id="a", title="灯火", author_name="高原", progress=None),
+        dict(BOOK, progress=lib.progress, custom_tags=[dict(id="t", name="旅途", count=1)]),
+        dict(BOOK, id="z", title="新书", progress=lib.recent[0]),
+    ]
+    async with open_page(browser, lib, "/") as page:
+        rows = page.locator("article")
+        await expect(rows).to_have_count(3)
+        await expect(rows.nth(1)).to_contain_text("第365章 山路")
+        await expect(rows.nth(1)).to_contain_text("更新至第 520 章")
+        await page.get_by_label("书架排序").select_option("title")
+        await page.get_by_text("管理书架", exact=True).click()
+        await page.get_by_text("全选", exact=True).click()
+        await expect(page.get_by_text("已选 3 本")).to_be_visible()
+        box = page.locator("input[type=search]")
+        await box.fill("旅途")
+        await expect(rows).to_have_count(1)
+        await expect(page.get_by_text("已选 1 本")).to_be_visible()
+        await box.fill("")
+        await page.get_by_text("完成管理").click()
+        progress = page.locator("select[aria-label=阅读进度]")
+        await progress.select_option("unread")
+        await expect(rows).to_have_count(1)
+        await expect(rows).to_contain_text("灯火")
+        await progress.select_option("more")
+        await box.fill("云舟")
+        await expect(rows).to_have_count(1)
+        await rows.locator("h3 a").click()
+        await page.locator("#book-chapters").wait_for()
+        await page.go_back()
+        await expect(box).to_have_value("云舟")
+        await expect(progress).to_have_value("more")
+        await expect(page.get_by_label("书架排序")).to_have_value("title")
+        await box.fill("不存在")
+        await page.get_by_text("清除筛选").click()
+        await expect(rows).to_have_count(3)
+
+
+async def library_browse(browser):
+    lib = Library()
+    lib.browse = [dict(BOOK, id=str(i), title=f"第{i}本") for i in range(27)]
+    lib.browse[18] = BOOK
+    lib.home = dict(total=27, latest=[BOOK] + lib.browse[:5],
+                    sections=[dict(category_id="urban", category_name="都市", total=1, books=[BOOK])])
+    async with open_page(browser, lib, "/books") as page:
+        cards = page.locator("article")
+        await expect(cards).to_have_count(7)
+        await expect(page.get_by_text("最新入库", exact=True)).to_have_count(1)
+        await expect(cards.nth(5).locator("h3")).to_be_in_viewport()
+        await cards.first.locator("button[aria-pressed]").click()
+        await expect(cards.last.locator("button[aria-pressed]")).to_have_attribute("aria-pressed", "false")
+        await page.get_by_text("全部书籍", exact=True).click()
+        await expect(cards).to_have_count(24)
+        title = cards.nth(18).locator("h3 a")
+        await title.evaluate("el => el.scrollIntoView({block: 'center'})")
+        y = await page.evaluate("scrollY")
+        assert y > 500
+        await title.click()
+        await page.locator("#book-chapters").wait_for()
+        await page.go_back()
+        await expect(cards).to_have_count(24)
+        await expect(title).to_be_in_viewport()
+        assert abs(await page.evaluate("scrollY") - y) <= 2
+        await page.get_by_text("下一页", exact=True).click()
+        await expect(cards).to_have_count(3)
+        await expect(cards.first.locator("h3")).to_have_text("第24本")
+        assert await page.evaluate("scrollY") == 0
+        await page.get_by_text("筛选 +").click()
+        await page.locator("select[aria-label=分类]").select_option("都市")
+        await page.locator("select[aria-label=书源]").select_option("s")
+        await page.get_by_text("筛选 −").click()
+        await page.get_by_label("移除筛选「都市」").click()
+        await page.wait_for_url("**/books?source=s")
+        await page.get_by_label("移除筛选「书源甲」").click()
+        await page.wait_for_url("**/books?all=1")
+
+
+async def advanced_search(browser):
+    lib = Library()
+    async with open_page(browser, lib, "/books") as page:
+        await page.get_by_text("高级搜索", exact=True).click()
+        box = page.locator("#library-advanced-search input[type=search]")
+        await box.fill("分页甲")
+        await box.press("Enter")
+        await expect(page.get_by_role("heading", name="分页甲结果1")).to_be_visible()
+        await page.get_by_text("下一页", exact=True).click()
+        await expect(page.get_by_role("heading", name="分页甲结果2")).to_be_visible()
+        await page.locator("main header a[href^='/novels']").click()
+        await expect(page.get_by_role("heading", name="分页甲结果1")).to_be_visible()
+        assert lib.searches[-1]["kind"] == "novel"
+        await page.get_by_text("高级搜索", exact=True).click()
+        await expect(box).to_have_value("分页甲")
+        await box.fill("分页乙")
+        await box.press("Enter")
+        await expect(page.get_by_role("heading", name="分页乙结果1")).to_be_visible()
+        await page.go_back()
+        await expect(page.get_by_role("heading", name="分页甲结果1")).to_be_visible()
+        await page.go_back()
+        await expect(page.get_by_role("heading", name="分页甲结果2")).to_be_visible()
+        assert [q["offset"] for q in lib.searches] == [0, 40, 0, 0]
+
+
+async def source_results(browser):
+    lib = Library()
+    lib.sources += [dict(SOURCE, id=str(i), name=f"书源{i}") for i in range(36)]
+    lib.browse = [BOOK]
+    # The stream carries source_id only on the group. The server can also
+    # skip enabled sources that have no search rules.
+    lib.events[1] = dict(type="source", source_id="s", source_name="书源甲", elapsed_ms=200,
+                         results=[dict(name="晴山", url="https://example.invalid/b", in_library=False)])
+    async with open_page(browser, lib, "/books") as page:
+        await page.get_by_text("书源搜索", exact=True).click()
+        await page.locator("select[aria-label=按书源浏览]").wait_for()
+        assert "/books/browse" not in lib.requests
+        await page.locator("select[aria-label=按书源浏览]").select_option("s")
+        await expect(page.locator("article")).to_have_count(1)
+        assert lib.requests.count("/books/browse") == 1
+        box = page.locator("input[type=search]").first
+        await box.fill("山")
+        await box.press("Enter")
+        await expect(page.get_by_text("晴山", exact=True)).to_be_visible()
+        await expect(page.get_by_text("上次搜索未完成")).to_have_count(0)
+        await page.locator("main").get_by_text("同步", exact=True).click()
+        await page.get_by_text("打开", exact=True).click()
+        await page.locator("#book-chapters").wait_for()
+        assert lib.syncs == [dict(source_id="s", url="https://example.invalid/b")]
+        await page.go_back()
+        await expect(page.get_by_text("晴山", exact=True)).to_be_visible()
+        assert lib.requests.count("/sources/search/stream") == 1
+        assert lib.requests.count("/books/browse") == 1
+        lib.delay["/sources/search/stream"] = 0.6
+        await box.fill("雨")
+        await box.press("Enter")
+        await page.get_by_text("停止搜索", exact=True).click()
+        await expect(page.get_by_text("已停止搜索", exact=False)).to_be_visible()
+        await page.locator("select:has(option[value=one])").select_option("one")
+        await box.fill("空")
+        await box.press("Enter")
+        await expect(page.get_by_text("空山", exact=True)).to_be_visible()
+        await page.wait_for_timeout(650)
+        await expect(page.get_by_text("晴山", exact=True)).to_have_count(0)
+    lib.delay.clear()
+    lib.sources = [dict(SOURCE, owner_id=None)]
+    async with open_page(browser, lib, "/books") as page:
+        await page.get_by_text("书源搜索", exact=True).click()
+        box = page.locator("input[type=search]").first
+        await box.fill("山")
+        await box.press("Enter")
+        await expect(page.get_by_text("全站书源的新书需由管理员同步。")).to_be_visible()
+        await expect(page.locator("main").get_by_text("同步", exact=True)).to_have_count(0)
+
+
+async def directory_recovery(browser):
+    lib = Library()
+    lib.errors["/books/b/chapters"] = 503
+    async with open_page(browser, lib, "/books/b") as page:
+        await expect(page.locator("h1")).to_have_text(BOOK["title"])
+        await expect(page.get_by_role("alert")).to_contain_text("目录加载失败")
+        lib.errors.clear()
+        await page.get_by_text("重试加载目录", exact=True).click()
+        await expect(page.get_by_text("继续阅读", exact=False)).to_contain_text("365")
+        await page.get_by_text("目录", exact=True).click()
+        await expect(page.locator("#book-chapters input")).to_be_in_viewport()
+        assert lib.requests.count("/books/b") == 1
+        lib.errors["/books/b/chapters"] = 503
+        await page.get_by_text("继续阅读", exact=False).click()
+        await page.locator(".page-meta").wait_for()
+        await page.locator(".reader-quick-action").last.click()
+        await page.locator(".reader-action-btn").first.click()
+        dialog = page.get_by_role("dialog")
+        await expect(dialog).to_contain_text("目录加载失败")
+        lib.errors.clear()
+        await dialog.get_by_text("重试", exact=True).click()
+        await dialog.get_by_text("倒序", exact=False).click()
+        await expect(dialog.locator("button[aria-current=page]")).to_be_in_viewport()
+        await dialog.get_by_text("末章", exact=True).click()
+        await expect(dialog.get_by_text("第520章 山路", exact=True)).to_be_in_viewport()
+        await dialog.get_by_text("首章", exact=True).click()
+        await expect(dialog.get_by_text("第1章 山路", exact=True)).to_be_in_viewport()
+        field = dialog.locator("input[type=search]")
+        await field.fill("79")
+        await field.press("Enter")
+        await page.wait_for_url("**/chapters/c79")
+        await page.locator(".reader-quick-action").nth(1).wait_for()
+        await page.locator(".reader-quick-action").last.click()
+        await page.locator(".reader-action-btn").first.click()
+        await dialog.get_by_text("书签", exact=False).first.click()
+        lib.errors["/bookmarks/m"] = 503
+        await dialog.locator("button[title=删除]").click()
+        await expect(dialog.get_by_role("alert")).to_contain_text("书签更新失败")
+        await expect(dialog.get_by_text("第24章 旧信")).to_be_visible()
+        await page.keyboard.press("Escape")
+        await expect(dialog).to_be_hidden()
+
+
 async def main():
     assert (DIST / "index.html").exists(), "Run npm run build first"
     async with async_playwright() as pw:
         browser = await pw.chromium.launch()
         try:
-            for test in (desktop_exit, reading, long_chapter, details, comic_page, session_recovery, search, shelf_and_import):
+            for test in (desktop_exit, reading, long_chapter, details, comic_page, session_recovery,
+                         search, shelf_and_import, shelf_filters, library_browse, advanced_search,
+                         source_results, directory_recovery):
                 await test(browser)
                 print(f"PASS {test.__name__}")
         finally:

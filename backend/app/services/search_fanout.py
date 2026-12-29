@@ -34,7 +34,7 @@ from app.core.config import settings
 from app.crawler.registry import get_plugin
 from app.models import Book, Source, User
 from app.services.source_interval import apply_source_interval
-from app.services.visibility import can_view_all_ages, can_view_r18
+from app.services.visibility import apply_book_visibility, can_view_all_ages, can_view_r18
 
 __all__ = [
     "FanoutSource",
@@ -44,8 +44,10 @@ __all__ = [
     "fanout_results_per_source",
     "fanout_search",
     "fanout_source_timeout",
+    "library_index",
     "search_async",
     "searchable_plugin",
+    "serialize_item",
     "visible_sources",
 ]
 
@@ -147,7 +149,7 @@ async def visible_sources(db, user: User, source_ids: Iterable[str] | None = Non
     return allowed[:cap] if cap > 0 else allowed
 
 
-async def _library_index(db, source_id: str, items: list[dict]) -> dict[str, str]:
+async def library_index(db, user: User, source_id: str, items: list[dict]) -> dict[str, str]:
     """Map a page of remote results to the ids of the books already imported.
 
     Uses the same two candidate keys as the single-source endpoint (the cleaned
@@ -164,12 +166,11 @@ async def _library_index(db, source_id: str, items: list[dict]) -> dict[str, str
             candidates.add(last)
     if not candidates:
         return {}
-    rows = await db.execute(
-        select(Book.id, Book.source_book_id).where(
-            Book.source_id == source_id,
-            Book.source_book_id.in_(list(candidates)),
-        )
+    query = select(Book.id, Book.source_book_id).where(
+        Book.source_id == source_id,
+        Book.source_book_id.in_(list(candidates)),
     )
+    rows = await db.execute(apply_book_visibility(query, user))
     return {
         source_book_id: book_id
         for book_id, source_book_id in rows
@@ -305,7 +306,7 @@ async def search_async(
         # Postgres instead of behind the sites.
         try:
             async with db_lock:
-                library = await _library_index(db, entry.id, items)
+                library = await library_index(db, user, entry.id, items)
         except Exception as exc:  # noqa: BLE001 - the search itself succeeded
             logger.warning("Library lookup failed for {}: {}", entry.id, exc)
             library = {}

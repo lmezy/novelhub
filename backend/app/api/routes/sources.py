@@ -26,7 +26,9 @@ from app.services.search_fanout import (
     can_search_source,
     fanout_results_per_source,
     fanout_search,
+    library_index,
     search_async,
+    serialize_item,
 )
 from app.services.source_interval import apply_source_interval
 from app.services.visibility import can_view_all_ages, can_view_r18
@@ -318,53 +320,13 @@ async def search_remote_books(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    existing_map: dict[str, str] = {}
-    candidates = set()
-    for item in items:
-        url = str(item.get("bookUrl") or item.get("url") or "").strip()
-        # Some sources append a Legado ``,{...}`` option suffix (webView/POST)
-        # to book links.  Strip it so it matches the clean source_book_id that
-        # the plugin now persists for the library-lookup below.
-        from app.crawler.plugins.yuedu import YueduPlugin
-        url = YueduPlugin._strip_url_options_suffix(url)
-        last = url.rstrip("/").split("/")[-1] if "/" in url else url
-        if url:
-            candidates.add(url)
-        if last:
-            candidates.add(last)
-
-    if candidates:
-        rows = await db.execute(
-            select(Book.id, Book.source_book_id).where(
-                Book.source_id == source_id,
-                Book.source_book_id.in_(list(candidates)),
-            )
+    existing_map = await library_index(db, user, source_id, items)
+    results = [
+        RemoteBookSearchResult(
+            source_id=source.id, source_name=source.name, **serialize_item(item, existing_map),
         )
-        existing_map = {
-            source_book_id: book_id
-            for book_id, source_book_id in rows
-            if source_book_id
-        }
-
-    results = []
-    for item in items:
-        url = str(item.get("bookUrl") or item.get("url") or "").strip()
-        last = url.rstrip("/").split("/")[-1] if "/" in url else url
-        book_id = existing_map.get(url) or existing_map.get(last)
-        results.append(RemoteBookSearchResult(
-            source_id=source.id,
-            source_name=source.name,
-            name=str(item.get("name") or "").strip() or "Unknown",
-            author=str(item.get("author") or "").strip() or "Unknown",
-            url=url,
-            cover_url=item.get("coverUrl"),
-            intro=item.get("intro"),
-            kind=item.get("kind"),
-            latest_chapter=item.get("lastChapter"),
-            word_count=item.get("wordCount"),
-            in_library=book_id is not None,
-            book_id=book_id,
-        ))
+        for item in items
+    ]
 
     return RemoteBookSearchOut(
         source_id=source.id,

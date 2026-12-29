@@ -5,21 +5,20 @@ fetch chapters -> download content -> storage/database/search -> web reader.
 
 ## How it works
 
-1. Import a YueDu (Legado) book source through Admin -> Book Source Import.
-2. Open the Search page and switch to Book Sources mode.
-3. Pick a source, enter a keyword, and search.
+1. Import a YueDu (Legado) book source in Settings.
+2. Open Library and choose Book Sources.
+3. Search all enabled sources or select one. To browse local copies, pick a source under Browse by source.
 4. Results are parsed with the source's `searchUrl` and `ruleSearch`.
-5. Each result is checked against the local library (`in_library`).
-6. Admin users can click Sync to download the book into NovelHub.
+5. Each result is checked against books visible to the signed-in user (`in_library`).
+6. Administrators can sync any accessible source. Other users can sync their own personal sources.
 
 ## Searching every source at once
 
-Guessing which of one's sources carries a book does not scale, so the Book
-Sources tab defaults to **全部书源**: one keyword goes to every enabled source the
-caller may see, concurrently (Legado's behaviour). The page is a Server-Sent
-Event stream, so each site's hits appear as soon as that site answers rather than
-after the slowest one; sources still running are counted, and sites that returned
-nothing or failed are kept in a collapsed list with the reason.
+The Book Sources tab defaults to **全部书源**. The server streams groups in
+completion order. Each group carries the `source_id` used to import its books.
+The progress count comes from the server's `start` event. Stop keeps results
+already received. Retry next to a failed source runs just that source again.
+Opening the tab alone does not search external sites or load every local preview.
 
 ```bash
 # aggregated JSON (waits for every source)
@@ -140,14 +139,12 @@ backend 启动会后台自动回填一次（`POST /api/search/index/kinds` 可�
 
 前端另外把已取回的搜索页放进 `sessionStorage`，翻页与返回不再重跑查询。
 
-结果列表（本地搜索 / 高级搜索 / 书库浏览 / `/search` 页）每页 40 条（`/search` 页 30 条），
-都带「跳至 __ 页」输入框可以直接跳页，不必一页页点「下一页」；正文命中的行右侧另有
-「书籍」按钮，直接去 `/books/{id}` 看目录与书籍信息（点正文本身仍然进阅读器那一章）。
-旧的快照里如果存的是 40 条/页之前的结果，翻页会重新查询一次，属正常。
+本地搜索和高级搜索每页 40 条，书库浏览每页 24 本。`/search` 会跳转到 `/books` 并保留查询参数。
+可用「跳至」直接翻页。点击正文命中进入对应章节，点击右侧「书籍」查看目录与书籍信息。
 
-> 高级搜索的分页缓存按「条件 + offset」分页存，恢复视图时优先取 **URL 里 offset 对应的那一页**。
-> 2026-09-19 修：以前只把“最后访问的那一页”存进快照，而路由 offset 一变就会从快照重画，
-> 于是点「上一页」页码变了、列表却还是当前页。
+高级搜索条件随当前浏览器历史记录保存。切换小说和漫画会保留条件并回到第一页。
+即使两次搜索地址相同，后退也会恢复对应的条件和页码。单独复制高级搜索地址到新标签页需要重新填写条件。
+搜索结果缓存按用户、可见范围、条件、类型和分页位置区分。同步新书后会清除本地搜索的结果缓存。
 
 ## Rule compatibility
 

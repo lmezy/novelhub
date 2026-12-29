@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue"
-import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router"
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from "vue-router"
 import { api } from "../api/client"
 import { streamGet } from "../api/stream"
 import BookCard from "../components/BookCard.vue"
+import BookCover from "../components/BookCover.vue"
 import NavBar from "../components/NavBar.vue"
 import SnippetText from "../components/SnippetText.vue"
 import { useAuthStore } from "../stores/auth"
@@ -41,9 +42,11 @@ interface Condition {
   mode: MatchMode
   value: string
 }
-// ``activeConditions()`` drops ``enabled`` and the blank rows; the page cache key
-// has to be built from exactly what was sent to the API.
-type ActiveCondition = Pick<Condition, "field" | "mode" | "value">
+interface AdvancedSearch {
+  conditions: Condition[]
+  match: "and" | "or"
+  aggregate: "chapter" | "book"
+}
 interface RemoteBook {
   source_id: string
   source_name: string
@@ -111,15 +114,26 @@ const categoryError = ref("")
 const sources = ref<SourceItem[]>([])
 const navigationPending = ref(true)
 const sourcesFailed = ref(false)
-const canSync = computed(() => sources.value.some(s => s.enabled && (auth.isAdmin || s.owner_id === auth.user?.id)))
-const compact = ref(localStorage.getItem("novelhub:compact") === "1")
+const syncableSourceIds = computed(() => new Set(sources.value
+  .filter(s => s.enabled && (auth.isAdmin || s.owner_id === auth.user?.id))
+  .map(s => s.id)))
+const canSync = computed(() => syncableSourceIds.value.size > 0)
+const density = localStorage.getItem("novelhub:compact")
+const compact = ref(density === null
+  ? window.matchMedia("(min-width: 23rem) and (max-width: 639px)").matches && auth.user?.settings?.show_covers !== false
+  : density === "1")
 const filtersOpen = ref(false)
 const gridClass = computed(() => compact.value
-  ? "grid grid-cols-3 gap-2 sm:grid-cols-4 lg:grid-cols-6 xl:grid-cols-7"
+  ? "grid grid-cols-2 min-[368px]:grid-cols-3 gap-x-3 gap-y-5 sm:grid-cols-4 lg:grid-cols-6 xl:grid-cols-7"
   : "grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5 xl:grid-cols-6")
-watch(compact, value => localStorage.setItem("novelhub:compact", value ? "1" : "0"))
+watch(compact, value => {
+  try { localStorage.setItem("novelhub:compact", value ? "1" : "0") } catch { /* optional */ }
+})
 const home = ref<HomeData | null>(null)
-const homeSources = ref<{ source: SourceItem; total: number; books: Book[] }[]>([])
+const previewSource = ref("")
+const preview = ref<BookPage | null>(null)
+const previewFailed = ref(false)
+const previewLoading = ref(false)
 const page = ref<BookPage>({ items: [], total: 0, offset: 0, limit: 24 })
 const results = ref<SearchHit[]>([])
 const searchTotal = ref(0)
@@ -134,46 +148,33 @@ const searchField = ref<SearchField>("title")
 // ---- advanced / source search state ----
 const searchTab = ref<SearchTab>("local")
 const advancedOpen = ref(false)
-const advancedActive = ref(false)
 const match = ref<"and" | "or">("and")
 // Book-level 正文 AND: each condition may hit a different chapter of the same book.
 const aggregate = ref<"chapter" | "book">("chapter")
 const conditions = ref<Condition[]>([
   { enabled: true, field: "title", mode: "exact", value: "" },
 ])
-const advancedResults = ref<SearchHit[]>([])
-const advancedTotal = ref(0)
-const advancedSearching = ref(false)
+const submittedTerms = ref<string[]>([])
 const advancedError = ref("")
 const sourceSearchId = ref("")
 const sourceQuery = ref("")
-const remoteResults = ref<RemoteBook[]>([])
-const remoteTotal = ref(0)
 const remoteSearching = ref(false)
-const syncingUrl = ref("")
-// "all" fans one keyword out to every enabled source at once; "one" keeps the
-// original single-source search (and its ``page``/``limit`` shape).
+const remoteError = ref("")
+const syncingItem = ref<RemoteBook | null>(null)
+const syncMessage = ref("")
+const syncFailed = ref(false)
 const sourceScope = ref<"all" | "one">("all")
 const sourceGroups = ref<SourceGroup[]>([])
-const sourceFailureCount = computed(() => sourceGroups.value.filter(g => g.error).length)
+const sourceCount = ref(0)
 const sourceQueryUsed = ref("")
-// Per-source result cap. The fan-out multiplies it by the number of sources, so
-// it stays a single number the user can raise intentionally.
 const sourceLimit = ref(20)
 let sourceAbort: AbortController | null = null
 
-// Versioned like the page cache below so a snapshot with shorter snippets is
-// abandoned instead of repainting the previous build's excerpts.
-const ADVANCED_CACHE_KEY = "novelhub:advanced-search-cache:v3"
-// Local search results are paged 40 at a time and every page used to be a fresh
-// ``/search/advanced`` call.  Keeping the pages that were already fetched makes
-// "next page" / going back instant instead of re-running the query.
-//
-// ``:v3`` because body snippets now include more surrounding text; old cached
-// pages would otherwise keep showing the shorter excerpts.
-const SEARCH_PAGES_KEY = "novelhub:books-search-pages:v3"
+// Store results per query, kind and page. The actual advanced criteria live
+// on the corresponding history entry, independent of the editable form.
+const SEARCH_PAGES_KEY = "novelhub:books-search-pages:v4"
 const SEARCH_PAGES_MAX = 12
-const isAdvancedRoute = computed(() => String(route.query.advanced || "") === "1")
+const isAdvancedRoute = computed(() => route.query.advanced === "1" && !route.query.q)
 
 function scopedKey(key: string) {
   const user = auth.user
@@ -215,29 +216,8 @@ function writeCachedPage(key: string, page: CachedPage) {
   writeSessionCache(SEARCH_PAGES_KEY, all)
 }
 
-// Advanced search paging is keyed by the condition set *and* the offset.  The
-// view keeps one "last page" snapshot in ADVANCED_CACHE_KEY, and the route
-// watcher restores from it on every query change: writing only the offset-keyed
-// page made the watched route change reload the page being left behind, so
-// "上一页" moved the page number while the list stayed on the current page.
-function advancedCacheKey(conds: ActiveCondition[], matchMode: "and" | "or", offset: number,
-                          aggregateMode: "chapter" | "book" = "chapter") {
-  return `adv|${bookKind.value}|${matchMode}|${aggregateMode}|${JSON.stringify(conds)}|${offset}`
-}
-
-function rememberAdvancedPage(conds: ActiveCondition[], matchMode: "and" | "or", hits: SearchHit[],
-                              total: number, offset: number,
-                              aggregateMode: "chapter" | "book" = "chapter") {
-  writeCachedPage(advancedCacheKey(conds, matchMode, offset, aggregateMode), { hits, total })
-  writeSessionCache(ADVANCED_CACHE_KEY, {
-    conditions: conditions.value,
-    match: matchMode,
-    aggregate: aggregateMode,
-    kind: bookKind.value,
-    results: hits,
-    total,
-    offset,
-  })
+function searchState() {
+  return isAdvancedRoute.value ? { advancedSearch: history.state?.advancedSearch } : {}
 }
 
 const activeCategory = computed(() => String(route.query.category || ""))
@@ -247,7 +227,7 @@ const activeSource = computed(() => String(route.query.source || route.query.sou
 // category and per source, but no way to page through the library itself.
 const browseAll = computed(() => String(route.query.all || "") === "1")
 const currentOffset = computed(() => Math.max(0, Number(route.query.offset || 0) || 0))
-const isSearching = computed(() => Boolean(String(route.query.q || "").trim()))
+const isSearching = computed(() => isAdvancedRoute.value || Boolean(String(route.query.q || "").trim()))
 const isBrowsing = computed(() =>
   !isSearching.value && (browseAll.value || Boolean(activeCategory.value || activeSource.value))
 )
@@ -292,17 +272,6 @@ function jumpToTypedPage(handler: (offset: number) => void, total: number, size:
   handler((target - 1) * size)
 }
 
-// An empty/broken cover must not leave a broken-image icon in the row; the
-// template falls back to the same placeholder the book cards use.
-function hitCover(hit: SearchHit) {
-  return hit.cover || hit.cover_url || ""
-}
-
-function hitCoverFailed(hit: SearchHit) {
-  hit.cover = ""
-  hit.cover_url = ""
-}
-
 function hitBookId(hit: SearchHit) {
   if (hit.type === "book") return hit.matched_chapter?.book_id || hit.id
   return hit.book_id || hit.matched_chapter?.book_id || ""
@@ -323,8 +292,6 @@ const fuzzyFields: SearchField[] = ["title", "author", "chapter_title", "descrip
 const placeholder = computed(() => i18n.t("search_in_field", { field: i18n.t("search_field_" + searchField.value) }))
 let navigationSeq = 0
 let viewSeq = 0
-let advancedSeq = 0
-let remoteSeq = 0
 let sourceListSeq = 0
 
 async function loadNavigation() {
@@ -342,10 +309,9 @@ async function loadNavigation() {
   sources.value = sourceRows.status === "fulfilled" ? sourceRows.value.map(s => ({
     id: s.id, name: s.name || s.id, enabled: s.enabled, owner_id: s.owner_id,
   })) : []
-  if (!sources.value.some(s => s.id === sourceSearchId.value)) {
+  if (!sources.value.some(s => s.enabled && s.id === sourceSearchId.value)) {
     sourceSearchId.value = sources.value.find(s => s.enabled)?.id || ""
   }
-  if (searchTab.value === "sources" && !sourceQueryUsed.value) void loadHomeSources()
 }
 
 async function toggleCategoryManager() {
@@ -389,7 +355,7 @@ async function deleteCategory(category: CategoryItem) {
     managedCategories.value = managedCategories.value.filter((item) => item.id !== category.id)
     categories.value = categories.value.filter((item) => item.id !== category.id)
     if (activeCategory.value === category.name) await router.push(listPath.value)
-    else if (!isSearching.value && !isAdvancedRoute.value) await loadCurrentView()
+    else if (!isSearching.value) await loadCurrentView()
   } catch (e) {
     categoryError.value = e instanceof Error ? e.message : i18n.t("books_category_remove_failed")
   } finally {
@@ -404,23 +370,24 @@ async function loadHome(seq: number) {
   if (seq === viewSeq) home.value = data
 }
 
-// "Browse by source" lives on the 书源搜索 tab only; it used to be rendered on
-// the home view as well, which made two places own the same blocks.
-async function loadHomeSources() {
+// Browsing local books is independent of a remote search. Fetch a preview
+// only when the reader picks a source, even on servers with hundreds of them.
+async function loadPreview() {
   const seq = ++sourceListSeq
-  homeSources.value = []
-  const results = await Promise.all(
-    sources.value.map(async (source) => {
-      try {
-        const kindParam = bookKind.value ? "&kind=" + bookKind.value : ""
-        const res = await api.get<BookPage>("/books/browse?source_id=" + encodeURIComponent(source.id) + "&limit=6" + kindParam)
-        return { source, total: res.total, books: res.items }
-      } catch {
-        return { source, total: 0, books: [] }
-      }
-    }),
-  )
-  if (seq === sourceListSeq) homeSources.value = results.filter((r) => r.total > 0)
+  preview.value = null
+  previewFailed.value = false
+  previewLoading.value = !!previewSource.value
+  if (!previewSource.value) return
+  const params = new URLSearchParams({ source_id: previewSource.value, limit: "6" })
+  if (bookKind.value) params.set("kind", bookKind.value)
+  try {
+    const data = await api.get<BookPage>("/books/browse?" + params)
+    if (seq === sourceListSeq) preview.value = data
+  } catch {
+    if (seq === sourceListSeq) previewFailed.value = true
+  } finally {
+    if (seq === sourceListSeq) previewLoading.value = false
+  }
 }
 
 async function loadBrowse(seq: number) {
@@ -432,64 +399,59 @@ async function loadBrowse(seq: number) {
   if (seq === viewSeq) page.value = data
 }
 
-async function loadSearch(seq: number) {
-  const q = String(route.query.q || "").trim()
-  const field = (String(route.query.field || "title") as SearchField)
-  searchQuery.value = q
-  searchField.value = searchFields.some((item) => item.value === field) ? field : "title"
-  // ``kind`` is part of the key: /novels and /comics must not share a page.
-  const cacheKey = `${bookKind.value}|${q}|${searchField.value}|${currentOffset.value}`
-  const cached = readCachedPage(cacheKey)
-  if (cached) {
-    results.value = cached.hits
-    searchTotal.value = cached.total
-    return
-  }
-  const response = await api.post<{ hits: SearchHit[]; total: number }>("/search/advanced", {
-    conditions: [{ field: searchField.value, mode: fuzzyFields.includes(searchField.value) ? "fuzzy" : "exact", value: q }],
-    match: "and",
-    scope: "all",
-    ...(bookKind.value ? { kind: bookKind.value } : {}),
-    offset: currentOffset.value,
-    limit: SEARCH_PAGE_SIZE,
-  })
-  if (seq !== viewSeq) return
-  results.value = response.hits
-  searchTotal.value = response.total
-  writeCachedPage(cacheKey, { hits: response.hits, total: response.total })
+function activeConditions(rows: Condition[]) {
+  return rows.filter(c => c.enabled && c.value.trim())
+    .map(c => ({ field: c.field, mode: c.mode, value: c.value.trim() }))
 }
 
-async function loadCurrentView() {
+async function loadSearch(seq: number, fresh: boolean) {
+  let criteria: AdvancedSearch
+  if (isAdvancedRoute.value) {
+    const saved = history.state?.advancedSearch
+    if (saved?.scope !== scopedKey("advanced")) {
+      advancedOpen.value = true
+      throw new Error(i18n.t("search_missing_conditions"))
+    }
+    criteria = saved.criteria
+    conditions.value = criteria.conditions.map(c => ({ ...c }))
+    match.value = criteria.match
+    aggregate.value = criteria.aggregate
+    searchQuery.value = ""
+  } else {
+    const field = searchFields.find(f => f.value === route.query.field)?.value || "title"
+    searchQuery.value = String(route.query.q || "").trim()
+    searchField.value = field
+    criteria = {
+      conditions: [{ field, mode: fuzzyFields.includes(field) ? "fuzzy" : "exact", value: searchQuery.value, enabled: true }],
+      match: "and", aggregate: "chapter",
+    }
+  }
+  const params = {
+    conditions: activeConditions(criteria.conditions),
+    match: criteria.match, aggregate: criteria.aggregate, scope: "all",
+    ...(bookKind.value ? { kind: bookKind.value } : {}),
+    offset: currentOffset.value, limit: SEARCH_PAGE_SIZE,
+  }
+  submittedTerms.value = params.conditions.map(c => c.value)
+  const key = JSON.stringify(params)
+  const cached = !fresh && readCachedPage(key)
+  const data = cached || await api.post<CachedPage>("/search/advanced", params)
+  if (seq !== viewSeq) return
+  results.value = data.hits
+  searchTotal.value = data.total
+  if (!cached) writeCachedPage(key, { hits: data.hits, total: data.total })
+}
+
+async function loadCurrentView(fresh = false) {
   const seq = ++viewSeq
-  advancedSeq++
-  advancedSearching.value = false
   if (!isSearching.value) searchQuery.value = ""
   loading.value = true
   error.value = ""
+  advancedError.value = ""
   selectedIds.value = []
-  // URL navigation resets the local advanced/source search views
-  if (!isAdvancedRoute.value) advancedActive.value = false
-  if (isSearching.value || isBrowsing.value || isAdvancedRoute.value) searchTab.value = "local"
   try {
-    if (isSearching.value) await loadSearch(seq)
-    else if (isAdvancedRoute.value) {
-      const cached = readSessionCache<{ conditions: Condition[]; match: "and" | "or"; aggregate?: "chapter" | "book"; kind?: string; results: SearchHit[]; total: number; offset: number }>(ADVANCED_CACHE_KEY)
-      // A cache filled on /novels must not leak into /comics.
-      if (cached && (cached.kind || "") === bookKind.value) {
-        conditions.value = cached.conditions
-        match.value = cached.match
-        aggregate.value = cached.aggregate === "book" ? "book" : "chapter"
-        advancedActive.value = true
-        // The snapshot only remembers the last page visited; prefer the page
-        // cached for the offset in the URL, so an offset change (上一页 / 下一页)
-        // does not repaint the previous page.
-        const page = readCachedPage(advancedCacheKey(activeConditions(), cached.match, currentOffset.value, aggregate.value))
-        advancedResults.value = page ? page.hits : cached.results
-        advancedTotal.value = page ? page.total : cached.total
-      } else {
-        advancedActive.value = false
-      }
-    } else if (isBrowsing.value) await loadBrowse(seq)
+    if (isSearching.value) await loadSearch(seq, fresh)
+    else if (isBrowsing.value) await loadBrowse(seq)
     else await loadHome(seq)
   } catch (e) {
     if (seq === viewSeq) error.value = e instanceof Error ? e.message : i18n.t("search_failed")
@@ -498,19 +460,12 @@ async function loadCurrentView() {
   }
 }
 
-function changeSearchPage(offset: number) {
-  router.push({ path: listPath.value, query: { q: String(route.query.q || ""), field: String(route.query.field || "title"), offset: String(Math.max(0, offset)) } })
-}
-
 function submitSearch() {
   const q = searchQuery.value.trim()
-  if (!q) {
-    router.push({ path: listPath.value })
-    return
-  }
-  advancedActive.value = false
   advancedOpen.value = false
-  router.push({ path: listPath.value, query: { q, field: searchField.value } })
+  const target = { path: listPath.value, query: q ? { q, field: searchField.value } : {} }
+  if (router.resolve(target).fullPath === route.fullPath) void loadCurrentView(true)
+  else void router.push(target)
 }
 
 function openCategory(name: string) {
@@ -562,9 +517,20 @@ async function toggleFavorite(book: Book) {
   if (favoriteBusy.value.has(book.id)) return
   favoriteBusy.value.add(book.id)
   favoriteError.value = false
-  try { await booksStore.toggleFavorite(book) }
-  catch { favoriteError.value = true }
-  finally { favoriteBusy.value.delete(book.id) }
+  try {
+    const added = await booksStore.toggleFavorite(book)
+    // A book can appear in several category previews and the latest row.
+    const rows = [home.value?.latest, ...(home.value?.sections.map(s => s.books) || []),
+      page.value.items, preview.value?.items]
+    for (const row of rows) {
+      const copy = row?.find(item => item.id === book.id)
+      if (copy) copy.is_favorite = added
+    }
+  } catch {
+    favoriteError.value = true
+  } finally {
+    favoriteBusy.value.delete(book.id)
+  }
 }
 
 async function batchFavorite() {
@@ -604,54 +570,20 @@ async function deleteSourceBooks() {
   } finally { actionBusy.value = false }
 }
 
-// One "browse this source" block per source, listed on the 书源搜索 tab (it
-// used to sit on the shelf page, where it competed with the shelf itself).
-async function deleteSourceSection(section: { source: SourceItem; total: number }) {
-  if (!auth.isAdmin || !section.total) return
-  if (!confirm(i18n.t("books_source_delete_confirm", { name: section.source.name, n: section.total }))) return
-  actionBusy.value = true
-  try {
-    await api.post("/books/batch-delete-by-source", { source_id: section.source.id })
-    await loadHomeSources()
-  } finally { actionBusy.value = false }
-}
-
 function changePage(offset: number) {
-  router.push({ path: listPath.value, query: { ...route.query, offset: String(Math.max(0, offset)) } })
+  router.push({
+    path: listPath.value,
+    query: { ...route.query, offset: String(Math.max(0, offset)) },
+    state: searchState(),
+  })
 }
-
-function changeAdvancedPage(offset: number) {
-  const nextOffset = Math.max(0, offset)
-  const cached = readSessionCache<{ conditions: Condition[]; match: "and" | "or"; aggregate?: "chapter" | "book" }>(ADVANCED_CACHE_KEY)
-  if (cached) {
-    conditions.value = cached.conditions
-    match.value = cached.match
-    aggregate.value = cached.aggregate === "book" ? "book" : "chapter"
-  }
-  void runAdvancedSearch(nextOffset)
-}
-
-// ---------- advanced search ----------
 
 function toggleAdvanced() {
   advancedOpen.value = !advancedOpen.value
-  if (advancedOpen.value && conditions.value.length === 0) {
-    conditions.value = [{ enabled: true, field: "title", mode: "exact", value: "" }]
+  if (advancedOpen.value && conditions.value.length === 1 && !conditions.value[0].value && searchQuery.value) {
+    conditions.value = [{ enabled: true, field: searchField.value, mode: "exact", value: searchQuery.value }]
   }
 }
-
-function activeConditions() {
-  return conditions.value
-    .filter((c) => c.enabled && c.value.trim())
-    .map((c) => ({ field: c.field, mode: c.mode, value: c.value.trim() }))
-}
-
-// Words to mark inside a result excerpt.  Both lists are derived from what the
-// visible results were searched with -- the quick search from ``?q=`` and the
-// advanced list from the condition rows -- so a restored page (session cache)
-// marks its hits without re-running anything.
-const advancedTerms = computed(() => activeConditions().map((c) => c.value))
-const quickTerms = computed(() => (searchQuery.value.trim() ? [searchQuery.value.trim()] : []))
 
 function addCondition() {
   conditions.value.push({ enabled: true, field: "title", mode: "exact", value: "" })
@@ -661,179 +593,57 @@ function removeCondition(index: number) {
   conditions.value.splice(index, 1)
 }
 
-async function runAdvancedSearch(offset = 0) {
-  const seq = ++advancedSeq
-  const conds = activeConditions()
-  if (conds.length === 0) {
+async function runAdvancedSearch() {
+  if (!activeConditions(conditions.value).length) {
     advancedError.value = i18n.t("search_condition_placeholder")
     return
   }
-  const cacheKey = advancedCacheKey(conds, match.value, offset, aggregate.value)
-  const cachedPage = readCachedPage(cacheKey)
-  if (cachedPage) {
-    advancedResults.value = cachedPage.hits
-    advancedTotal.value = cachedPage.total
-    advancedActive.value = true
-    // Refresh the session snapshot as well.  The route watcher below re-reads it
-    // on every query change, so leaving the *previous* page in it put that page
-    // straight back on screen ("上一页" changed the number but not the list).
-    rememberAdvancedPage(conds, match.value, cachedPage.hits, cachedPage.total, offset, aggregate.value)
-    await router.replace({ path: listPath.value, query: { advanced: "1", offset: String(offset) } })
-    return
+  // Vue proxies cannot be cloned by history.pushState.
+  const advancedSearch = {
+    scope: scopedKey("advanced"),
+    criteria: { conditions: conditions.value.map(row => ({ ...row })), match: match.value, aggregate: aggregate.value },
   }
-  advancedSearching.value = true
-  advancedError.value = ""
-  try {
-    const res = await api.post<{ hits: SearchHit[]; total: number }>("/search/advanced", {
-      conditions: conds,
-      match: match.value,
-      aggregate: aggregate.value,
-      scope: "all",
-      ...(bookKind.value ? { kind: bookKind.value } : {}),
-      offset,
-      limit: SEARCH_PAGE_SIZE,
-    })
-    if (seq !== advancedSeq) return
-    advancedResults.value = res.hits
-    advancedTotal.value = res.total
-    advancedActive.value = true
-    rememberAdvancedPage(conds, match.value, res.hits, res.total, offset, aggregate.value)
-    await router.replace({ path: listPath.value, query: { advanced: "1", offset: String(offset) } })
-  } catch (e) {
-    if (seq === advancedSeq) advancedError.value = e instanceof Error ? e.message : i18n.t("search_failed")
-  } finally {
-    if (seq === advancedSeq) advancedSearching.value = false
-  }
+  advancedOpen.value = false
+  const target = { path: listPath.value, query: { advanced: "1" }, state: { advancedSearch } }
+  await router.push({ ...target, force: true })
 }
 
 // ---------- source search (remote book sources) ----------
 
-/**
- * Search every enabled source at once and paint each site as it answers.
- *
- * The backend streams Server-Sent Events in completion order, so a source that
- * returns in 200 ms is visible long before a site that takes 15 s (or times
- * out). A source that fails stays in the list with its reason instead of
- * silently shrinking the result set.
- */
-async function runAllSourceSearch() {
-  const q = sourceQuery.value.trim()
-  if (!q) return
-  sourceAbort?.abort()
-  const controller = new AbortController()
-  sourceAbort = controller
+const filledSourceGroups = computed(() => sourceGroups.value.filter(g => g.items.length))
+const emptySourceGroups = computed(() => sourceGroups.value.filter(g => !g.items.length))
+const sourceFailureCount = computed(() => sourceGroups.value.filter(g => g.error).length)
+const remoteResultCount = computed(() => sourceGroups.value.reduce((n, g) => n + g.items.length, 0))
+const pendingSourceCount = computed(() => sourceGroups.value.filter(g => g.pending).length +
+  (remoteSearching.value ? Math.max(0, sourceCount.value - sourceGroups.value.length) : 0))
 
-  remoteSearching.value = true
-  advancedError.value = ""
-  sourceGroups.value = []
-  sourceQueryUsed.value = q
-  const byId = new Map<string, SourceGroup>()
-
-  try {
-    await streamGet(
-      "/sources/search/stream",
-      { q, limit: String(sourceLimit.value) },
-      (event) => {
-        if (sourceAbort !== controller) return
-        if (event.type === "start") {
-          // Seed every source as "pending" so the count of sites still running
-          // is visible from the first frame.
-          sourceGroups.value = sources.value.filter(s => s.enabled).map((source) => ({
-            source_id: source.id,
-            source_name: source.name,
-            items: [],
-            pending: true,
-            error: null,
-            elapsed_ms: 0,
-          }))
-          for (const group of sourceGroups.value) byId.set(group.source_id, group)
-          return
-        }
-        if (event.type !== "source") return
-        const items = (event.results || []) as RemoteBook[]
-        const next: SourceGroup = {
-          source_id: event.source_id,
-          source_name: event.source_name,
-          items,
-          pending: false,
-          error: event.error || null,
-          elapsed_ms: event.elapsed_ms || 0,
-        }
-        const existing = byId.get(event.source_id)
-        if (existing) {
-          Object.assign(existing, next)
-        } else {
-          byId.set(event.source_id, next)
-          sourceGroups.value = [...sourceGroups.value, next]
-        }
-        // Repaint: the array is mutated in place, so the list has to be
-        // replaced for Vue to notice.
-        sourceGroups.value = [...sourceGroups.value]
-      },
-      controller.signal,
-    )
-  } catch (e) {
-    if (!controller.signal.aborted) {
-      advancedError.value = e instanceof Error ? e.message : i18n.t("search_failed")
-    }
-  } finally {
-    if (sourceAbort === controller) {
-      sourceAbort = null
-      remoteSearching.value = false
-      for (const group of sourceGroups.value) {
-        if (group.pending) group.error = i18n.t("search_incomplete")
-        group.pending = false
-      }
-    }
-  }
-}
-
-async function runSingleSourceSearch() {
-  const seq = remoteSeq
-  const q = sourceQuery.value.trim()
-  if (!q) return
-  if (!sourceSearchId.value) {
-    advancedError.value = i18n.t("search_select_source")
-    return
-  }
+function resetSourceSearch() {
   sourceAbort?.abort()
   sourceAbort = null
-  remoteSearching.value = true
-  advancedError.value = ""
+  remoteSearching.value = false
+  remoteError.value = ""
+  syncMessage.value = ""
   sourceGroups.value = []
-  sourceQueryUsed.value = q
-  try {
-    const res = await queryOne(sourceSearchId.value, q)
-    if (seq !== remoteSeq) return
-    remoteResults.value = res.results || []
-    remoteTotal.value = res.total
-  } catch (e) {
-    if (seq === remoteSeq) advancedError.value = e instanceof Error ? e.message : i18n.t("search_failed")
-  } finally {
-    if (seq === remoteSeq) remoteSearching.value = false
-  }
+  sourceCount.value = 0
+  sourceQueryUsed.value = ""
 }
 
-function queryOne(id: string, query: string) {
-  const params = new URLSearchParams({ q: query, page: "1", limit: String(sourceLimit.value) })
-  return api.get<{ results: RemoteBook[]; total: number }>("/sources/" + encodeURIComponent(id) + "/search?" + params)
-}
-
-async function retrySource(group: SourceGroup) {
-  if (group.pending) return
-  group.pending = true
-  group.error = null
-  try {
-    group.items = (await queryOne(group.source_id, sourceQueryUsed.value)).results || []
-  } catch (e) {
-    group.error = e instanceof Error ? e.message : i18n.t("search_failed")
-  } finally {
-    group.pending = false
+function stopSourceSearch() {
+  sourceAbort?.abort()
+  sourceAbort = null
+  remoteSearching.value = false
+  remoteError.value = i18n.t("search_stopped")
+  for (const group of sourceGroups.value) {
+    if (group.pending) {
+      group.pending = false
+      group.error = i18n.t("search_incomplete")
+    }
   }
 }
 
 function openSources(searchNow = false) {
-  if (searchNow || !sourceQuery.value) sourceQuery.value = searchQuery.value.trim()
+  if (searchNow) sourceQuery.value = submittedTerms.value[0]
+  else if (!sourceQueryUsed.value) sourceQuery.value = searchQuery.value.trim()
   searchTab.value = "sources"
   if (searchNow) {
     sourceScope.value = "all"
@@ -841,43 +651,108 @@ function openSources(searchNow = false) {
   }
 }
 
-function runSourceSearch() {
-  if (!sourceQuery.value.trim()) return
-  remoteSeq++
-  remoteResults.value = []
-  remoteTotal.value = 0
-  syncMessage.value = ""
-  return sourceScope.value === "all" ? runAllSourceSearch() : runSingleSourceSearch()
+// Single-source responses include source_id on each book. Streaming
+// responses put it on the group, but /sync/book always needs it on input.
+function sourceGroup(id: string, name: string, items: RemoteBook[] = [], elapsed = 0, error?: string): SourceGroup {
+  return {
+    source_id: id, source_name: name, elapsed_ms: elapsed, pending: false, error: error || null,
+    items: items.map(item => ({ ...item, source_id: id, source_name: name })),
+  }
 }
 
-// Sources that answered with at least one book, in completion order. Empty
-// answers are kept out of the way so a keyword that only three sites know about
-// does not bury its hits under twenty "0 results" headers.
-const filledSourceGroups = computed(() => sourceGroups.value.filter((group) => group.items.length))
-const emptySourceGroups = computed(() => sourceGroups.value.filter((group) => !group.items.length))
-const pendingSourceCount = computed(() => sourceGroups.value.filter((group) => group.pending).length)
-const remoteResultCount = computed(() =>
-  sourceScope.value === "all"
-    ? sourceGroups.value.reduce((total, group) => total + group.items.length, 0)
-    : remoteResults.value.length,
-)
-
-const syncMessage = ref("")
-async function syncRemoteBook(item: RemoteBook) {
-  if (syncingUrl.value) return
-  syncingUrl.value = item.url
+async function retrySource(group: SourceGroup) {
+  if (group.pending) return
+  const controller = sourceAbort ??= new AbortController()
+  const start = performance.now()
+  group.pending = true
+  group.error = null
+  const params = new URLSearchParams({ q: sourceQueryUsed.value, page: "1", limit: String(sourceLimit.value) })
   try {
-    const res = await api.post<{ book_id: string }>("/sync/book", {
-      source_id: item.source_id,
-      url: item.url,
+    const res = await api.get<{ results: RemoteBook[] }>(
+      "/sources/" + encodeURIComponent(group.source_id) + "/search?" + params, controller.signal,
+    )
+    if (sourceAbort !== controller) return
+    group.items = sourceGroup(group.source_id, group.source_name, res.results).items
+  } catch (e) {
+    if (sourceAbort === controller) group.error = e instanceof Error ? e.message : i18n.t("search_failed")
+  } finally {
+    if (sourceAbort === controller) {
+      group.elapsed_ms = performance.now() - start
+      group.pending = false
+    }
+  }
+}
+
+async function runSourceSearch() {
+  const q = sourceQuery.value.trim()
+  if (!q) return
+  resetSourceSearch()
+  if (sourceScope.value === "one" && !sourceSearchId.value) {
+    remoteError.value = i18n.t("search_select_source")
+    return
+  }
+  const controller = new AbortController()
+  sourceAbort = controller
+  sourceQueryUsed.value = q
+  remoteSearching.value = true
+  let completed = false
+  try {
+    if (sourceScope.value === "one") {
+      sourceCount.value = 1
+      const id = sourceSearchId.value
+      sourceGroups.value = [sourceGroup(id, sourceNameMap.value[id] || id)]
+      await retrySource(sourceGroups.value[0])
+      return
+    }
+    await streamGet("/sources/search/stream", { q, limit: String(sourceLimit.value) }, event => {
+      if (controller !== sourceAbort) return
+      if (event.type === "start") {
+        // The server may skip unsupported sources or cap the number searched.
+        sourceCount.value = event.sources ?? event.total ?? 0
+      } else if (event.type === "source") {
+        sourceGroups.value.push(sourceGroup(event.source_id, event.source_name, event.results, event.elapsed_ms, event.error))
+      } else if (event.type === "done") {
+        completed = true
+      }
+    }, controller.signal)
+    if (sourceAbort === controller && !completed) remoteError.value = i18n.t("search_incomplete")
+  } catch (e) {
+    if (sourceAbort === controller) remoteError.value = e instanceof Error ? e.message : i18n.t("search_failed")
+  } finally {
+    if (sourceAbort === controller) remoteSearching.value = false
+  }
+}
+
+async function syncRemoteBook(item: RemoteBook) {
+  if (syncingItem.value || !item.url) return
+  syncingItem.value = item
+  syncMessage.value = ""
+  syncFailed.value = false
+  try {
+    const res = await api.post<{ book_id: string; failed_chapters?: unknown[] }>("/sync/book", {
+      source_id: item.source_id, url: item.url,
     })
     item.in_library = true
     item.book_id = res.book_id
-    syncMessage.value = i18n.t("search_remote_sync_done") + " · " + item.name
+    // A previous zero-hit search must not mask the newly imported book.
+    writeSessionCache(SEARCH_PAGES_KEY, {})
+    if (previewSource.value === item.source_id) {
+      previewSource.value = ""
+      preview.value = null
+      sourceListSeq++
+      previewLoading.value = false
+    }
+    if (!sourceGroups.value.some(g => g.items.includes(item))) return
+    const failed = res.failed_chapters?.length || 0
+    syncFailed.value = failed > 0
+    syncMessage.value = failed ? i18n.t("search_partial_sync", { title: item.name, n: failed })
+      : i18n.t("search_remote_sync_done") + " · " + item.name
   } catch (e) {
+    if (!sourceGroups.value.some(g => g.items.includes(item))) return
+    syncFailed.value = true
     syncMessage.value = e instanceof Error ? e.message : i18n.t("search_sync_failed")
   } finally {
-    syncingUrl.value = ""
+    syncingItem.value = null
   }
 }
 
@@ -886,11 +761,11 @@ async function syncRemoteBook(item: RemoteBook) {
 interface SourceSnapshot {
   entry: string; path: string; scroll: number; query: string; used: string
   scope: "all" | "one"; id: string; limit: number; groups: SourceGroup[]
-  items: RemoteBook[]; total: number
+  count: number; interrupted: boolean; preview: string
 }
-const sourceCache = "novelhub:source-view:v1"
+const sourceCache = "novelhub:source-view:v2"
 let entry = ""
-onBeforeRouteLeave(() => {
+function rememberSourceView() {
   if (searchTab.value !== "sources") {
     if (readSessionCache<SourceSnapshot>(sourceCache)?.entry === entry) writeSessionCache(sourceCache, null)
     return
@@ -898,32 +773,45 @@ onBeforeRouteLeave(() => {
   writeSessionCache(sourceCache, {
     entry, path: route.fullPath, scroll: window.scrollY, query: sourceQuery.value, used: sourceQueryUsed.value,
     scope: sourceScope.value, id: sourceSearchId.value, limit: sourceLimit.value, groups: sourceGroups.value,
-    items: remoteResults.value, total: remoteTotal.value,
+    count: sourceCount.value, interrupted: remoteSearching.value || !!remoteError.value, preview: previewSource.value,
   } satisfies SourceSnapshot)
-})
+}
+onBeforeRouteLeave(rememberSourceView)
+onBeforeRouteUpdate(rememberSourceView)
 
-watch(searchTab, tab => {
-  if (tab === "local" && !loading.value) void loadCurrentView()
-  if (tab === "sources" && !sourceQueryUsed.value && !navigationPending.value && !homeSources.value.length) {
-    void loadHomeSources()
-  }
-})
+function openLocal() {
+  if (searchTab.value === "local") return
+  if (remoteSearching.value || pendingSourceCount.value) stopSourceSearch()
+  searchTab.value = "local"
+  void loadCurrentView()
+}
 
-watch([() => route.fullPath, bookKind], async ([path, kind], previous) => {
+// Two advanced searches can have identical URLs and different history state.
+// The router creates a new query object for each navigation, including Back.
+watch([() => route.query, bookKind], async ([, kind], previous) => {
   if (!["books", "novels", "comics"].includes(String(route.name))) return
+  const path = route.fullPath
   const snapshot = readSessionCache<SourceSnapshot>(sourceCache)
   entry = history.state?.novelhubEntry || Math.random().toString(36).slice(2)
   history.replaceState({ ...history.state, novelhubEntry: entry }, "")
   const restore = snapshot?.entry === entry && snapshot.path === path
   if (!previous?.length || previous[1] !== kind) {
-    homeSources.value = []
+    previewSource.value = ""
+    preview.value = null
+    previewLoading.value = false
+    previewFailed.value = false
     sourceListSeq++
     void loadNavigation()
   }
+  resetSourceSearch()
+  sourceQuery.value = ""
+  advancedOpen.value = false
   if (!restore) {
-    loading.value = true
+    const top = history.state?.scroll?.top ?? 0
     searchTab.value = "local"
     await loadCurrentView()
+    await nextTick()
+    if (path === route.fullPath && searchTab.value === "local") window.scrollTo(0, top)
     return
   }
   viewSeq++
@@ -936,8 +824,11 @@ watch([() => route.fullPath, bookKind], async ([path, kind], previous) => {
   sourceSearchId.value = snapshot.id
   sourceLimit.value = snapshot.limit
   sourceGroups.value = snapshot.groups.map(g => g.pending ? { ...g, pending: false, error: i18n.t("search_incomplete") } : g)
-  remoteResults.value = snapshot.items
-  remoteTotal.value = snapshot.total
+  sourceCount.value = snapshot.count
+  remoteError.value = snapshot.interrupted ? i18n.t("search_incomplete") : ""
+  previewSource.value = snapshot.preview
+  if (!snapshot.used && snapshot.preview) await loadPreview()
+  if (route.fullPath !== path) return
   searchTab.value = "sources"
   await nextTick()
   if (path === route.fullPath) window.scrollTo(0, snapshot.scroll)
@@ -948,8 +839,7 @@ watch([() => route.fullPath, bookKind], async ([path, kind], previous) => {
 // answers keeps a request (and its sockets) alive behind the view.
 onBeforeUnmount(() => {
   viewSeq++
-  advancedSeq++
-  remoteSeq++
+  sourceListSeq++
   sourceAbort?.abort()
   sourceAbort = null
 })
@@ -959,28 +849,31 @@ onBeforeUnmount(() => {
   <div class="min-h-screen bg-paper text-ink dark:bg-gray-950 dark:text-gray-100">
     <NavBar />
 
-    <main class="mx-auto max-w-6xl px-4 pb-12 pt-4 sm:pt-7">
-      <header class="mb-3 flex flex-wrap items-center justify-between gap-2 sm:mb-7">
-        <h1 class="font-serif text-2xl font-semibold tracking-tight sm:text-5xl">{{ kindTitle }}</h1>
+    <main class="mx-auto max-w-6xl px-4 pb-12 pt-3 sm:pt-6">
+      <header class="mb-2 flex flex-wrap items-center justify-between gap-2 sm:mb-4">
+        <div class="flex min-w-0 items-baseline gap-2">
+          <h1 class="font-serif text-2xl font-semibold tracking-tight sm:text-4xl">{{ kindTitle }}</h1>
+          <span v-if="home && !isSearching && !isBrowsing && searchTab === 'local'" class="text-xs tabular-nums text-muted dark:text-gray-400">{{ i18n.t('home_books_count', { n: home.total }) }}</span>
+        </div>
         <nav :aria-label="i18n.t('books_kind_switch')" class="flex flex-wrap items-center gap-1 rounded-xl border border-border bg-surface p-1 dark:border-gray-800 dark:bg-gray-900">
           <router-link
             v-for="kind in libraryKinds"
             :key="kind.path"
-            :to="{ path: kind.path, query: isAdvancedRoute ? {} : { ...route.query, offset: undefined } }"
+            :to="{ path: kind.path, query: { ...route.query, offset: undefined }, state: searchState() }"
             class="library-choice"
             :aria-current="bookKind === kind.value ? 'page' : undefined"
           >{{ i18n.t(kind.label) }}</router-link>
         </nav>
       </header>
 
-      <section class="library-search-panel mb-3 sm:mb-5" :aria-label="i18n.t('nav_search')">
+      <section class="library-search-panel mb-2 sm:mb-4" :aria-label="i18n.t('nav_search')">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap gap-1" :aria-label="i18n.t('nav_search')" role="group">
             <button
               type="button"
               class="library-choice"
               :aria-pressed="searchTab === 'local'"
-              @click="searchTab = 'local'"
+              @click="openLocal"
             >{{ i18n.t('search_tab_local') }}</button>
             <button
               type="button"
@@ -1001,7 +894,7 @@ onBeforeUnmount(() => {
 
         <form
           v-if="searchTab === 'local'"
-          class="library-search-row mt-3"
+          class="library-search-row mt-2"
           role="search"
           :aria-label="i18n.t('search_tab_local')"
           @submit.prevent="submitSearch"
@@ -1014,7 +907,7 @@ onBeforeUnmount(() => {
             type="search"
             :aria-label="placeholder"
             :placeholder="placeholder"
-            class="min-w-0 flex-1 bg-transparent px-2.5 text-sm outline-none sm:px-4"
+            class="min-w-0 flex-1 bg-transparent px-2.5 text-base outline-none sm:px-4"
           />
           <button type="submit" class="library-submit">{{ i18n.t('search_button') }}</button>
         </form>
@@ -1032,19 +925,19 @@ onBeforeUnmount(() => {
               type="search"
               :aria-label="i18n.t('search_source_query_placeholder')"
               :placeholder="i18n.t(sourceScope === 'all' ? 'search_source_query_placeholder' : 'search_condition_placeholder')"
-              class="min-w-0 flex-1 bg-transparent px-3 text-sm outline-none sm:px-4"
+              class="min-w-0 flex-1 bg-transparent px-3 text-base outline-none sm:px-4"
             />
             <button type="submit" class="library-submit">{{ i18n.t('search_button') }}</button>
           </div>
           <div class="flex flex-wrap items-center gap-2">
-            <select v-model="sourceScope" class="library-select" :aria-label="i18n.t('books_search_scope')">
+            <select v-model="sourceScope" @change="resetSourceSearch" class="library-select" :aria-label="i18n.t('books_search_scope')">
               <option value="all">{{ i18n.t('search_scope_all') }}</option>
               <option value="one">{{ i18n.t('search_scope_one') }}</option>
             </select>
-            <select v-if="sourceScope === 'one'" v-model="sourceSearchId" class="library-select max-w-full sm:max-w-64" :aria-label="i18n.t('search_select_source')">
+            <select v-if="sourceScope === 'one'" v-model="sourceSearchId" @change="resetSourceSearch" class="library-select max-w-full sm:max-w-64" :aria-label="i18n.t('search_select_source')">
               <option v-for="source in sources.filter(item => item.enabled)" :key="source.id" :value="source.id">{{ source.name }}</option>
             </select>
-            <select v-model.number="sourceLimit" class="library-select" :aria-label="i18n.t('search_source_limit_hint')">
+            <select v-model.number="sourceLimit" @change="resetSourceSearch" class="library-select" :aria-label="i18n.t('search_source_limit_hint')">
               <option v-for="n in [10, 20, 30, 50, 100]" :key="n" :value="n">{{ n }}{{ i18n.t('search_source_limit_suffix') }}</option>
             </select>
           </div>
@@ -1122,19 +1015,18 @@ onBeforeUnmount(() => {
           >{{ i18n.t('search_conditions_add') }}</button>
           <button
             @click="runAdvancedSearch()"
-            :disabled="advancedSearching"
             class="text-xs px-4 py-2 rounded-lg bg-accent text-white hover:opacity-90 transition-opacity disabled:opacity-50"
           >{{ i18n.t('search_button') }}</button>
-          <span v-if="advancedSearching" class="text-xs text-muted dark:text-gray-400">{{ i18n.t('search_searching') }}</span>
+          <span v-if="advancedError" role="alert" class="text-sm text-red-600 dark:text-red-300">{{ advancedError }}</span>
         </div>
       </section>
 
-      <section v-if="searchTab === 'local'" class="mb-4 flex flex-wrap items-center justify-between gap-1 sm:mb-7 sm:gap-2" :aria-label="i18n.t('nav_library')">
+      <section v-if="searchTab === 'local' && !isSearching" class="mb-3 flex flex-wrap items-center justify-between gap-1 sm:mb-5 sm:gap-2" :aria-label="i18n.t('nav_library')">
         <div class="flex min-w-0 flex-wrap gap-1">
           <button
             type="button"
             class="library-choice"
-            :aria-pressed="!isBrowsing && !isSearching && !isAdvancedRoute"
+            :aria-pressed="!isBrowsing"
             @click="router.push(listPath)"
           >{{ i18n.t('books_latest') }}</button>
           <button
@@ -1145,10 +1037,10 @@ onBeforeUnmount(() => {
           >{{ i18n.t('books_all_books') }}</button>
         </div>
         <div class="flex items-center gap-1">
-          <button class="library-utility sm:hidden" :aria-expanded="filtersOpen" @click="filtersOpen = !filtersOpen">{{ i18n.t('books_filters') }} {{ filtersOpen ? '−' : '+' }}</button>
+          <button class="library-utility sm:hidden" aria-controls="library-filters" :aria-expanded="filtersOpen" @click="filtersOpen = !filtersOpen">{{ i18n.t('books_filters') }} {{ filtersOpen ? '−' : '+' }}</button>
           <button class="library-utility" :title="i18n.t('books_density')" :aria-pressed="compact" @click="compact = !compact">{{ i18n.t(compact ? 'books_less_columns' : 'books_more_columns') }}</button>
         </div>
-        <div class="min-w-0 flex-wrap items-center gap-2 sm:flex" :class="filtersOpen || activeCategory || activeSource ? 'flex' : 'hidden'">
+        <div id="library-filters" class="min-w-0 flex-wrap items-center gap-2 max-sm:mt-1 max-sm:w-full sm:flex" :class="filtersOpen ? 'flex' : 'hidden'">
           <select :value="activeCategory" :aria-label="i18n.t('search_field_category')" class="library-select max-w-40" @change="selectCategory">
             <option value="">{{ i18n.t('books_all_categories') }}</option>
             <option v-if="activeCategory && !activeCategoryItem" :value="activeCategory">{{ activeCategory }}</option>
@@ -1163,7 +1055,7 @@ onBeforeUnmount(() => {
             <option value="">{{ i18n.t('books_all_sources') }}</option>
             <option v-for="source in sources" :key="source.id" :value="source.id">{{ source.name }}</option>
           </select>
-          <router-link v-if="activeCategory || activeSource" :to="listPath" class="text-xs text-accent underline">{{ i18n.t('books_clear') }}</router-link>
+          <router-link v-if="activeCategory || activeSource" :to="listPath" class="hidden text-xs text-accent underline sm:inline">{{ i18n.t('books_clear') }}</router-link>
           <button
             v-if="auth.isAdmin"
             type="button"
@@ -1173,9 +1065,15 @@ onBeforeUnmount(() => {
             @click="toggleCategoryManager"
           >{{ i18n.t('books_categories_manage') }}</button>
         </div>
+        <div v-if="activeCategory || activeSource" class="mt-1 flex w-full flex-wrap gap-2 sm:hidden">
+          <router-link v-if="activeCategory" :to="{ path: listPath, query: activeSource ? { source: activeSource } : { all: '1' } }"
+            class="library-chip" :aria-label="i18n.t('books_remove_filter', { name: activeCategory })"><span class="truncate">{{ activeCategory }}</span> ×</router-link>
+          <router-link v-if="activeSource" :to="{ path: listPath, query: activeCategory ? { category: activeCategory } : { all: '1' } }"
+            class="library-chip" :aria-label="i18n.t('books_remove_filter', { name: sourceNameMap[activeSource] || activeSource })"><span class="truncate">{{ sourceNameMap[activeSource] || activeSource }}</span> ×</router-link>
+        </div>
       </section>
 
-      <section v-if="searchTab === 'local' && auth.isAdmin && categoryManagerOpen" id="library-category-manager" class="mb-7 rounded-2xl border border-border bg-surface p-4 dark:border-gray-800 dark:bg-gray-900" :aria-busy="categoryBusy">
+      <section v-if="searchTab === 'local' && auth.isAdmin && categoryManagerOpen && !isSearching" id="library-category-manager" class="mb-7 rounded-2xl border border-border bg-surface p-4 dark:border-gray-800 dark:bg-gray-900" :aria-busy="categoryBusy">
         <form class="flex flex-wrap items-center gap-3" @submit.prevent="addCategory">
           <input v-model="categoryName" :placeholder="i18n.t('book_category_name_placeholder')" :aria-label="i18n.t('book_category_name_placeholder')" maxlength="100" required class="min-h-11 w-full rounded-lg border border-border bg-paper px-3 text-sm dark:border-gray-700 dark:bg-gray-800 sm:w-auto" />
           <label v-if="auth.user?.r18_enabled" class="flex min-h-11 items-center gap-2 text-sm">
@@ -1192,239 +1090,151 @@ onBeforeUnmount(() => {
         </ul>
       </section>
 
-      <p v-if="favoriteError" role="alert" class="mb-3 text-sm text-red-500">{{ i18n.t('favorite_failed') }}</p>
-      <p v-if="syncMessage && searchTab === 'sources'" class="mb-3 break-words text-sm text-accent" role="status">{{ syncMessage }}</p>
+      <div v-if="favoriteError" role="alert" class="fixed inset-x-4 bottom-6 z-50 mx-auto flex max-w-md items-center justify-between rounded-xl bg-gray-800 px-4 py-2 text-sm text-white shadow-lg">
+        {{ i18n.t('favorite_failed') }}
+        <button class="h-9 w-9 text-lg" :aria-label="i18n.t('reader_close')" @click="favoriteError = false">×</button>
+      </div>
+      <p v-if="syncMessage && searchTab === 'sources'" class="fixed inset-x-4 bottom-6 z-50 mx-auto flex max-w-md items-center gap-3 rounded-xl bg-gray-800 px-4 py-3 text-sm text-white shadow-lg" :role="syncFailed ? 'alert' : 'status'">
+        <span class="min-w-0 flex-1 break-words">{{ syncMessage }}</span>
+        <button class="h-9 w-9 text-lg" :aria-label="i18n.t('reader_close')" @click="syncMessage = ''">×</button>
+      </p>
       <p v-if="sourcesFailed" role="alert" class="mb-3 text-sm">{{ i18n.t('sources_failed') }}
         <button class="ml-2 text-accent underline" @click="loadNavigation">{{ i18n.t('try_again') }}</button>
       </p>
       <p v-if="loading && searchTab === 'local'" class="py-16 text-center text-sm text-muted dark:text-gray-400">{{ i18n.t('home_loading') }}</p>
-      <p v-else-if="error && searchTab === 'local'" class="py-10 text-center text-sm text-red-600">{{ error }}
-        <button class="ml-2 text-accent underline" @click="loadCurrentView">{{ i18n.t('try_again') }}</button>
+      <p v-else-if="error && searchTab === 'local'" role="alert" class="py-10 text-center text-sm text-red-600 dark:text-red-300">{{ error }}
+        <button class="ml-2 text-accent underline" @click="loadCurrentView(true)">{{ i18n.t('try_again') }}</button>
       </p>
 
       <!-- source search results -->
       <template v-else-if="searchTab === 'sources'">
-        <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
-          <h2 class="text-lg font-semibold">{{ i18n.t('search_book_sources') }}</h2>
-          <div class="flex flex-wrap items-center gap-3 text-xs text-muted dark:text-gray-400">
-            <span v-if="sourceScope === 'all' && sourceQueryUsed">
-              {{ i18n.t('search_fanout_summary', { sources: sourceGroups.length, hits: remoteResultCount }) }}
-            </span>
-            <span v-if="pendingSourceCount" class="text-accent">{{ i18n.t('search_fanout_pending', { n: pendingSourceCount }) }}</span>
-            <span v-else-if="remoteSearching">{{ i18n.t('search_searching') }}</span>
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div class="min-w-0 flex-1">
+            <h2 class="break-words text-lg font-semibold">{{ sourceQueryUsed ? i18n.t('search_source_results', { q: sourceQueryUsed }) : i18n.t('search_book_sources') }}</h2>
+            <p v-if="sourceQueryUsed" role="status" class="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted dark:text-gray-400">
+              <span>{{ i18n.t('search_fanout_summary', { sources: sourceGroups.length, hits: remoteResultCount }) }}</span>
+              <span v-if="pendingSourceCount" class="text-accent">{{ i18n.t('search_fanout_pending', { n: pendingSourceCount }) }}</span>
+              <span v-else-if="remoteSearching">{{ i18n.t('search_searching') }}</span>
+            </p>
           </div>
+          <button v-if="remoteSearching || pendingSourceCount" type="button" class="library-utility" @click="stopSourceSearch">{{ i18n.t('search_stop') }}</button>
         </div>
-        <p v-if="advancedError" class="mb-4 text-sm text-red-600">{{ advancedError }}</p>
-
-        <!-- one keyword, every source: grouped, painted as each site answers -->
-        <template v-if="sourceScope === 'all'">
-          <p v-if="!sourceQueryUsed" class="py-12 text-center text-sm text-muted dark:text-gray-400">{{ i18n.t('search_fanout_hint') }}</p>
-          <template v-else>
-            <p v-if="!sourceGroups.length && !remoteSearching" class="py-12 text-center text-sm text-muted dark:text-gray-400">{{ i18n.t('search_remote_empty') }}</p>
-            <section v-for="group in filledSourceGroups" :key="group.source_id" class="mb-8">
-              <div class="mb-3 flex flex-wrap items-center gap-3 border-b border-border pb-2 dark:border-gray-800">
-                <h3 class="text-sm font-semibold">{{ group.source_name }}</h3>
-                <span class="text-xs text-muted dark:text-gray-400">{{ i18n.t('search_fanout_hits', { n: group.items.length }) }}</span>
-                <span class="text-[11px] text-muted dark:text-gray-500">{{ (group.elapsed_ms / 1000).toFixed(1) }}s</span>
-              </div>
-              <div class="divide-y divide-border overflow-hidden rounded-lg border border-border bg-surface dark:divide-gray-800 dark:border-gray-700 dark:bg-gray-900">
-                <div v-for="item in group.items" :key="group.source_id + '-' + item.url" class="flex items-center gap-3 px-4 py-3">
-                  <div class="min-w-0 flex-1">
-                    <div class="flex flex-wrap items-center gap-2">
-                      <h4 class="truncate text-sm font-medium">{{ item.name }}</h4>
-                      <span v-if="item.in_library" class="rounded bg-green-100 px-1.5 py-0.5 text-[10px] text-green-700 dark:bg-green-900 dark:text-green-300">{{ i18n.t('search_remote_in_library') }}</span>
-                    </div>
-                    <p class="mt-0.5 text-xs text-muted dark:text-gray-400">
-                      {{ item.author }}
-                      <span v-if="item.latest_chapter" class="ml-2">{{ item.latest_chapter }}</span>
-                    </p>
-                    <p v-if="item.intro" class="mt-1 line-clamp-2 text-xs text-muted dark:text-gray-400">{{ item.intro }}</p>
+        <progress v-if="remoteSearching && sourceCount" :value="sourceGroups.length" :max="sourceCount"
+          :aria-label="i18n.t('search_searching')" class="mb-3 h-1 w-full accent-accent" />
+        <p v-if="remoteError" class="mb-4 text-sm" role="status">{{ remoteError }}</p>
+        <template v-if="sourceQueryUsed">
+          <p v-if="!remoteResultCount && !remoteSearching && !pendingSourceCount && !sourceFailureCount && !remoteError" class="py-10 text-center text-sm text-muted dark:text-gray-400">{{ i18n.t('search_remote_empty') }}</p>
+          <section v-for="group in filledSourceGroups" :key="group.source_id" class="mb-8">
+            <div class="mb-3 flex flex-wrap items-center gap-3 border-b border-border pb-2 dark:border-gray-800">
+              <h3 class="text-sm font-semibold">{{ group.source_name }}</h3>
+              <span class="text-xs text-muted dark:text-gray-400">{{ i18n.t('search_fanout_hits', { n: group.items.length }) }}</span>
+              <span class="text-[11px] text-muted dark:text-gray-500">{{ (group.elapsed_ms / 1000).toFixed(1) }}s</span>
+              <span v-if="!navigationPending && !sourcesFailed && !syncableSourceIds.has(group.source_id) && group.items.some(item => !item.in_library)"
+                class="text-xs text-muted dark:text-gray-400">{{ i18n.t('search_global_sync') }}</span>
+            </div>
+            <div class="divide-y divide-border overflow-hidden rounded-lg border border-border bg-surface dark:divide-gray-800 dark:border-gray-700 dark:bg-gray-900">
+              <div v-for="item in group.items" :key="group.source_id + '-' + item.url" class="flex items-center gap-3 px-4 py-3">
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <h4 class="line-clamp-2 break-words text-sm font-semibold">{{ item.name }}</h4>
+                    <span v-if="item.in_library" class="rounded bg-green-100 px-1.5 py-0.5 text-[10px] text-green-700 dark:bg-green-900 dark:text-green-300">{{ i18n.t('search_remote_in_library') }}</span>
                   </div>
-                  <div class="shrink-0">
-                    <button
-                      v-if="!item.in_library"
-                      @click="syncRemoteBook(item)"
-                      :disabled="!!syncingUrl"
-                      class="rounded bg-accent px-3 py-1.5 text-xs text-white disabled:opacity-50"
-                    >{{ syncingUrl === item.url ? i18n.t('search_remote_syncing') : i18n.t('search_remote_sync') }}</button>
-                    <button
-                      v-else-if="item.book_id"
-                      @click="router.push('/books/' + item.book_id)"
-                      class="rounded border border-accent/50 px-3 py-1.5 text-xs text-accent"
-                    >{{ i18n.t('search_open') }}</button>
-                  </div>
+                  <p class="mt-0.5 text-xs text-muted dark:text-gray-400">
+                    {{ i18n.authorLabel(item.author) }}
+                    <span v-if="item.latest_chapter" class="ml-2">{{ item.latest_chapter }}</span>
+                  </p>
+                  <p v-if="item.intro" class="mt-1 line-clamp-2 text-xs text-muted dark:text-gray-400">{{ item.intro }}</p>
+                </div>
+                <div class="shrink-0">
+                  <button
+                    v-if="!item.in_library && item.url && syncableSourceIds.has(group.source_id)"
+                    @click="syncRemoteBook(item)"
+                    :disabled="!!syncingItem"
+                    class="min-h-10 rounded-lg bg-accent px-3 text-sm text-white disabled:opacity-50"
+                  >{{ syncingItem === item ? i18n.t('search_remote_syncing') : i18n.t('search_remote_sync') }}</button>
+                  <button
+                    v-else-if="item.book_id"
+                    @click="router.push('/books/' + item.book_id)"
+                    class="min-h-10 rounded-lg border border-accent/50 px-3 text-sm text-accent"
+                  >{{ i18n.t('search_open') }}</button>
+                  <span v-else-if="!item.url" class="text-xs text-muted dark:text-gray-400">{{ i18n.t('search_bad_link') }}</span>
                 </div>
               </div>
-            </section>
+            </div>
+          </section>
 
-            <!-- sites that answered with nothing / failed: kept, but out of the way -->
-            <details v-if="emptySourceGroups.length" :open="sourceFailureCount > 0" class="mt-2 border-t border-border pt-4 dark:border-gray-800">
-              <summary class="cursor-pointer text-xs text-muted dark:text-gray-400">
-                {{ i18n.t('search_fanout_other_sources', { n: emptySourceGroups.length, failed: sourceFailureCount }) }}
-              </summary>
-              <div class="mt-3 flex flex-wrap gap-2">
-                <span
-                  v-for="group in emptySourceGroups"
-                  :key="group.source_id"
-                  class="rounded border px-2 py-1 text-[11px]"
-                  :class="group.error ? 'border-red-300 text-red-600 dark:border-red-900 dark:text-red-400' : 'border-border text-muted dark:border-gray-700 dark:text-gray-500'"
-                >{{ group.source_name }}<template v-if="group.pending"> …</template>
-                  <template v-else-if="group.error">
-                    <span class="break-all"> · {{ group.error }}</span>
-                    <button class="ml-2 min-h-9 text-accent underline" @click="retrySource(group)">{{ i18n.t('try_again') }}</button>
-                  </template>
-                </span>
-              </div>
-            </details>
-          </template>
+          <!-- sites that answered with nothing / failed: kept, but out of the way -->
+          <details v-if="emptySourceGroups.length" :open="sourceFailureCount > 0" class="mt-2 border-t border-border pt-4 dark:border-gray-800">
+            <summary class="min-h-10 cursor-pointer text-sm text-muted dark:text-gray-400">
+              {{ i18n.t('search_fanout_other_sources', { n: emptySourceGroups.length, failed: sourceFailureCount }) }}
+            </summary>
+            <div class="mt-3 flex flex-wrap gap-2">
+              <span
+                v-for="group in emptySourceGroups"
+                :key="group.source_id"
+                class="rounded border px-2 py-1 text-[11px]"
+                :class="group.error ? 'border-red-300 text-red-600 dark:border-red-900 dark:text-red-400' : 'border-border text-muted dark:border-gray-700 dark:text-gray-500'"
+              >{{ group.source_name }}<template v-if="group.pending"> …</template>
+                <template v-else-if="group.error">
+                  <span class="break-all"> · {{ group.error }}</span>
+                  <button class="ml-2 min-h-9 text-accent underline" @click="retrySource(group)">{{ i18n.t('try_again') }}</button>
+                </template>
+              </span>
+            </div>
+          </details>
         </template>
-
-        <!-- single source, original shape -->
-        <template v-else>
-          <p v-if="sourceQueryUsed && remoteResults.length === 0 && !remoteSearching && !advancedError" class="py-12 text-center text-sm text-muted dark:text-gray-400">{{ i18n.t('search_remote_empty') }}</p>
-          <div v-else-if="remoteResults.length" class="divide-y divide-border border border-border rounded-lg bg-surface overflow-hidden dark:divide-gray-800 dark:border-gray-700 dark:bg-gray-900">
-            <div v-for="item in remoteResults" :key="item.source_id + '-' + item.url" class="flex items-center gap-3 px-4 py-3">
-              <div class="min-w-0 flex-1">
-                <div class="flex flex-wrap items-center gap-2">
-                  <h3 class="text-sm font-medium truncate">{{ item.name }}</h3>
-                  <span v-if="item.in_library" class="rounded bg-green-100 px-1.5 py-0.5 text-[10px] text-green-700 dark:bg-green-900 dark:text-green-300">{{ i18n.t('search_remote_in_library') }}</span>
-                </div>
-                <p class="mt-0.5 text-xs text-muted dark:text-gray-400">
-                  {{ item.author }}
-                  <span v-if="item.latest_chapter" class="ml-2">{{ item.latest_chapter }}</span>
-                </p>
-                <p v-if="item.intro" class="mt-1 line-clamp-2 text-xs text-muted dark:text-gray-400">{{ item.intro }}</p>
-              </div>
-              <div class="shrink-0">
-                <button
-                  v-if="!item.in_library"
-                  @click="syncRemoteBook(item)"
-                  :disabled="!!syncingUrl"
-                  class="rounded bg-accent px-3 py-1.5 text-xs text-white disabled:opacity-50"
-                >{{ syncingUrl === item.url ? i18n.t('search_remote_syncing') : i18n.t('search_remote_sync') }}</button>
-                <button
-                  v-else-if="item.book_id"
-                  @click="router.push('/books/' + item.book_id)"
-                  class="rounded border border-accent/50 px-3 py-1.5 text-xs text-accent"
-                >{{ i18n.t('search_open') }}</button>
-              </div>
-            </div>
+        <template v-else-if="!navigationPending && !sourcesFailed">
+          <div v-if="!sources.some(s => s.enabled)" class="py-5 text-center">
+            <router-link class="library-utility" to="/settings?tab=yuedu">{{ i18n.t('admin_yuedu_import_personal') }}</router-link>
           </div>
+          <p v-else class="mb-5 text-sm leading-relaxed text-muted dark:text-gray-400">
+            {{ i18n.t(sourceScope === 'all' ? 'search_fanout_hint' : 'search_one_hint') }}
+          </p>
+          <section v-if="sources.length" class="mt-6 border-t border-border pt-5 dark:border-gray-800">
+            <div class="mb-4 flex flex-wrap items-center gap-3">
+              <h2 class="text-base font-semibold">{{ i18n.t('home_by_source') }}</h2>
+              <select v-model="previewSource" class="library-select max-w-full sm:max-w-72" @change="loadPreview" :aria-label="i18n.t('home_by_source')">
+                <option value="">{{ i18n.t('search_local_preview') }}</option>
+                <option v-for="source in sources" :key="source.id" :value="source.id">{{ source.name }}</option>
+              </select>
+              <router-link v-if="preview?.total" class="library-utility ml-auto" :to="{ path: listPath, query: { source: previewSource } }">
+                {{ i18n.t('books_view_all_source') }} ({{ preview.total }}) ›
+              </router-link>
+            </div>
+            <p v-if="previewLoading" role="status" class="text-sm">{{ i18n.t('home_loading') }}</p>
+            <p v-else-if="previewFailed" role="alert" class="text-sm">
+              {{ i18n.t('book_load_failed') }}
+              <button class="library-utility" @click="loadPreview">{{ i18n.t('try_again') }}</button>
+            </p>
+            <p v-else-if="preview && !preview.total" class="text-sm">{{ i18n.t('books_filter_empty') }}</p>
+            <div v-else-if="preview" :class="gridClass">
+              <BookCard v-for="book in preview.items" :key="book.id" :book="book" :favorite-busy="favoriteBusy.has(book.id)" :compact="compact" :show-cover="showCovers" :source-name="sourceNameMap[previewSource]" @favorite="toggleFavorite" @search="searchByField" />
+            </div>
+          </section>
         </template>
-
-        <section v-if="homeSources.length" class="mt-10 border-t border-border pt-6 dark:border-gray-800">
-          <div class="mb-4 flex items-center justify-between">
-            <div>
-              <h2 class="text-lg font-semibold">{{ i18n.t('home_by_source') }}</h2>
-              <p class="mt-1 text-xs text-muted dark:text-gray-400">{{ i18n.t('home_source_all') }}</p>
-            </div>
-            <button @click="router.push({ path: listPath, query: { all: '1' } })" class="text-xs text-accent hover:underline">{{ i18n.t('books_view_all') }} ›</button>
-          </div>
-          <div v-for="section in homeSources" :key="section.source.id" class="mb-8">
-            <div class="mb-3 flex items-center justify-between">
-              <h3 class="text-sm font-semibold text-muted dark:text-gray-400">{{ section.source.name }}</h3>
-              <div class="flex items-center gap-3">
-                <button
-                  @click="router.push({ path: listPath, query: { source: section.source.id } })"
-                  class="text-xs text-accent hover:underline"
-                >{{ i18n.t('books_view_all_source') }} ({{ section.total }}) ›</button>
-                <button
-                  v-if="auth.isAdmin"
-                  @click="deleteSourceSection(section)"
-                  :disabled="actionBusy"
-                  class="text-xs text-red-600 hover:underline disabled:opacity-40"
-                >{{ i18n.t('books_source_delete', { n: section.total }) }}</button>
-              </div>
-            </div>
-            <div :class="gridClass">
-              <BookCard v-for="book in section.books" :key="book.id" :book="book" :favorite-busy="favoriteBusy.has(book.id)" :show-cover="showCovers" :source-name="book.source_id ? sourceNameMap[book.source_id] : ''" @favorite="toggleFavorite" @search="searchByField" />
-            </div>
-          </div>
-        </section>
       </template>
 
-      <!-- advanced search results -->
-      <template v-else-if="advancedActive">
-        <div class="mb-4 flex items-center justify-between">
-          <div>
-            <h2 class="text-lg font-semibold">{{ i18n.t('search_results_count', { n: advancedTotal }) }}</h2>
-            <p v-if="advancedError" class="mt-1 text-sm text-red-600">{{ advancedError }}</p>
-          </div>
-        </div>
-        <p v-if="!advancedSearching && advancedResults.length === 0" class="py-12 text-center text-sm text-muted dark:text-gray-400">{{ i18n.t('search_no_results') }}</p>
-        <div v-if="advancedResults.length" class="divide-y divide-border overflow-hidden rounded-2xl border border-border bg-surface dark:divide-gray-800 dark:border-gray-800 dark:bg-gray-900">
-          <div v-for="hit in advancedResults" :key="hit.type + '-' + hit.id" class="flex items-start gap-2 px-3 py-3 transition-colors hover:bg-accent/5 sm:gap-3 sm:px-4 sm:py-4">
-            <button @click="goToHit(hit)" class="flex min-w-0 flex-1 items-start gap-3 text-left">
-              <div class="h-[74px] w-[56px] shrink-0 overflow-hidden rounded bg-gray-100 dark:bg-gray-800">
-                <img v-if="showCovers && hitCover(hit)" :src="hitCover(hit)" :alt="hit.type === 'book' ? hit.title : (hit.book_title || hit.title)" class="h-full w-full object-cover" loading="lazy" @error="hitCoverFailed(hit)" />
-                <div v-else class="flex h-full items-center justify-center px-1 text-center text-[10px] leading-tight text-muted dark:text-gray-500">{{ hit.type === 'book' ? hit.title : (hit.book_title || hit.title) }}</div>
-              </div>
-              <div class="min-w-0 flex-1">
-                <div class="flex flex-wrap items-center gap-2">
-                  <span class="rounded bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent">{{ hit.type === 'book' ? i18n.t('search_books') : i18n.t('search_chapters') }}</span>
-                  <h3 class="text-sm font-medium">{{ hit.type === 'book' ? hit.title : hit.book_title }}</h3>
-                  <span v-for="field in hit.matched_fields || []" :key="field" class="text-[10px] text-muted dark:text-gray-500">{{ i18n.t('search_field_' + field) }}</span>
-                </div>
-                <p v-if="hit.type === 'chapter'" class="mt-1 text-xs font-medium">{{ hit.title }}</p>
-                <p v-if="hit.author" class="mt-1 text-xs text-muted dark:text-gray-400">{{ hit.author }}</p>
-                <p v-if="hit.snippet" class="mt-1 line-clamp-8 text-xs text-muted dark:text-gray-400 sm:line-clamp-4"><SnippetText :text="hit.snippet" :terms="advancedTerms" /></p>
-                <div v-if="hit.matched_chapter" class="mt-2 rounded bg-accent/5 px-2.5 py-2 border border-accent/10">
-                  <p class="text-xs font-medium">{{ hit.matched_chapter.title }}</p>
-                  <p v-if="hit.matched_chapter.snippet" class="mt-0.5 line-clamp-8 text-xs text-muted dark:text-gray-400 sm:line-clamp-4"><SnippetText :text="hit.matched_chapter.snippet" :terms="advancedTerms" /></p>
-                </div>
-              </div>
-            </button>
-            <button
-              v-if="hitBookId(hit)"
-              @click="router.push('/books/' + hitBookId(hit))"
-              class="shrink-0 rounded border border-border px-2 py-1 text-[11px] text-muted hover:border-accent hover:text-accent dark:border-gray-700 dark:text-gray-400"
-              :title="i18n.t('search_open_book')"
-            >{{ i18n.t('search_books') }}</button>
-          </div>
-        </div>
-        <div v-if="advancedTotal > SEARCH_PAGE_SIZE" class="mt-6 flex flex-wrap items-center justify-center gap-3 text-xs">
-          <button @click="changeAdvancedPage(currentOffset - SEARCH_PAGE_SIZE)" :disabled="currentOffset === 0 || advancedSearching" class="rounded border border-border px-3 py-2 disabled:opacity-40 dark:border-gray-700">{{ i18n.t("books_previous") }}</button>
-          <span>{{ currentPageNumber }} / {{ totalPages(advancedTotal, SEARCH_PAGE_SIZE) }}</span>
-          <button @click="changeAdvancedPage(currentOffset + SEARCH_PAGE_SIZE)" :disabled="currentOffset + SEARCH_PAGE_SIZE >= advancedTotal || advancedSearching" class="rounded border border-border px-3 py-2 disabled:opacity-40 dark:border-gray-700">{{ i18n.t("books_next") }}</button>
-          <span class="inline-flex items-center gap-1">
-            {{ i18n.t('search_goto_page') }}
-            <input
-              v-model="pageJump"
-              type="number"
-              min="1"
-              :max="totalPages(advancedTotal, SEARCH_PAGE_SIZE)"
-              class="w-16 rounded border border-border bg-surface px-2 py-1.5 text-xs dark:border-gray-700 dark:bg-gray-900"
-              @keydown.enter="jumpToTypedPage(changeAdvancedPage, advancedTotal, SEARCH_PAGE_SIZE)"
-            />
-            <button
-              @click="jumpToTypedPage(changeAdvancedPage, advancedTotal, SEARCH_PAGE_SIZE)"
-              :disabled="advancedSearching"
-              class="rounded border border-accent/50 px-2 py-1.5 text-accent disabled:opacity-40"
-            >{{ i18n.t('search_goto') }}</button>
-          </span>
-        </div>
-      </template>
-
-      <!-- quick search results -->
+      <!-- Local and advanced search share result rendering and paging. -->
       <template v-else-if="isSearching">
         <div class="mb-4 flex items-center justify-between">
           <div>
             <button @click="router.push(listPath)" class="text-xs text-accent hover:underline">{{ i18n.t('books_back_home') }}</button>
             <h2 class="mt-1 text-lg font-semibold">{{ i18n.t('search_results_count', { n: searchTotal }) }}</h2>
+            <button v-if="isAdvancedRoute" type="button" class="mt-1 max-w-full break-all text-left text-sm text-accent underline" @click="toggleAdvanced">
+              {{ i18n.t('search_edit_conditions') }} · {{ submittedTerms.join(' · ') }}
+            </button>
           </div>
         </div>
         <div v-if="!results.length" class="py-12 text-center text-sm text-muted dark:text-gray-400">
           <p>{{ i18n.t('search_no_results') }}</p>
-          <button v-if="sources.some(s => s.enabled)" class="mt-3 min-h-11 break-all rounded-xl bg-accent px-4 text-white" @click="openSources(true)">{{ i18n.t('search_with_sources', { q: searchQuery }) }}</button>
-          <router-link v-else-if="!navigationPending && !sourcesFailed" to="/settings?tab=yuedu" class="mt-3 inline-block text-accent">{{ i18n.t('admin_yuedu_import_personal') }}</router-link>
+          <button v-if="!isAdvancedRoute && sources.some(s => s.enabled)" class="mt-3 min-h-11 break-all rounded-xl bg-accent px-4 text-white" @click="openSources(true)">{{ i18n.t('search_with_sources', { q: submittedTerms[0] }) }}</button>
+          <router-link v-else-if="!isAdvancedRoute && !navigationPending && !sourcesFailed" to="/settings?tab=yuedu" class="mt-3 inline-block text-accent">{{ i18n.t('admin_yuedu_import_personal') }}</router-link>
         </div>
         <div v-else class="divide-y divide-border overflow-hidden rounded-2xl border border-border bg-surface dark:divide-gray-800 dark:border-gray-800 dark:bg-gray-900">
           <div v-for="hit in results" :key="hit.type + '-' + hit.id" class="flex items-start gap-2 px-3 py-3 transition-colors hover:bg-accent/5 sm:gap-3 sm:px-4 sm:py-4">
             <button @click="goToHit(hit)" class="flex min-w-0 flex-1 items-start gap-3 text-left">
-              <div class="h-[74px] w-[56px] shrink-0 overflow-hidden rounded bg-gray-100 dark:bg-gray-800">
-                <img v-if="showCovers && hitCover(hit)" :src="hitCover(hit)" :alt="hit.type === 'book' ? hit.title : (hit.book_title || hit.title)" class="h-full w-full object-cover" loading="lazy" @error="hitCoverFailed(hit)" />
-                <div v-else class="flex h-full items-center justify-center px-1 text-center text-[10px] leading-tight text-muted dark:text-gray-500">{{ hit.type === 'book' ? hit.title : (hit.book_title || hit.title) }}</div>
-              </div>
+              <BookCover v-if="showCovers" :src="hit.cover || hit.cover_url"
+                :title="hit.book_title || hit.title" :author="hit.author" class="h-[78px] w-14 shrink-0 rounded-md" />
               <div class="min-w-0 flex-1">
                 <div class="flex flex-wrap items-center gap-2">
                   <span class="rounded bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent">{{ hit.type === 'book' ? i18n.t('search_books') : i18n.t('search_chapters') }}</span>
@@ -1433,10 +1243,10 @@ onBeforeUnmount(() => {
                 </div>
                 <p v-if="hit.type === 'chapter'" class="mt-1 text-xs font-medium">{{ hit.title }}</p>
                 <p v-if="hit.author" class="mt-1 text-xs text-muted dark:text-gray-400">{{ hit.author }}</p>
-                <p v-if="hit.snippet" class="mt-1 line-clamp-8 text-xs text-muted dark:text-gray-400 sm:line-clamp-4"><SnippetText :text="hit.snippet" :terms="quickTerms" /></p>
+                <p v-if="hit.snippet" class="mt-1 line-clamp-8 text-xs text-muted dark:text-gray-400 sm:line-clamp-4"><SnippetText :text="hit.snippet" :terms="submittedTerms" /></p>
                 <div v-if="hit.matched_chapter" class="mt-2 rounded bg-accent/5 px-2.5 py-2 border border-accent/10">
                   <p class="text-xs font-medium">{{ hit.matched_chapter.title }}</p>
-                  <p v-if="hit.matched_chapter.snippet" class="mt-0.5 line-clamp-8 text-xs text-muted dark:text-gray-400 sm:line-clamp-4"><SnippetText :text="hit.matched_chapter.snippet" :terms="quickTerms" /></p>
+                  <p v-if="hit.matched_chapter.snippet" class="mt-0.5 line-clamp-8 text-xs text-muted dark:text-gray-400 sm:line-clamp-4"><SnippetText :text="hit.matched_chapter.snippet" :terms="submittedTerms" /></p>
                 </div>
               </div>
             </button>
@@ -1449,9 +1259,9 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div v-if="searchTotal > SEARCH_PAGE_SIZE" class="mt-6 flex flex-wrap items-center justify-center gap-3 text-xs">
-          <button @click="changeSearchPage(currentOffset - SEARCH_PAGE_SIZE)" :disabled="currentOffset === 0" class="rounded border border-border px-3 py-2 disabled:opacity-40 dark:border-gray-700">{{ i18n.t("books_previous") }}</button>
+          <button @click="changePage(currentOffset - SEARCH_PAGE_SIZE)" :disabled="currentOffset === 0" class="rounded border border-border px-3 py-2 disabled:opacity-40 dark:border-gray-700">{{ i18n.t("books_previous") }}</button>
           <span>{{ currentPageNumber }} / {{ totalPages(searchTotal, SEARCH_PAGE_SIZE) }}</span>
-          <button @click="changeSearchPage(currentOffset + SEARCH_PAGE_SIZE)" :disabled="currentOffset + SEARCH_PAGE_SIZE >= searchTotal" class="rounded border border-border px-3 py-2 disabled:opacity-40 dark:border-gray-700">{{ i18n.t("books_next") }}</button>
+          <button @click="changePage(currentOffset + SEARCH_PAGE_SIZE)" :disabled="currentOffset + SEARCH_PAGE_SIZE >= searchTotal" class="rounded border border-border px-3 py-2 disabled:opacity-40 dark:border-gray-700">{{ i18n.t("books_next") }}</button>
           <span class="inline-flex items-center gap-1">
             {{ i18n.t('search_goto_page') }}
             <input
@@ -1460,10 +1270,10 @@ onBeforeUnmount(() => {
               min="1"
               :max="totalPages(searchTotal, SEARCH_PAGE_SIZE)"
               class="w-16 rounded border border-border bg-surface px-2 py-1.5 text-xs dark:border-gray-700 dark:bg-gray-900"
-              @keydown.enter="jumpToTypedPage(changeSearchPage, searchTotal, SEARCH_PAGE_SIZE)"
+              @keydown.enter="jumpToTypedPage(changePage, searchTotal, SEARCH_PAGE_SIZE)"
             />
             <button
-              @click="jumpToTypedPage(changeSearchPage, searchTotal, SEARCH_PAGE_SIZE)"
+              @click="jumpToTypedPage(changePage, searchTotal, SEARCH_PAGE_SIZE)"
               class="rounded border border-accent/50 px-2 py-1.5 text-accent"
             >{{ i18n.t('search_goto') }}</button>
           </span>
@@ -1491,8 +1301,8 @@ onBeforeUnmount(() => {
           <span class="text-muted dark:text-gray-400">{{ i18n.t('books_selected_count', { n: selectedIds.length }) }}</span>
           <button v-if="selectedIds.length" @click="batchFavorite" :disabled="actionBusy" class="rounded border border-accent px-2 py-1 text-accent">{{ i18n.t('books_batch_add_shelf') }}</button>
           <button v-if="selectedIds.length" @click="batchDelete" :disabled="actionBusy" class="rounded bg-red-600 px-2 py-1 text-white">{{ i18n.t('books_batch_delete') }}</button>
-          <button v-if="activeCategoryItem" @click="deleteCategoryBooks" :disabled="actionBusy || !page.total" class="ml-auto rounded border border-red-300 px-2 py-1 text-red-600 disabled:opacity-40">{{ i18n.t('books_category_delete') }}</button>
-          <button v-if="activeSource" @click="deleteSourceBooks" :disabled="actionBusy || !page.total" class="rounded border border-red-300 px-2 py-1 text-red-600 disabled:opacity-40">{{ i18n.t('books_source_delete', { n: page.total }) }}</button>
+          <button v-if="activeCategoryItem && !activeSource && !bookKind" @click="deleteCategoryBooks" :disabled="actionBusy || !page.total" class="ml-auto rounded border border-red-300 px-2 py-1 text-red-600 disabled:opacity-40">{{ i18n.t('books_category_delete') }}</button>
+          <button v-if="activeSource && !activeCategory && !bookKind" @click="deleteSourceBooks" :disabled="actionBusy || !page.total" class="rounded border border-red-300 px-2 py-1 text-red-600 disabled:opacity-40">{{ i18n.t('books_source_delete', { n: page.total }) }}</button>
         </div>
 
         <div v-if="!page.items.length" class="py-12 text-center text-sm text-muted dark:text-gray-400">
@@ -1500,7 +1310,7 @@ onBeforeUnmount(() => {
           <router-link class="mt-3 inline-block text-accent underline" to="/books">{{ i18n.t('books_clear') }}</router-link>
         </div>
         <div v-else :class="gridClass">
-          <BookCard v-for="book in page.items" :key="book.id" :book="book" :favorite-busy="favoriteBusy.has(book.id)" :show-cover="showCovers" :source-name="book.source_id ? sourceNameMap[book.source_id] : ''" :selectable="auth.isAdmin && managingBooks" :selected="selectedIds.includes(book.id)" @select="toggleSelect" @favorite="toggleFavorite" @search="searchByField" />
+          <BookCard v-for="book in page.items" :key="book.id" :book="book" :favorite-busy="favoriteBusy.has(book.id)" :compact="compact" :show-cover="showCovers" :source-name="book.source_id ? sourceNameMap[book.source_id] : ''" :selectable="auth.isAdmin && managingBooks" :selected="selectedIds.includes(book.id)" @select="toggleSelect" @favorite="toggleFavorite" @search="searchByField" />
         </div>
         <div v-if="page.total > page.limit" class="mt-8 flex flex-wrap items-center justify-center gap-3 text-xs">
           <button @click="changePage(page.offset - page.limit)" :disabled="page.offset === 0" class="rounded border border-border px-3 py-2 disabled:opacity-40 dark:border-gray-700">{{ i18n.t('books_previous') }}</button>
@@ -1525,13 +1335,9 @@ onBeforeUnmount(() => {
       </template>
 
       <template v-else-if="home">
-        <section v-if="home.latest.length" class="mb-10">
-          <div class="mb-4 flex items-end justify-between">
-            <div><h2 class="text-lg font-semibold">{{ i18n.t('books_latest') }}</h2><p class="mt-1 text-xs text-muted dark:text-gray-400">{{ i18n.t('home_books_count', { n: home.total }) }}</p></div>
-            <button @click="router.push({ path: listPath, query: { all: '1' } })" class="text-xs text-accent hover:underline">{{ i18n.t('books_view_all') }} ›</button>
-          </div>
+        <section v-if="home.latest.length" class="mb-7" :aria-label="i18n.t('books_latest')">
           <div :class="gridClass">
-            <BookCard v-for="book in home.latest" :key="book.id" :book="book" :favorite-busy="favoriteBusy.has(book.id)" :show-cover="showCovers" :source-name="book.source_id ? sourceNameMap[book.source_id] : ''" @favorite="toggleFavorite" @search="searchByField" />
+            <BookCard v-for="book in home.latest" :key="book.id" :book="book" :favorite-busy="favoriteBusy.has(book.id)" :compact="compact" :show-cover="showCovers" :source-name="book.source_id ? sourceNameMap[book.source_id] : ''" @favorite="toggleFavorite" @search="searchByField" />
           </div>
         </section>
 
@@ -1541,7 +1347,7 @@ onBeforeUnmount(() => {
             <button @click="openCategory(section.category_name)" class="text-xs text-accent hover:underline">{{ i18n.t('books_view_all') }} ›</button>
           </div>
           <div :class="gridClass">
-            <BookCard v-for="book in section.books" :key="book.id" :book="book" :favorite-busy="favoriteBusy.has(book.id)" :show-cover="showCovers" :source-name="book.source_id ? sourceNameMap[book.source_id] : ''" @favorite="toggleFavorite" @search="searchByField" />
+            <BookCard v-for="book in section.books" :key="book.id" :book="book" :favorite-busy="favoriteBusy.has(book.id)" :compact="compact" :show-cover="showCovers" :source-name="book.source_id ? sourceNameMap[book.source_id] : ''" @favorite="toggleFavorite" @search="searchByField" />
           </div>
         </section>
 
@@ -1569,8 +1375,15 @@ onBeforeUnmount(() => {
 }
 
 .library-search-panel {
-  @apply rounded-2xl border border-border bg-surface p-3 dark:border-gray-800 dark:bg-gray-900 sm:p-5;
-  background-image: linear-gradient(135deg, rgb(74 129 106 / 8%), transparent 60%);
+  @apply sm:rounded-2xl sm:border sm:border-border sm:bg-surface sm:p-4 dark:sm:border-gray-800 dark:sm:bg-gray-900;
+}
+
+.library-chip {
+  @apply inline-flex min-h-9 min-w-0 max-w-full items-center gap-2 rounded-lg bg-accent/10 px-3 text-xs font-semibold text-accent dark:bg-emerald-300/10;
+}
+
+@media (max-width: 639px) {
+  .library-choice { padding-inline: .55rem; }
 }
 
 .library-search-row {

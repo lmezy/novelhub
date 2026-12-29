@@ -19,6 +19,12 @@ export function savedAnchor(location: Location, version: string, position: numbe
   return null
 }
 
+export function savedComicPage(location: Location, version: string, position: number) {
+  const anchor = savedAnchor(location, version, position)
+  if (!anchor?.pages) return null
+  return { page: Math.round((anchor.pages - 1) * anchor.percent / 100) + 1, total: anchor.pages }
+}
+
 // Wait for a just-closed reader before retrieving its progress. The queue can
 // grow while a previous request is in flight, so always check its tail.
 export async function waitForProgress(userId: string, bookId?: string) {

@@ -140,6 +140,21 @@ export interface ShelfGroup {
   count: number
 }
 
+export interface ShelfProgress {
+  book_id: string
+  chapter_id: string | null
+  position: number
+  updated_at?: string
+  chapter_title?: string | null
+  chapter_number?: number | null
+  chapter_hash?: string | null
+  latest_chapter_number?: number | null
+}
+
+export interface FavoriteBook extends Book {
+  progress?: ShelfProgress | null
+}
+
 export const useBooksStore = defineStore("books", () => {
   const books = ref<Book[]>([])
   const loading = ref(false)
@@ -224,9 +239,9 @@ export const useBooksStore = defineStore("books", () => {
     void deleteCachedChapter(chapterId)
   }
 
-  async function fetchFavorites(groupId?: string): Promise<Book[]> {
+  async function fetchFavorites(groupId?: string): Promise<FavoriteBook[]> {
     const query = groupId ? `?group_id=${encodeURIComponent(groupId)}` : ""
-    return api.get<Book[]>(`/books/favorites${query}`)
+    return api.get<FavoriteBook[]>(`/books/favorites${query}`)
   }
 
   async function toggleFavorite(book: Book): Promise<boolean> {
