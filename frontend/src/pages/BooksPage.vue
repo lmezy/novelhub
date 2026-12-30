@@ -7,6 +7,7 @@ import BookCard from "../components/BookCard.vue"
 import BookCover from "../components/BookCover.vue"
 import NavBar from "../components/NavBar.vue"
 import SnippetText from "../components/SnippetText.vue"
+import { splitSnippet } from "../utils/snippet"
 import { useAuthStore } from "../stores/auth"
 import type { Book } from "../stores/books"
 import { useBooksStore } from "../stores/books"
@@ -155,6 +156,7 @@ const conditions = ref<Condition[]>([
   { enabled: true, field: "title", mode: "exact", value: "" },
 ])
 const submittedTerms = ref<string[]>([])
+const contentTerms = ref<string[]>([])
 const advancedError = ref("")
 const sourceSearchId = ref("")
 const sourceQuery = ref("")
@@ -433,6 +435,7 @@ async function loadSearch(seq: number, fresh: boolean) {
     offset: currentOffset.value, limit: SEARCH_PAGE_SIZE,
   }
   submittedTerms.value = params.conditions.map(c => c.value)
+  contentTerms.value = params.conditions.filter(c => c.field === "content").map(c => c.value)
   const key = JSON.stringify(params)
   const cached = !fresh && readCachedPage(key)
   const data = cached || await api.post<CachedPage>("/search/advanced", params)
@@ -492,10 +495,23 @@ function searchByField(field: "author" | "tags" | "category", value: string) {
   router.push({ path: listPath.value, query: { field, q: value } })
 }
 
+function previewTerm(hit: SearchHit) {
+  if (!contentTerms.value.length || (hit.matched_fields?.length && !hit.matched_fields.includes("content"))) return ""
+  const chapter = hit.type === "chapter" ? hit : hit.matched_chapter
+  if (!chapter) return ""
+  // An aggregated book may match several terms in different chapters.
+  return splitSnippet(chapter.snippet || "", contentTerms.value).find(part => part.hit)?.text || contentTerms.value[0]
+}
+
 function goToHit(hit: SearchHit) {
-  if (hit.type === "book" && hit.matched_chapter) router.push("/books/" + hit.matched_chapter.book_id + "/chapters/" + hit.matched_chapter.id)
-  else if (hit.type === "book") router.push("/books/" + hit.id)
-  else if (hit.book_id) router.push("/books/" + hit.book_id + "/chapters/" + hit.id)
+  const chapter = hit.type === "chapter" ? hit : hit.matched_chapter
+  if (!chapter) return router.push("/books/" + hit.id)
+  if (!chapter.book_id) return
+  const term = previewTerm(hit)
+  return router.push({
+    name: "reader", params: { bookId: chapter.book_id, chapterId: chapter.id },
+    state: term ? { readerFind: { term, chapterId: chapter.id, userId: auth.user?.id } } : {},
+  })
 }
 
 function toggleSelect(id: string) {
@@ -1235,7 +1251,7 @@ onBeforeUnmount(() => {
             <button @click="goToHit(hit)" class="flex min-w-0 flex-1 items-start gap-3 text-left">
               <BookCover v-if="showCovers" :src="hit.cover || hit.cover_url"
                 :title="hit.book_title || hit.title" :author="hit.author" class="h-[78px] w-14 shrink-0 rounded-md" />
-              <div class="min-w-0 flex-1">
+              <div class="min-w-0 flex-1 break-words">
                 <div class="flex flex-wrap items-center gap-2">
                   <span class="rounded bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent">{{ hit.type === 'book' ? i18n.t('search_books') : i18n.t('search_chapters') }}</span>
                   <h3 class="text-sm font-medium">{{ hit.type === 'book' ? hit.title : hit.book_title }}</h3>
@@ -1248,12 +1264,13 @@ onBeforeUnmount(() => {
                   <p class="text-xs font-medium">{{ hit.matched_chapter.title }}</p>
                   <p v-if="hit.matched_chapter.snippet" class="mt-0.5 line-clamp-8 text-xs text-muted dark:text-gray-400 sm:line-clamp-4"><SnippetText :text="hit.matched_chapter.snippet" :terms="submittedTerms" /></p>
                 </div>
+                <span v-if="previewTerm(hit)" class="mt-2 inline-block text-xs font-medium text-accent">{{ i18n.t('search_preview_match') }} ›</span>
               </div>
             </button>
             <button
-              v-if="hitBookId(hit)"
+              v-if="hitBookId(hit) && (hit.type === 'chapter' || hit.matched_chapter)"
               @click="router.push('/books/' + hitBookId(hit))"
-              class="shrink-0 rounded border border-border px-2 py-1 text-[11px] text-muted hover:border-accent hover:text-accent dark:border-gray-700 dark:text-gray-400"
+              class="min-h-10 shrink-0 rounded-lg border border-border px-2 text-xs text-muted hover:border-accent hover:text-accent dark:border-gray-700 dark:text-gray-400"
               :title="i18n.t('search_open_book')"
             >{{ i18n.t('search_books') }}</button>
           </div>

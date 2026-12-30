@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { computed, nextTick, onMounted, ref } from "vue"
+import SourceSearch from "../SourceSearch.vue"
+import { filterSources, sourceHost } from "../../utils/sourceFilter"
 import { useI18nStore } from "../../stores/i18n"
 import { useAuthStore } from "../../stores/auth"
 import { useAdminSourcesStore, type Source } from "../../stores/adminSources"
@@ -10,6 +13,73 @@ const auth = useAuthStore()
 const sourcesStore = useAdminSourcesStore()
 const cookiesStore = useAdminCookiesStore()
 const credsStore = useAdminCredsStore()
+const props = defineProps<{ imported: { id: string; status: string }[] }>()
+const query = ref("")
+const filter = ref(props.imported.length ? "import" : "")
+const imported = computed(() => new Map(props.imported.map(row => [row.id, row.status])))
+const importedSyncable = computed(() => sourcesStore.sources.filter(s =>
+  s.enabled && sourcesStore.canManageSource(s) && ["imported", "updated"].includes(imported.value.get(s.id) || "")
+).map(s => s.id))
+const filtered = computed(() => filterSources(sourcesStore.sources, query.value).filter(s => {
+  switch (filter.value) {
+    case "import": return imported.value.has(s.id)
+    case "personal": return !!s.owner_id
+    case "global": return !s.owner_id
+    case "enabled": return s.enabled
+    case "disabled": return !s.enabled
+    case "expired": return cookiesStore.sourceCookies(s.id).some(cookiesStore.cookieExpired)
+    default: return true
+  }
+}))
+const editor = ref<HTMLElement | null>(null)
+const editing = ref(!!sourcesStore.sourceEditingId)
+const saving = ref(false)
+const saved = ref("")
+
+function resetFilters() {
+  query.value = ""
+  filter.value = ""
+}
+
+async function openEditor(source?: Source) {
+  saved.value = ""
+  sourcesStore.sourceError = ""
+  if (source) sourcesStore.editSource(source)
+  else sourcesStore.resetSourceForm()
+  editing.value = true
+  await nextTick()
+  editor.value?.scrollIntoView({ block: "start" })
+  editor.value?.querySelector<HTMLInputElement>("input:not(:disabled)")?.focus({ preventScroll: true })
+}
+
+function closeEditor() {
+  sourcesStore.resetSourceForm()
+  sourcesStore.sourceError = ""
+  editing.value = false
+}
+
+async function saveSource() {
+  if (saving.value) return
+  const name = sourcesStore.sourceForm.name
+  saving.value = true
+  try {
+    await sourcesStore.createSource()
+    if (!sourcesStore.sourceError) {
+      saved.value = name
+      editing.value = false
+    }
+  } finally {
+    saving.value = false
+  }
+}
+
+onMounted(() => {
+  if (props.imported.length !== 1) return
+  const source = filtered.value[0]
+  if (source && sourcesStore.canManageSource(source) && sourcesStore.expandedSourceId !== source.id) {
+    toggleSourceDetails(source)
+  }
+})
 
 function toggleSourceDetails(s: Source) {
   if (sourcesStore.expandedSourceId === s.id) {
@@ -55,10 +125,18 @@ async function saveSourceCred(s: Source) {
 </script>
 
 <template>
-<section class="space-y-6">
-  <div class="p-5 rounded-lg border border-border dark:border-gray-700 bg-surface dark:bg-gray-900">
-    <h2 class="text-sm font-semibold mb-4">{{ i18n.t('admin_add_source') }}</h2>
-    <div class="grid grid-cols-2 gap-3 mb-3">
+<section class="space-y-4">
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <h2 class="text-lg font-semibold">{{ i18n.t('admin_tab_sources') }}
+      <span role="status" class="ml-1 text-sm font-normal tabular-nums text-muted dark:text-gray-400">{{ filtered.length }} / {{ sourcesStore.sources.length }}</span>
+    </h2>
+    <button v-if="!editing" class="min-h-10 rounded-lg border border-accent px-3 text-sm font-medium text-accent hover:bg-accent/10" @click="openEditor()">
+      + {{ i18n.t('admin_add_source') }}
+    </button>
+  </div>
+  <div v-if="editing" ref="editor" class="scroll-mt-28 rounded-xl border border-border bg-surface p-4 dark:border-gray-700 dark:bg-gray-900 sm:p-5">
+    <h3 class="mb-4 break-words text-sm font-semibold">{{ sourcesStore.sourceEditingId ? i18n.t('admin_edit') + ' · ' + sourcesStore.sourceEditingId : i18n.t('admin_add_source') }}</h3>
+    <div class="mb-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
       <input v-model="sourcesStore.sourceForm.id" :disabled="!!sourcesStore.sourceEditingId" :placeholder="i18n.t('admin_placeholder_id')" class="px-3 py-2 rounded border border-border dark:border-gray-700 text-sm bg-paper dark:bg-gray-800 disabled:opacity-60" />
       <input v-model="sourcesStore.sourceForm.name" :placeholder="i18n.t('admin_placeholder_name')" class="px-3 py-2 rounded border border-border dark:border-gray-700 text-sm bg-paper dark:bg-gray-800" />
       <input v-model="sourcesStore.sourceForm.url" :placeholder="i18n.t('admin_placeholder_url')" class="px-3 py-2 rounded border border-border dark:border-gray-700 text-sm bg-paper dark:bg-gray-800" />
@@ -102,23 +180,45 @@ async function saveSourceCred(s: Source) {
       rows="6"
       class="w-full px-3 py-2 rounded border border-border dark:border-gray-700 text-xs font-mono bg-paper dark:bg-gray-800 resize-y mb-3"
     />
-    <p v-if="sourcesStore.sourceError" class="text-sm text-red-600 mb-2">{{ sourcesStore.sourceError }}</p>
+    <p v-if="sourcesStore.sourceError" role="alert" class="mb-2 break-words text-sm text-red-600 dark:text-red-300">{{ sourcesStore.sourceError }}</p>
     <div class="flex items-center gap-2">
-      <button @click="sourcesStore.createSource" class="px-4 py-2 rounded bg-accent text-white text-sm font-medium hover:opacity-90">
+      <button @click="saveSource" :disabled="saving" class="min-h-10 rounded-lg bg-accent px-4 text-sm font-medium text-white hover:opacity-90 disabled:opacity-50">
         {{ sourcesStore.sourceEditingId ? i18n.t('admin_save') : i18n.t('admin_create_source') }}
       </button>
-      <button v-if="sourcesStore.sourceEditingId" @click="sourcesStore.resetSourceForm" class="px-4 py-2 rounded border border-border dark:border-gray-700 text-sm hover:bg-accent/5">{{ i18n.t('admin_cancel') }}</button>
+      <button @click="closeEditor" :disabled="saving" class="min-h-10 rounded-lg border border-border px-4 text-sm hover:bg-accent/5 dark:border-gray-700">{{ i18n.t('admin_cancel') }}</button>
     </div>
   </div>
+  <p v-else-if="sourcesStore.sourceError" role="alert" class="break-words text-sm text-red-600 dark:text-red-300">{{ sourcesStore.sourceError }}</p>
+  <p v-else-if="saved" role="status" class="break-words text-sm text-accent">{{ i18n.t("sources_saved", { name: saved }) }}</p>
 
-  <div class="divide-y divide-border border border-border dark:border-gray-700 rounded-lg bg-surface dark:bg-gray-900">
-    <div v-for="s in sourcesStore.sources" :key="s.id" class="px-4 py-3">
+  <div v-if="sourcesStore.sources.length" class="flex flex-wrap gap-2">
+    <SourceSearch v-model="query" class="basis-48 grow" />
+    <select v-model="filter" :aria-label="i18n.t('sources_filter')" class="min-h-11 rounded-xl border border-border bg-surface px-2 text-sm dark:border-gray-700 dark:bg-gray-900">
+      <option value="">{{ i18n.t('books_all_sources') }}</option>
+      <option v-if="imported.size" value="import">{{ i18n.t('sources_imported') }}</option>
+      <option value="personal">{{ i18n.t('admin_source_personal') }}</option>
+      <option value="global">{{ i18n.t('admin_source_global') }}</option>
+      <option value="enabled">{{ i18n.t('admin_enabled') }}</option>
+      <option value="disabled">{{ i18n.t('admin_disabled') }}</option>
+      <option value="expired">{{ i18n.t('sources_cookie_expired') }}</option>
+    </select>
+    <button v-if="filter || query" @click="resetFilters" class="min-h-10 px-1 text-sm text-accent">{{ i18n.t('books_clear') }}</button>
+  </div>
+  <router-link v-if="filter === 'import' && !query && imported.size > 1 && importedSyncable.length"
+    :to="{ name: 'sync', query: { view: 'start' }, state: { sourceIds: importedSyncable, userId: auth.user?.id } }"
+    class="inline-flex min-h-11 items-center rounded-xl bg-accent px-4 text-sm font-semibold text-white">
+    {{ i18n.t('sources_sync_batch', { n: importedSyncable.length }) }} →
+  </router-link>
+  <div class="divide-y divide-border rounded-xl border border-border bg-surface dark:divide-gray-700 dark:border-gray-700 dark:bg-gray-900">
+    <div v-for="s in filtered" :key="s.id" class="px-4 py-3">
       <div class="flex items-center justify-between flex-wrap gap-2">
-        <div>
-          <span class="text-sm font-medium">{{ s.name }}</span>
-          <span class="text-xs text-muted dark:text-gray-400 ml-2">{{ s.id }} ({{ s.plugin_name }})</span>
-          <span v-if="s.owner_id" class="text-xs px-1.5 py-0.5 rounded ml-2 bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-300">{{ i18n.t('admin_source_personal') }}</span>
-          <span v-else class="text-xs px-1.5 py-0.5 rounded ml-2 bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300">{{ i18n.t('admin_source_global') }}</span>
+        <div class="min-w-0 flex-1 basis-80 break-words">
+          <span class="text-base font-semibold">{{ s.name }}</span>
+          <span class="ml-2 text-xs" :class="s.enabled ? 'text-accent' : 'text-red-600 dark:text-red-300'">{{ i18n.t(s.enabled ? 'admin_enabled' : 'admin_disabled') }}</span>
+          <span v-if="filter === 'import'" class="ml-2 text-xs text-muted dark:text-gray-400">{{ i18n.t('sources_result_' + imported.get(s.id)) }}</span>
+          <span class="my-1 block break-all text-xs text-muted dark:text-gray-400">{{ [sourceHost(s.url), s.id, s.plugin_name].filter(Boolean).join(' · ') }}</span>
+          <span v-if="s.owner_id" class="text-xs px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-300">{{ i18n.t('admin_source_personal') }}</span>
+          <span v-else class="text-xs px-1.5 py-0.5 rounded bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300">{{ i18n.t('admin_source_global') }}</span>
           <span v-if="s.is_r18" class="text-xs px-1.5 py-0.5 rounded ml-2 bg-purple-100 text-purple-700 dark:bg-purple-900 dark:text-purple-300">R18</span>
           <span
             v-if="s.sync_interval_seconds != null"
@@ -135,13 +235,14 @@ async function saveSourceCred(s: Source) {
             class="text-xs text-muted dark:text-gray-400 ml-2"
           >{{ i18n.t('admin_source_contributor', { name: s.submitter_username }) }}</span>
         </div>
-        <div class="flex items-center gap-3">
-          <span class="text-xs" :class="s.enabled ? 'text-green-600' : 'text-red-500'">{{ s.enabled ? i18n.t('admin_enabled') : i18n.t('admin_disabled') }}</span>
-          <button v-if="sourcesStore.canManageSource(s)" @click="toggleSourceDetails(s)" class="text-xs text-accent hover:underline">
+        <div v-if="sourcesStore.canManageSource(s)" class="flex flex-wrap items-center gap-x-4 text-sm font-medium">
+          <router-link v-if="s.enabled" :to="{ name: 'sync', query: { view: 'start', source: s.id } }"
+            class="inline-flex min-h-10 items-center text-accent hover:underline" :aria-label="i18n.t('sync_this_source')">{{ i18n.t('nav_sync') }}</router-link>
+          <button @click="toggleSourceDetails(s)" :aria-expanded="sourcesStore.expandedSourceId === s.id" class="min-h-10 text-accent hover:underline">
             {{ i18n.t('admin_tab_cookies') }} / {{ i18n.t('admin_tab_creds') }}
           </button>
-          <button v-if="sourcesStore.canManageSource(s)" @click="sourcesStore.editSource(s)" class="text-xs text-accent hover:underline">{{ i18n.t('admin_edit') }}</button>
-          <button v-if="sourcesStore.canManageSource(s)" @click="sourcesStore.deleteSource(s.id)" class="text-xs text-red-500 hover:text-red-700">{{ i18n.t('admin_delete') }}</button>
+          <button @click="openEditor(s)" :disabled="saving" class="min-h-10 text-accent hover:underline">{{ i18n.t('admin_edit') }}</button>
+          <button @click="sourcesStore.deleteSource(s.id)" :disabled="saving" class="min-h-10 text-red-600 hover:text-red-700 dark:text-red-300">{{ i18n.t('admin_delete') }}</button>
         </div>
       </div>
 
@@ -234,7 +335,11 @@ async function saveSourceCred(s: Source) {
         </div>
       </div>
     </div>
-    <p v-if="sourcesStore.sources.length === 0" class="px-4 py-3 text-sm text-muted dark:text-gray-400">{{ i18n.t('admin_no_sources') }}</p>
+    <p v-if="!sourcesStore.sources.length" class="px-4 py-3 text-sm text-muted dark:text-gray-400">
+      {{ i18n.t('admin_no_sources') }}
+      <router-link class="ml-2 inline-flex min-h-10 items-center text-accent underline" :to="{ name: 'settings', query: { tab: 'yuedu' } }">{{ i18n.t('admin_tab_yuedu') }}</router-link>
+    </p>
+    <p v-else-if="!filtered.length" role="status" class="px-4 py-6 text-center text-sm text-muted dark:text-gray-400">{{ i18n.t('sources_no_match') }}</p>
   </div>
 </section>
 </template>

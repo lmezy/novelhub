@@ -6,13 +6,20 @@ import { useAuthStore } from "../stores/auth"
 import { useCrawlStore } from "../stores/crawl"
 import { useI18nStore } from "../stores/i18n"
 import NavBar from "../components/NavBar.vue"
+import SourceSearch from "../components/SourceSearch.vue"
+import type { Source } from "../stores/adminSources"
+import { filterSources, sourceHost } from "../utils/sourceFilter"
 
 const auth = useAuthStore()
 const i18n = useI18nStore()
 const crawlStore = useCrawlStore()
 const route = useRoute()
 const router = useRouter()
-const sources = ref<any[]>([])
+const sources = ref<Source[]>([])
+const sourceMap = computed(() => new Map(sources.value.map(s => [s.id, s])))
+const sourceQuery = ref("")
+const selectedOnly = ref(false)
+const taskQuery = ref("")
 const tasks = ref<any[]>([])
 const selectedSourceIds = ref<string[]>([])
 const starting = ref(false)
@@ -26,7 +33,10 @@ const autoSyncSaving = ref(false)
 const autoSyncSaved = ref(false)
 const autoSyncError = ref("")
 const syncMaxPages = ref(20)
+const validPageLimit = computed(() => Number.isSafeInteger(syncMaxPages.value) && syncMaxPages.value >= 0)
 const bookshelfSyncing = ref(false)
+const busy = computed(() => starting.value || bookshelfSyncing.value)
+const batchDone = ref(0)
 const bookshelfResults = ref<any[]>([])
 const historyNotice = ref("")
 const selectedTaskPanel = ref<HTMLElement | null>(null)
@@ -48,15 +58,21 @@ function selectView(view: SyncView) {
 }
 
 const activeTask = computed(() => crawlStore.activeTask)
-const enabledSources = computed(() => sources.value.filter((s: any) => s.enabled))
-const syncableSources = computed(() =>
-  enabledSources.value.filter((s: any) => auth.isAdmin || s.owner_id === auth.user?.id)
-)
+const syncableSources = computed(() => sources.value.filter(s =>
+  s.enabled && (auth.isAdmin || s.owner_id === auth.user?.id)
+))
+const selected = computed(() => new Set(selectedSourceIds.value))
+const visibleSources = computed(() => {
+  const rows = filterSources(syncableSources.value, sourceQuery.value)
+  return selectedOnly.value ? rows.filter(s => selected.value.has(s.id)) : rows
+})
+const hiddenSelected = computed(() => selected.value.size - visibleSources.value.filter(s => selected.value.has(s.id)).length)
+watch(selected, ids => { if (!ids.size) selectedOnly.value = false })
 // Sources whose 拉取间隔 is configured: the sync below will pace itself at that
 // interval, which for a full-site task can mean hours, so say so up front.
 const throttledSources = computed(() =>
   selectedSourceIds.value.filter((id) => {
-    const source = sources.value.find((s: any) => s.id === id)
+    const source = sourceMap.value.get(id)
     return (source?.sync_interval_seconds || 0) > 0
   })
 )
@@ -85,15 +101,23 @@ const orderedTasks = computed(() =>
 
 const terminal = ["completed", "failed", "cancelled", "completed_with_errors"]
 const statusOptions = ["running", "pending", "paused", ...terminal]
+const matchingTasks = computed(() => {
+  if (!taskQuery.value.trim()) return orderedTasks.value
+  const taskSources = [...new Set<string>(tasks.value.map(t => t.source))].map(id =>
+    sourceMap.value.get(id) || { id, name: "", url: null })
+  const ids = new Set(filterSources(taskSources, taskQuery.value).map(s => s.id))
+  return orderedTasks.value.filter(t => ids.has(t.source))
+})
 const statusCounts = computed(() => {
   const counts: Record<string, number> = {}
-  for (const task of orderedTasks.value) counts[task.status] = (counts[task.status] || 0) + 1
+  for (const task of matchingTasks.value) counts[task.status] = (counts[task.status] || 0) + 1
   return counts
 })
 const visibleTasks = computed(() => statusFilter.value
-  ? orderedTasks.value.filter(task => task.status === statusFilter.value)
-  : orderedTasks.value
+  ? matchingTasks.value.filter(task => task.status === statusFilter.value)
+  : matchingTasks.value
 )
+const showTaskDetails = computed(() => visibleTasks.value.some(task => task.id === activeTask.value?.id))
 const activeCounts = computed(() => {
   const task = activeTask.value
   const progress = task?.progress || {}
@@ -104,14 +128,12 @@ watch(activeTask, task => {
   const index = tasks.value.findIndex(row => row.id === task.id)
   if (index !== -1) tasks.value[index] = task
 })
-// Polling only tells us something new while the worker can still move the task.
-const pollable = ["pending", "running"]
 // What the server lets us delete: anything that is not waiting for, or
 // occupying, a place in the queue.
 const deletable = ["paused", ...terminal]
 
 function sourceName(task: any) {
-  return sources.value.find((s) => s.id === task.source)?.name || task.source
+  return sourceMap.value.get(task.source)?.name || task.source
 }
 
 function statusText(status: string) {
@@ -133,10 +155,13 @@ async function loadSources() {
   sourcesLoading.value = true
   sourcesFailed.value = false
   try {
-    sources.value = await api.get<any[]>("/sources")
+    sources.value = await api.get<Source[]>("/sources")
     const requested = route.query.source
-    if (typeof requested === "string" && syncableSources.value.some(s => s.id === requested)) {
-      selectedSourceIds.value = [requested]
+    const batch = history.state?.userId === auth.user?.id ? history.state?.sourceIds : null
+    const ids = new Set(typeof requested === "string" ? [requested] : Array.isArray(batch) ? batch : [])
+    if (ids.size) {
+      selectedSourceIds.value = syncableSources.value.filter(s => ids.has(s.id)).map(s => s.id)
+      selectedOnly.value = selectedSourceIds.value.length > 0 && selectedSourceIds.value.length < syncableSources.value.length
     }
   } catch {
     sourcesFailed.value = true
@@ -151,12 +176,12 @@ async function loadTasks() {
   try {
     tasks.value = await api.get<any[]>("/crawl/tasks?limit=100")
     const active = tasks.value.find((t) => ["pending", "running", "paused"].includes(t.status))
-    const selectedStillHere = crawlStore.activeTask?.id
-      ? tasks.value.some((t) => t.id === crawlStore.activeTask.id)
-      : false
-    if (selectedStillHere) {
-      const current = tasks.value.find((t) => t.id === crawlStore.activeTask?.id)
-      if (current) crawlStore.activeTask = current
+    const current = tasks.value.find(t => t.id === crawlStore.activeTask?.id)
+    if (current) {
+      // A manual refresh should also restart a failed poll or stop one if
+      // another session paused the task. Keep an existing timer otherwise.
+      if (crawlStore.error || current.status !== crawlStore.activeTask?.status) await crawlStore.setTask(current)
+      else crawlStore.activeTask = current
     } else if (active) {
       await crawlStore.setTask(active)
     } else {
@@ -262,19 +287,18 @@ watch(() => activeTask.value?.id, (id) => {
   if (id) void loadDiagnosis(id)
 })
 
-function selectAllSources() {
-  selectedSourceIds.value = syncableSources.value.map((s: any) => s.id)
+function changeSelection(action: "all" | "invert" | "clear") {
+  const ids = new Set(selected.value)
+  for (const { id } of visibleSources.value) {
+    if (action === "clear" || (action === "invert" && ids.has(id))) ids.delete(id)
+    else ids.add(id)
+  }
+  selectedSourceIds.value = [...ids]
 }
 
-function invertSources() {
-  const selected = new Set(selectedSourceIds.value)
-  selectedSourceIds.value = syncableSources.value
-    .filter((s: any) => !selected.has(s.id))
-    .map((s: any) => s.id)
-}
-
-function clearSources() {
-  selectedSourceIds.value = []
+function reviewSelection(onlySelected: boolean) {
+  sourceQuery.value = ""
+  selectedOnly.value = onlySelected
 }
 
 async function loadAutoSyncSettings() {
@@ -310,17 +334,19 @@ async function saveAutoSyncSettings() {
 }
 
 async function startCrawl() {
+  if (busy.value || !validPageLimit.value) return
   pageError.value = ""
   if (selectedSourceIds.value.length === 0) {
     pageError.value = i18n.t('sync_please_select_source')
     return
   }
   starting.value = true
+  batchDone.value = 0
   try {
     const created: any[] = []
     const failures: string[] = []
     const failedIds: string[] = []
-    const maxPages = Math.max(0, Math.floor(Number(syncMaxPages.value) || 0))
+    const maxPages = syncMaxPages.value
     for (const id of selectedSourceIds.value) {
       if (!syncableSources.value.some((s: any) => s.id === id)) continue
       try {
@@ -330,6 +356,7 @@ async function startCrawl() {
         failures.push(sourceName({ source: id }) + " · " + (e instanceof Error ? e.message : i18n.t('sync_failed_start')))
         failedIds.push(id)
       }
+      batchDone.value++
     }
     if (created.length > 0) {
       await crawlStore.setTask(created[0])
@@ -337,11 +364,15 @@ async function startCrawl() {
     await loadTasks()
     if (failures.length) {
       selectedSourceIds.value = failedIds
+      reviewSelection(true)
       pageError.value = [i18n.t('sync_batch_result', { created: created.length, failed: failures.length }), ...failures].join("\n")
       return
     }
     if (created.length && route.name === "sync" && syncView.value === "start") {
+      taskQuery.value = ""
+      statusFilter.value = ""
       await selectView("tasks")
+      window.scrollTo(0, 0)
     }
   } catch (e) {
     pageError.value = e instanceof Error ? e.message : i18n.t('sync_failed_start')
@@ -351,6 +382,7 @@ async function startCrawl() {
 }
 
 async function startBookshelfSync() {
+  if (busy.value) return
   pageError.value = ""
   bookshelfResults.value = []
   if (selectedSourceIds.value.length === 0) {
@@ -358,6 +390,7 @@ async function startBookshelfSync() {
     return
   }
   bookshelfSyncing.value = true
+  batchDone.value = 0
   try {
     for (const id of selectedSourceIds.value) {
       if (!syncableSources.value.some((s: any) => s.id === id)) continue
@@ -377,6 +410,12 @@ async function startBookshelfSync() {
           error: e instanceof Error ? e.message : i18n.t('sync_failed_start'),
         })
       }
+      batchDone.value++
+    }
+    const failed = bookshelfResults.value.filter(r => !r.ok)
+    if (failed.length) {
+      selectedSourceIds.value = failed.map(r => r.source_id)
+      reviewSelection(true)
     }
   } finally {
     bookshelfSyncing.value = false
@@ -445,12 +484,10 @@ async function clearHistory() {
   }
 }
 
-onMounted(async () => {
+onMounted(() => {
+  window.scrollTo(0, 0)
   void loadSources()
-  await loadTasks()
-  if (crawlStore.activeTask?.id && pollable.includes(crawlStore.activeTask.status)) {
-    crawlStore.startPolling(crawlStore.activeTask.id)
-  }
+  void loadTasks()
 })
 
 watch(syncView, (view) => {
@@ -485,25 +522,37 @@ watch(syncView, (view) => {
       <p v-if="pageError" role="alert" class="mb-4 whitespace-pre-line break-words rounded-xl border border-red-200 bg-surface p-4 text-sm text-red-700 dark:border-red-900 dark:bg-gray-900 dark:text-red-300">{{ pageError }}</p>
 
       <section v-if="auth.user && syncView === 'start'" class="rounded-2xl border border-border bg-surface p-4 dark:border-gray-800 dark:bg-gray-900 sm:p-6">
-        <h2 class="mb-4 text-lg font-semibold">{{ auth.isAdmin ? i18n.t('sync_start_full') : i18n.t('sync_start_my') }}</h2>
-
-        <div class="flex flex-wrap items-center gap-2 mb-3 text-xs">
-          <button :disabled="starting || bookshelfSyncing" @click="selectAllSources" class="px-2 py-1 rounded border border-border dark:border-gray-700 hover:bg-accent/5">{{ i18n.t('sync_select_all') }}</button>
-          <button :disabled="starting || bookshelfSyncing" @click="invertSources" class="px-2 py-1 rounded border border-border dark:border-gray-700 hover:bg-accent/5">{{ i18n.t('sync_select_invert') }}</button>
-          <button :disabled="starting || bookshelfSyncing" @click="clearSources" class="px-2 py-1 rounded border border-border dark:border-gray-700 hover:bg-accent/5">{{ i18n.t('sync_select_none') }}</button>
-          <span class="text-muted dark:text-gray-400">{{ i18n.t('sync_selected_count', { n: selectedSourceIds.length }) }} / {{ syncableSources.length }}</span>
+        <div class="mb-2 flex min-h-10 flex-wrap items-center justify-between gap-2">
+          <h2 class="text-lg font-semibold">{{ auth.isAdmin ? i18n.t('sync_start_full') : i18n.t('sync_start_my') }}</h2>
+          <button v-if="selected.size || selectedOnly" type="button" :aria-pressed="selectedOnly" @click="reviewSelection(!selectedOnly)"
+            class="min-h-10 rounded-lg px-2 text-sm font-medium text-accent hover:bg-accent/10 aria-pressed:bg-accent/10">
+            {{ i18n.t(selectedOnly ? 'books_all_sources' : 'sync_review') }} ({{ selectedOnly ? syncableSources.length : selected.size }})
+          </button>
         </div>
 
-        <div class="mb-5 grid max-h-72 grid-cols-1 gap-2 overflow-y-auto sm:grid-cols-2 lg:grid-cols-3">
+        <template v-if="syncableSources.length">
+          <SourceSearch v-model="sourceQuery" class="mb-1" />
+          <div class="mb-2 flex flex-wrap items-center gap-x-3 text-sm sm:gap-x-4">
+            <span role="status" class="text-xs text-muted dark:text-gray-300">
+              {{ i18n.t('sync_visible_sources', { n: visibleSources.length, total: syncableSources.length }) }}
+            </span>
+            <button v-if="!selectedOnly" :disabled="busy || !visibleSources.length" @click="changeSelection('all')" class="min-h-10 text-accent disabled:opacity-50">{{ i18n.t(sourceQuery.trim() ? 'sync_select_results' : 'sync_select_all') }}</button>
+            <button v-if="!selectedOnly" :disabled="busy || !visibleSources.length" @click="changeSelection('invert')" class="min-h-10 text-accent disabled:opacity-50">{{ i18n.t('sync_select_invert') }}</button>
+            <button :disabled="busy || selected.size === hiddenSelected" @click="changeSelection('clear')" class="min-h-10 text-accent disabled:opacity-50">{{ i18n.t(sourceQuery.trim() ? 'sync_clear_results' : 'sync_select_none') }}</button>
+          </div>
+        </template>
+
+        <div class="mb-3 grid max-h-64 grid-cols-1 gap-2 overflow-y-auto sm:grid-cols-2 lg:max-h-80 lg:grid-cols-3">
           <label
-            v-for="s in syncableSources"
+            v-for="s in visibleSources"
             :key="s.id"
-            class="flex cursor-pointer items-start gap-2 rounded-lg border border-border bg-paper px-3 py-2.5 hover:border-accent/40 dark:border-gray-700 dark:bg-gray-800"
+            class="flex cursor-pointer items-start gap-2 rounded-lg border px-3 py-2.5"
+            :class="selected.has(s.id) ? 'border-accent bg-accent/10 dark:border-emerald-400 dark:bg-emerald-900/40' : 'border-border hover:border-accent/50 dark:border-gray-700'"
           >
-            <input type="checkbox" :value="s.id" v-model="selectedSourceIds" :disabled="starting || bookshelfSyncing" class="mt-0.5 rounded" />
+            <input type="checkbox" :value="s.id" v-model="selectedSourceIds" :disabled="busy" class="mt-0.5 size-4 shrink-0 rounded" />
             <span class="min-w-0">
               <span class="block text-sm font-medium truncate">{{ s.name }}</span>
-              <span class="block text-xs text-muted dark:text-gray-400 truncate">{{ s.id }}</span>
+              <span class="block truncate text-xs text-muted dark:text-gray-400" :title="s.id">{{ [sourceHost(s.url), s.id].filter(Boolean).join(' · ') }}</span>
               <span
                 v-if="s.sync_interval_seconds != null && s.sync_interval_seconds > 0"
                 class="block text-xs text-amber-600 dark:text-amber-400 truncate"
@@ -518,28 +567,39 @@ watch(syncView, (view) => {
           <p v-else-if="syncableSources.length === 0" class="col-span-full text-sm text-muted dark:text-gray-400 py-4 text-center">{{ i18n.t('sync_no_sources') }}
             <router-link class="ml-2 text-accent underline" to="/settings?tab=yuedu">{{ i18n.t('admin_yuedu_import_personal') }}</router-link>
           </p>
+          <p v-else-if="!visibleSources.length" role="status" class="col-span-full py-4 text-center text-sm">
+            {{ i18n.t('sources_no_match') }}
+            <button @click="reviewSelection(false)" class="ml-2 min-h-10 text-accent underline">{{ i18n.t('books_clear') }}</button>
+          </p>
         </div>
 
-        <div class="flex flex-wrap items-center gap-3 mb-1">
-          <label class="inline-flex items-center gap-2 text-sm">
+        <div v-if="syncableSources.length" class="mb-3 flex flex-wrap items-center gap-x-3 border-t border-border pt-3 text-sm dark:border-gray-700">
+          <span class="font-semibold">{{ i18n.t('sync_selected_count', { n: selected.size }) }}</span>
+          <button v-if="hiddenSelected" class="min-h-10 text-xs text-accent underline" @click="reviewSelection(true)">{{ i18n.t('sync_hidden_selected', { n: hiddenSelected }) }}</button>
+        </div>
+        <div class="mb-2 flex flex-wrap items-center gap-2">
+          <label class="inline-flex w-full items-center gap-2 text-sm sm:w-auto">
             <span class="text-muted dark:text-gray-400">{{ i18n.t('sync_max_pages') }}</span>
             <input
               type="number"
-              min="0"
+              min="0" step="1" required :disabled="busy" :aria-invalid="!validPageLimit"
               v-model.number="syncMaxPages"
               class="min-h-10 w-24 rounded-lg border border-border bg-paper px-2 py-1.5 text-sm dark:border-gray-700 dark:bg-gray-800"
             />
           </label>
-          <button @click="startCrawl" :disabled="starting || bookshelfSyncing || !selectedSourceIds.length" class="min-h-10 rounded-lg bg-accent px-4 text-sm font-medium text-white hover:opacity-90 disabled:opacity-50">
+          <button @click="startCrawl" :disabled="busy || !selected.size || !validPageLimit" class="min-h-11 grow rounded-lg bg-accent px-4 text-sm font-medium text-white hover:opacity-90 disabled:opacity-50 sm:grow-0">
             {{ starting ? i18n.t('sync_starting') : i18n.t('sync_import_books') }}
           </button>
-          <button @click="startBookshelfSync" :disabled="bookshelfSyncing || starting || !selectedSourceIds.length" class="min-h-10 rounded-lg border border-accent px-4 text-sm font-medium text-accent hover:bg-accent/10 disabled:opacity-50">
+          <button @click="startBookshelfSync" :disabled="busy || !selected.size" class="min-h-11 grow rounded-lg border border-accent px-4 text-sm font-medium text-accent hover:bg-accent/10 disabled:opacity-50 sm:grow-0">
             {{ bookshelfSyncing ? i18n.t('sync_starting') : i18n.t('sync_import_bookshelf') }}
           </button>
         </div>
-        <p class="text-xs text-muted dark:text-gray-400 mb-3">{{ i18n.t('sync_max_pages_hint') }}</p>
+        <p v-if="!validPageLimit" role="alert" class="mb-3 text-sm text-red-600 dark:text-red-300">{{ i18n.t('sync_invalid_pages') }}</p>
+        <p v-else class="mb-3 text-xs leading-relaxed" :class="syncMaxPages === 0 ? 'text-amber-700 dark:text-amber-300' : 'text-muted dark:text-gray-400'">{{ i18n.t('sync_max_pages_hint') }}</p>
+        <p v-if="busy" role="status" class="mb-3 text-sm text-accent">{{ i18n.t('sync_batch_progress', { done: batchDone, total: selected.size }) }}</p>
         <p v-if="throttledSources.length" class="text-xs text-amber-600 dark:text-amber-400 mb-3">{{ i18n.t('sync_interval_hint', { count: throttledSources.length }) }}</p>
-        <div v-if="bookshelfResults.length" class="mt-3 space-y-1 text-xs">
+        <div v-if="bookshelfResults.length" class="mt-3 space-y-1 break-words text-sm">
+          <p v-if="!bookshelfSyncing && bookshelfResults.some(r => !r.ok)" role="status">{{ i18n.t('sync_shelf_retry') }}</p>
           <p
             v-for="r in bookshelfResults"
             :key="r.source_id"
@@ -590,37 +650,42 @@ watch(syncView, (view) => {
           <p class="text-xs text-muted dark:text-gray-400 mt-2">{{ i18n.t('sync_auto_hint') }}</p>
       </section>
 
-      <div v-if="syncView === 'tasks'" class="grid items-start gap-4" :class="{ 'lg:grid-cols-2': activeTask }">
+      <div v-if="syncView === 'tasks'" class="grid items-start gap-4" :class="{ 'lg:grid-cols-2': showTaskDetails }">
         <section class="min-w-0 rounded-2xl border border-border bg-surface p-4 dark:border-gray-800 dark:bg-gray-900 sm:p-6">
           <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
             <h2 class="text-lg font-semibold">{{ i18n.t('sync_recent_tasks') }}</h2>
             <div class="flex flex-wrap items-center gap-2">
               <select v-if="tasks.length" v-model="statusFilter" :aria-label="i18n.t('sync_status_filter')" class="min-h-10 rounded-lg border border-border bg-paper px-2 text-sm dark:border-gray-700 dark:bg-gray-800">
-                <option value="">{{ i18n.t('sync_all_statuses') }} ({{ tasks.length }})</option>
+                <option value="">{{ i18n.t('sync_all_statuses') }} ({{ matchingTasks.length }})</option>
                 <option v-for="status in statusOptions" :key="status" :value="status">
                   {{ statusText(status) }} ({{ statusCounts[status] || 0 }})
                 </option>
               </select>
               <button
-                v-if="tasks.some((t) => terminal.includes(t.status))"
+                v-if="!taskQuery.trim() && !statusFilter && tasks.some((t) => terminal.includes(t.status))"
                 @click="clearHistory"
                 class="text-xs px-2 py-1 rounded border border-red-300 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950"
               >{{ i18n.t('sync_clear_history') }}</button>
             </div>
           </div>
+          <SourceSearch v-if="tasks.length" v-model="taskQuery" class="mb-3" />
           <p v-if="historyNotice" class="text-xs text-green-600 dark:text-green-400 mb-3">{{ historyNotice }}</p>
-          <p v-if="loadingTasks" class="text-sm text-muted">{{ i18n.t('sync_loading') }}</p>
+          <p v-if="loadingTasks && !tasks.length" class="text-sm text-muted">{{ i18n.t('sync_loading') }}</p>
           <p v-else-if="tasks.length === 0" class="text-sm text-muted">{{ i18n.t('sync_no_tasks') }}</p>
-          <p v-else-if="!visibleTasks.length" role="status" class="py-5 text-sm text-muted">{{ i18n.t('sync_no_matching_tasks') }}</p>
+          <p v-else-if="!visibleTasks.length" role="status" class="py-5 text-sm text-muted dark:text-gray-300">
+            {{ i18n.t('sync_no_matching_tasks') }}
+            <button class="ml-2 min-h-10 text-accent underline" @click="taskQuery = ''; statusFilter = ''">{{ i18n.t('books_clear') }}</button>
+          </p>
           <div v-else class="max-h-[55vh] divide-y divide-border overflow-y-auto lg:max-h-[65vh]">
             <div
               v-for="task in visibleTasks"
               :key="task.id"
-              class="py-3 cursor-pointer hover:bg-accent/5 transition-colors"
+              class="cursor-pointer rounded-lg px-2 py-3 transition-colors hover:bg-accent/5"
+              :class="{ 'bg-accent/10 dark:bg-emerald-900/40': activeTask?.id === task.id }"
               @click="selectTask(task)"
             >
               <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
-                <button type="button" @click.stop="selectTask(task)" class="min-w-0 break-all text-left text-sm font-medium hover:text-accent">{{ sourceName(task) }}</button>
+                <button type="button" :aria-pressed="activeTask?.id === task.id" @click.stop="selectTask(task)" class="min-w-0 break-all text-left text-sm font-medium hover:text-accent">{{ sourceName(task) }}</button>
                 <div class="flex flex-wrap items-center gap-2">
                   <span class="text-xs px-2 py-0.5 rounded-full" :class="task.status === 'completed' ? 'bg-green-100 text-green-700' : task.status === 'completed_with_errors' ? 'bg-amber-100 text-amber-700' : task.status === 'failed' || task.status === 'cancelled' ? 'bg-red-100 text-red-700' : 'bg-blue-100 text-blue-700'">{{ statusText(task.status) }}</span>
                   <button v-if="task.status === 'running' || task.status === 'pending'" @click.stop="taskAction(task, 'pause')" class="text-xs px-2 py-1 rounded border border-border dark:border-gray-700 hover:bg-accent/5">{{ i18n.t('sync_pause') }}</button>
@@ -658,13 +723,17 @@ watch(syncView, (view) => {
           </div>
         </section>
 
-        <section v-if="activeTask" ref="selectedTaskPanel" class="min-w-0 scroll-mt-28 rounded-2xl border border-border bg-surface p-4 dark:border-gray-800 dark:bg-gray-900 sm:p-6">
+        <section v-if="activeTask && showTaskDetails" ref="selectedTaskPanel" class="min-w-0 scroll-mt-28 rounded-2xl border border-border bg-surface p-4 dark:border-gray-800 dark:bg-gray-900 sm:p-6">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <h2 class="text-lg font-semibold">{{ i18n.t('sync_selected_task') }}</h2>
             <span class="text-xs px-2 py-1 rounded-full" :class="activeTask.status === 'running' ? 'bg-blue-100 text-blue-700' : activeTask.status === 'paused' ? 'bg-amber-100 text-amber-700' : activeTask.status === 'completed_with_errors' ? 'bg-amber-100 text-amber-700' : activeTask.status === 'failed' ? 'bg-red-100 text-red-700' : 'bg-gray-100 text-gray-600'">{{ statusText(activeTask.status) }}</span>
           </div>
           <p class="mt-2 break-words text-sm font-medium">{{ sourceName(activeTask) }}</p>
           <p class="mb-4 mt-1 break-all font-mono text-xs text-muted dark:text-gray-400">{{ activeTask.id }}</p>
+          <p v-if="crawlStore.error" role="alert" class="mb-3 break-words text-sm text-red-600 dark:text-red-300">
+            {{ i18n.t('sync_poll_failed') }}
+            <button @click="crawlStore.setTask(activeTask)" class="ml-2 min-h-10 text-accent underline">{{ i18n.t('try_again') }}</button>
+          </p>
           <div v-if="activeTask.max_pages > 0" class="h-2 rounded bg-gray-200 dark:bg-gray-700 overflow-hidden mb-2">
             <div class="h-full bg-accent transition-all" :style="{ width: activeProgress + '%' }"></div>
           </div>

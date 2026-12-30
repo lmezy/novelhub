@@ -93,7 +93,6 @@ export const useAdminCookiesStore = defineStore("adminCookies", () => {
       cookie_data: "",
       expired_at: toDateTimeLocal(c.expired_at),
     }
-    window.scrollTo({ top: 0, behavior: "smooth" })
   }
 
   async function deleteCookie(id: string) {

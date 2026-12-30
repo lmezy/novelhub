@@ -136,7 +136,6 @@ export const useAdminSourcesStore = defineStore("adminSources", () => {
     } else {
       sourceConfigText.value = s.config ? JSON.stringify(s.config, null, 2) : ""
     }
-    window.scrollTo({ top: 0, behavior: "smooth" })
   }
 
   function resetSourceForm() {

@@ -263,6 +263,19 @@ async function saveProxyConfig() {
 
 const yueduPreviewing = ref(false)
 const yueduResult = ref<any>(null)
+const sourcesLoading = ref(false)
+const sourcesError = ref("")
+async function loadSourcePanel() {
+  sourcesLoading.value = true
+  sourcesError.value = ""
+  try {
+    await Promise.all([sourcesStore.loadSources(), credsStore.loadCreds(), cookiesStore.loadCookies()])
+  } catch (error) {
+    sourcesError.value = error instanceof Error ? error.message : i18n.t("admin_failed")
+  } finally {
+    sourcesLoading.value = false
+  }
+}
 const yueduError = ref("")
 const yueduPreview = ref<any>(null)
 
@@ -279,14 +292,13 @@ async function yueduImport() {
     body.show_contributor = yueduShowContributor.value
     if (yueduCookie.value.trim()) body.cookie = yueduCookie.value.trim()
     yueduResult.value = await api.post("/yuedu/import", body)
-    await sourcesStore.loadSources()
-    await credsStore.loadCreds()
-    await cookiesStore.loadCookies()
+    yueduCookie.value = ""
     if (
       yueduResult.value.status !== "pending_approval" &&
       yueduResult.value.sources?.length
     ) {
-      sourcesStore.expandedSourceId = yueduResult.value.sources[0].id
+      // The sources panel refreshes its own data. A failed refresh must not
+      // report a successful import as failed and prompt a second submission.
       await router.push(panelLocation("sources"))
       window.scrollTo({ top: 0, behavior: "smooth" })
     }
@@ -311,8 +323,7 @@ async function yueduImportAndSync() {
     if (yueduJsonText.value) body.json_text = yueduJsonText.value
     if (yueduCookie.value.trim()) body.cookie = yueduCookie.value.trim()
     yueduSyncResult.value = await api.post("/yuedu/import-task", body)
-    await sourcesStore.loadSources()
-    await cookiesStore.loadCookies()
+    yueduCookie.value = ""
     if (yueduSyncResult.value?.tasks?.length) {
       await crawlStore.setTask(yueduSyncResult.value.tasks[0])
       router.push("/sync")
@@ -719,7 +730,7 @@ watch(tab, async (panel) => {
   try {
     switch (panel) {
       case "sources":
-        await Promise.all([sourcesStore.loadSources(), credsStore.loadCreds(), cookiesStore.loadCookies()])
+        await loadSourcePanel()
         break
       case "sync":
       case "logs":
@@ -753,11 +764,7 @@ watch(tab, async (panel) => {
         await Promise.all([aiStore.loadAIConfig(), aiStore.loadIndexedBooks()])
         break
     }
-  } catch (error) {
-    if (panel === "sources") {
-      sourcesStore.sourceError = error instanceof Error ? error.message : i18n.t("admin_failed")
-    }
-  }
+  } catch { /* Other settings panels handle their own request errors. */ }
 }, { immediate: true })
 
 onUnmounted(() => {
@@ -805,11 +812,14 @@ onUnmounted(() => {
             </router-link>
           </nav>
 
-      <div v-if="tab === 'sources' && yueduScope === 'personal' && yueduResult?.status !== 'pending_approval' && yueduResult?.sources?.[0]?.id" class="mb-4">
-        <router-link :to="{ path: '/sync', query: { view: 'start', source: yueduResult.sources[0].id } }"
-          class="inline-flex min-h-11 items-center rounded-xl bg-accent px-4 text-sm font-semibold text-white">{{ i18n.t('sync_this_source') }}</router-link>
-      </div>
-      <SourcesPanel v-if="tab === 'sources'" />
+      <template v-if="tab === 'sources'">
+        <p v-if="sourcesLoading" role="status" class="py-6 text-sm">{{ i18n.t('home_loading') }}</p>
+        <p v-else-if="sourcesError" role="alert" class="break-words py-6 text-sm">
+          {{ i18n.t('sources_failed') }} · {{ sourcesError }}
+          <button @click="loadSourcePanel" class="ml-2 min-h-10 text-accent underline">{{ i18n.t('try_again') }}</button>
+        </p>
+        <SourcesPanel v-else :imported="yueduResult?.status === 'pending_approval' ? [] : yueduResult?.sources || []" />
+      </template>
 
       <section v-if="tab === 'sync'" class="space-y-6">
         <div v-if="auth.isAdmin" class="p-5 rounded-lg border border-border dark:border-gray-700 bg-surface dark:bg-gray-900">
@@ -1262,13 +1272,13 @@ onUnmounted(() => {
             </div>
             <button
               @click="yueduImportAndSync"
-              :disabled="yueduSyncImporting"
+              :disabled="yueduSyncImporting || yueduImporting"
               class="w-full py-3 rounded-lg border border-accent text-accent font-semibold hover:bg-accent/10 disabled:opacity-50 transition-all text-sm"
             >{{ yueduSyncImporting ? i18n.t('admin_yuedu_importing_sync') : i18n.t('admin_yuedu_import_sync_btn') }}</button>
 
             <p v-if="yueduSyncError" class="text-sm text-red-600">{{ yueduSyncError }}</p>
 
-            <button @click="yueduImport" :disabled="yueduImporting"
+            <button @click="yueduImport" :disabled="yueduImporting || yueduSyncImporting"
               class="w-full py-3 rounded-lg bg-accent text-white font-semibold hover:opacity-90 disabled:opacity-50 transition-all text-sm">
               {{ yueduImporting ? '...' : (yueduScope === 'global' ? (auth.isAdmin ? i18n.t('admin_yuedu_import_global') : i18n.t('admin_yuedu_submit_global')) : i18n.t('admin_yuedu_import_personal')) }}
             </button>

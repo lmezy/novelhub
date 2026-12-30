@@ -33,6 +33,7 @@ export const useCrawlStore = defineStore("crawl", () => {
       try {
         const task = await api.get<any>(`/crawl/tasks/${taskId}`)
         if (version !== pollVersion) return
+        error.value = ""
         activeTask.value = task
         if (POLLABLE.includes(task.status)) {
           timer = window.setTimeout(refresh, 2000)

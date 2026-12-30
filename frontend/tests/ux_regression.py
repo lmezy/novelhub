@@ -30,11 +30,17 @@ class Library:
         self.errors = {}
         self.delay = {}
         self.sources = [SOURCE]
+        self.cookies = []
+        self.import_rows = []
+        self.tasks = []
+        self.crawls = []
+        self.failed_sources = set()
         self.favorites = [BOOK]
         self.groups = []
         self.home = {"total": 0, "latest": [], "sections": []}
         self.browse = []
         self.searches = []
+        self.search_hits = None
         self.syncs = []
         self.events = [
             {"type": "start", "sources": 1},
@@ -72,6 +78,8 @@ class Library:
             "/auth/me": USER, "/auth/login": {"user": USER, "access_token": "fixture"},
             "/books/b": BOOK, "/books/b/chapters": CHAPTERS, "/books/b/sources": {"sources": []},
             "/sources": self.sources, "/books/favorites": self.favorites,
+            "/cookies": self.cookies, "/yuedu/import": {"sources": self.import_rows, "status": "imported"},
+            "/crawl/tasks": self.tasks,
             "/books/home": self.home, "/bookshelf/groups": self.groups,
             "/categories": [dict(id="urban", name="都市")],
             "/bookmarks": [dict(id="m", chapter_id="c24", chapter_title="第24章 旧信", position=75)],
@@ -94,12 +102,26 @@ class Library:
                             content=self.content[start:stop])
         elif path == "/sync/book":
             self.syncs.append(req.post_data_json)
+        elif path == "/sync/bookshelf":
+            source = req.post_data_json["source_id"]
+            self.syncs.append(source)
+            if source in self.failed_sources:
+                return await route.fulfill(status=503, json={"detail": "请求超时"})
+            data = dict(total=5)
+        elif path == "/crawl/tasks" and req.method == "POST":
+            self.crawls.append(req.post_data_json)
+            data = dict(id=str(len(self.tasks)), status="completed", **req.post_data_json)
+            self.tasks.append(data)
+        elif path.startswith("/crawl/tasks/"):
+            data = next(t for t in self.tasks if t["id"] == path.split("/")[3])
         elif path == "/books/browse":
             start, size = int(args.get("offset", [0])[0]), int(args["limit"][0])
             data = dict(items=self.browse[start:start+size], offset=start, limit=size, total=len(self.browse))
         elif path == "/search/advanced":
             body = req.post_data_json
             self.searches.append(body)
+            if self.search_hits is not None:
+                return await route.fulfill(json=dict(total=len(self.search_hits), hits=self.search_hits))
             term = body["conditions"][0]["value"]
             if term == "旧":
                 await asyncio.sleep(0.55)
@@ -277,6 +299,94 @@ async def search(browser):
         await expect(page.get_by_text("空山", exact=True)).to_be_visible()
         await expect(box).to_have_value("空")
         assert lib.requests.count("/sources/search/stream") == 1
+
+
+async def passage_preview(browser):
+    for layout in ("paged", "scroll", "desktop"):
+        lib = Library()
+        lib.progress["chapter_id"] = "c24"
+        lib.content = ("山路很长，满山松树。\n" * 150 + "第一只青鸟飞过山谷。\n"
+                       + "西边的云很低。\n" * 80 + "第二只青鸟停在窗前。\n" + "又下雨了。\n" * 40)
+        lib.search_hits = [dict(type="chapter", id="c365", book_id="b", title="第365章 山路",
+                                book_title=BOOK["title"], snippet="第一只青鸟飞过", matched_fields=["content"])]
+        async with open_page(browser, lib, "/books?q=青鸟&field=content", desktop=layout == "desktop") as page:
+            if layout == "scroll":
+                await page.evaluate("localStorage.setItem('novelhub_page_mode','scroll')")
+            # Editing the search field without submitting must not change the hit.
+            await page.locator("main input[type=search]").first.fill("山路")
+            preview = page.get_by_text("查看正文位置", exact=False)
+            await preview.click()
+            mark = page.locator("mark.reader-match")
+            await expect(mark).to_have_text("青鸟")
+            await expect(mark).to_be_in_viewport()
+            await expect(page.get_by_role("status")).to_have_text("1 / 2")
+            await page.get_by_label("上一个匹配").click()
+            await expect(mark.locator("..")).to_contain_text("第二只")
+            await expect(mark).to_be_in_viewport()
+            await page.wait_for_timeout(1300)
+            await page.get_by_text("返回结果", exact=False).click()
+            await expect(preview).to_be_visible()
+            assert not lib.saves and len(lib.searches) == 1
+            await preview.click()
+            await page.get_by_label("下一个匹配").click()
+            await page.get_by_text("从这里读", exact=True).click()
+            await expect(mark).to_have_count(0)
+            await expect(page.get_by_text("第二只青鸟停在窗前。", exact=True)).to_be_in_viewport()
+            await page.wait_for_timeout(350)
+            assert lib.saves[-1]["chapter_id"] == "c365" and lib.saves[-1]["position"] > 60, lib.saves
+            assert "青鸟" not in page.url and not await page.evaluate("history.state.readerFind")
+
+
+async def find_in_chapter(browser):
+    for desktop in (False, True):
+        lib = Library()
+        lib.content = "灯下的纸条写着 <A.+>。\n" + lib.content + "远山 <a.+>。\n"
+        async with open_page(browser, lib, READER, desktop=desktop) as page:
+            button = page.get_by_role("button", name="在本章中查找")
+            await button.wait_for()
+            if desktop:
+                await page.keyboard.press("Control+f")
+            else:
+                await button.click()
+            field = page.get_by_role("searchbox")
+            await expect(field).to_be_focused()
+            await field.fill("不存在")
+            await expect(page.get_by_role("status")).to_have_text("未找到")
+            await field.fill("<a.+>")
+            mark = page.locator("mark.reader-match")
+            await expect(mark).to_have_text("<A.+>")
+            await field.press("Enter")
+            await expect(mark).to_have_text("<a.+>")
+            await expect(mark).to_be_in_viewport()
+            await field.press("Shift+Enter")
+            await expect(mark).to_have_text("<A.+>")
+            await page.keyboard.press("Escape")
+            await expect(field).to_have_count(0)
+            await expect(mark).to_have_count(0)
+            await page.get_by_text("书籍详情", exact=False).first.click()
+            await page.locator("#book-chapters").wait_for()
+            assert lib.saves and all(item["position"] == 62 for item in lib.saves), lib.saves
+
+
+async def find_in_late_chunk(browser):
+    lib = Library()
+    lib.content = "晚风中，山路很长。\n" * 22000 + "云端只有一封信。\n"
+    lib.search_hits = [dict(type="book", id="b", title=BOOK["title"], matched_fields=["content"],
+                            matched_chapter=dict(id="c365", book_id="b", title="山路", snippet="云端只有一封信。"))]
+    async with open_page(browser, lib, "/books?q=一封信&field=content") as page:
+        await page.get_by_text("查看正文位置", exact=False).click()
+        mark = page.locator("mark.reader-match")
+        await expect(mark).to_have_text("一封信", timeout=12000)
+        # Chromium's IntersectionObserver reports zero for distant transformed
+        # columns. Check what a tap on the highlighted word actually hits.
+        await page.wait_for_function("""() => {
+          const mark = document.querySelector('mark.reader-match')
+          const r = mark.getBoundingClientRect()
+          return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === mark
+        }""")
+        await page.go_back()
+        await page.locator("main h3").wait_for()
+        assert not lib.saves
 
 
 async def shelf_and_import(browser):
@@ -512,14 +622,140 @@ async def directory_recovery(browser):
         await expect(dialog).to_be_hidden()
 
 
+def source_library():
+    lib = Library()
+    lib.sources = [
+        dict(SOURCE, id="alpha", name="西山书局", url="https://a.example.org/?param=hidden"),
+        dict(SOURCE, id="beta", name="西山阅读", url="https://b.example.org"),
+        dict(SOURCE, id="east", name="东湖藏书"),
+        dict(SOURCE, id="off", name="停用书源", enabled=False),
+        dict(SOURCE, id="shared", name="共享书源", owner_id=None),
+    ]
+    lib.cookies = [dict(id="expired", source="beta", expired_at="2020-10-10T22:00:00")]
+    return lib
+
+
+async def manage_sources(browser):
+    lib = source_library()
+    async with open_page(browser, lib, "/settings?tab=sources") as page:
+        name = page.get_by_placeholder("显示名称")
+        await expect(name).to_have_count(0)
+        box = page.get_by_role("searchbox")
+        await box.fill("hidden")
+        await expect(page.get_by_text("没有符合条件的书源")).to_be_visible()
+        await box.fill("西山 A.EXAMPLE")
+        await expect(page.get_by_text("西山书局", exact=True)).to_be_visible()
+        await expect(page.get_by_text("西山阅读", exact=True)).to_have_count(0)
+        await page.get_by_text("编辑", exact=True).click()
+        await expect(name).to_have_value("西山书局")
+        await expect(name).to_be_focused()
+        await page.get_by_text("取消", exact=True).click()
+        await box.fill("")
+        filter_by = page.get_by_label("筛选书源")
+        await filter_by.select_option("global")
+        await expect(page.get_by_label("同步这个书源")).to_have_count(0)
+        await filter_by.select_option("disabled")
+        await expect(page.get_by_label("同步这个书源")).to_have_count(0)
+        await filter_by.select_option("expired")
+        await page.get_by_text("Cookie / 账号密码", exact=True).click()
+        await expect(page.locator("input[type=datetime-local]")).to_have_value("2020-10-10T22:00")
+        await page.get_by_label("同步这个书源").click()
+        await expect(page.locator("input[value=beta]")).to_be_checked()
+        await expect(page.get_by_role("checkbox")).to_have_count(1)
+        assert not lib.crawls
+
+
+async def batch_import(browser):
+    lib = source_library()
+    lib.import_rows = [dict(id="alpha", status="imported"), dict(id="beta", status="updated"),
+                       dict(id="east", status="skipped"), dict(id="off", status="updated")]
+    lib.errors["/sources"] = 503
+    async with open_page(browser, lib, "/settings?tab=yuedu") as page:
+        await page.get_by_placeholder("书源 URL", exact=True).fill("https://example.invalid/list")
+        await page.get_by_role("button", name="导入个人书源", exact=True).click()
+        await expect(page.get_by_role("alert")).to_contain_text("书源加载失败")
+        lib.errors.clear()
+        await page.get_by_text("重试", exact=True).click()
+        await expect(page.get_by_label("筛选书源")).to_have_value("import")
+        await expect(page.get_by_text("已跳过", exact=True)).to_have_count(1)
+        await page.get_by_text("去同步新增和更新的书源", exact=False).click()
+        await expect(page.locator("input:checked")).to_have_count(2)
+        assert not lib.crawls and lib.requests.count("/yuedu/import") == 1
+        limit = page.get_by_label("书源发现页数")
+        submit = page.get_by_text("导入书籍", exact=True)
+        for invalid in ("", "-1", "1.5"):
+            await limit.fill(invalid)
+            await expect(submit).to_be_disabled()
+        await limit.fill("0")
+        await expect(submit).to_be_enabled()
+        await limit.fill("3")
+        await submit.click()
+        await page.wait_for_url("**/sync?view=tasks", timeout=5000)
+        assert lib.crawls == [dict(source=s, max_pages=3) for s in ("alpha", "beta")]
+        await page.get_by_role("searchbox").fill("BETA")
+        await expect(page.get_by_text("西山阅读", exact=True)).to_be_visible()
+        await expect(page.get_by_text("西山书局", exact=True)).to_have_count(0)
+        await expect(page.get_by_text("清理历史", exact=True)).to_have_count(0)
+        await page.get_by_label("按任务状态筛选").select_option("failed")
+        await expect(page.get_by_text("没有符合条件的任务", exact=False)).to_be_visible()
+        await page.get_by_text("清除筛选", exact=True).click()
+        await expect(page.get_by_text("清理历史", exact=True)).to_be_visible()
+
+
+async def sync_selection(browser):
+    lib = source_library()
+    lib.failed_sources.add("alpha")
+    async with open_page(browser, lib, "/sync?view=start") as page:
+        rows = page.get_by_role("checkbox")
+        await expect(rows).to_have_count(3)
+        await page.locator("input[value=east]").check()
+        box = page.get_by_role("searchbox")
+        await box.fill("西山")
+        await page.get_by_text("全选结果").click()
+        await expect(page.get_by_text("已选 3 个书源", exact=True)).to_be_visible()
+        await page.get_by_text("反选", exact=True).click()
+        await expect(page.get_by_text("已选 1 个书源", exact=True)).to_be_visible()
+        await box.fill("alpha")
+        await page.get_by_text("全选结果").click()
+        await page.get_by_text("查看全部已选", exact=False).click()
+        await expect(rows).to_have_count(2)
+        await expect(page.locator("input[value=east]")).to_be_checked()
+        sync = page.get_by_text("导入个人书架", exact=True)
+        await sync.click()
+        await expect(page.get_by_text("已保留失败的书源", exact=False)).to_be_visible()
+        await expect(rows).to_have_count(1)
+        await expect(page.locator("input[value=alpha]")).to_be_checked()
+        lib.failed_sources.clear()
+        await sync.click()
+        await expect(page.get_by_text("书架同步完成", exact=False)).to_be_visible()
+        assert lib.syncs == ["east", "alpha", "alpha"]
+
+
+async def sync_poll_recovery(browser):
+    lib = source_library()
+    lib.tasks = [dict(id="run", source="alpha", status="running")]
+    lib.errors["/crawl/tasks/run"] = 503
+    async with open_page(browser, lib, "/sync") as page:
+        warning = page.get_by_role("alert")
+        await expect(warning).to_contain_text("进度刷新中断")
+        lib.errors.clear()
+        lib.tasks[0]["status"] = "completed"
+        await warning.get_by_text("重试").click()
+        await expect(warning).to_have_count(0)
+        await expect(page.locator("main section").last).to_contain_text("已完成")
+        assert lib.requests.count("/crawl/tasks/run") == 2 and not lib.crawls
+
+
 async def main():
     assert (DIST / "index.html").exists(), "Run npm run build first"
     async with async_playwright() as pw:
         browser = await pw.chromium.launch()
         try:
             for test in (desktop_exit, reading, long_chapter, details, comic_page, session_recovery,
-                         search, shelf_and_import, shelf_filters, library_browse, advanced_search,
-                         source_results, directory_recovery):
+                         search, passage_preview, find_in_chapter, find_in_late_chunk,
+                         shelf_and_import, shelf_filters, library_browse, advanced_search,
+                         source_results, directory_recovery, manage_sources, batch_import, sync_selection,
+                         sync_poll_recovery):
                 await test(browser)
                 print(f"PASS {test.__name__}")
         finally:

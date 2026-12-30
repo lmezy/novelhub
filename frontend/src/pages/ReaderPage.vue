@@ -13,6 +13,7 @@ import AIChat from "../components/AIChat.vue"
 import AISelectionToolbar from "../components/AISelectionToolbar.vue"
 import ImageViewer from "../components/ImageViewer.vue"
 import ReaderAppearancePanel from "../components/ReaderAppearancePanel.vue"
+import ReaderFindBar from "../components/ReaderFindBar.vue"
 import {
   originalText,
   readReaderAppearance,
@@ -143,6 +144,9 @@ let bookmarkToastTimer: ReturnType<typeof setTimeout>
 
 const readLocation = ref<{ book_id: string; chapter_id: string } | null>(null)
 const pageContent = ref<HTMLElement | null>(null)
+const findBody = ref<HTMLElement | null>(null)
+const findBar = ref<InstanceType<typeof ReaderFindBar> | null>(null)
+const findSession = ref<{ term: string; origin: number } | null>(null)
 const pageViewport = ref<HTMLElement | null>(null)
 const scrollViewport = ref<HTMLElement | null>(null)
 const showPageModeMenu = ref(false)
@@ -385,7 +389,7 @@ const saveFailed = ref(false)
 let lastWrite = ""
 
 function canSave() {
-  return !loading.value && !error.value && !progressUnavailable.value &&
+  return !findSession.value && !loading.value && !error.value && !progressUnavailable.value &&
     pendingRestorePercent.value === null && readLocation.value?.chapter_id === chapter.value?.id
 }
 
@@ -508,6 +512,68 @@ function flushPageProgress() {
   clearTimeout(progressTimer)
   clearTimeout(scrollTimer)
   savePosition()
+}
+
+function openFind() {
+  if (findSession.value) return findBar.value?.focus()
+  if (!findBody.value || !chapter.value || loading.value || comicPages.value.length) return
+  closeMenu()
+  flushPageProgress()
+  findSession.value = { term: "", origin: currentPosition() }
+  interruptRestore()
+  void refreshMobileLayout()
+}
+
+function cancelFind() {
+  const session = findSession.value
+  if (!session) return
+  if (session.term) return router.back()
+  findSession.value = null
+  void restoreLayout(session.origin)
+}
+
+function findShortcut(event: KeyboardEvent) {
+  if (event.isComposing || event.defaultPrevented || showToc.value || showAI.value || viewedImage.value) return
+  if (event.key === "Escape" && findSession.value) {
+    event.preventDefault()
+    cancelFind()
+  } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f" &&
+      findBody.value && !comicPages.value.length && !showAppearance.value && !showTapAreaMenu.value) {
+    event.preventDefault()
+    openFind()
+  }
+}
+
+async function locateMatch(range: Range, read = false) {
+  const seq = chapterLoadSeq
+  // Closing the toolbar changes the space available to a mobile page.
+  // Re-measure before choosing the column, even for matches on the last page.
+  if (read) {
+    if (findSession.value?.term) history.replaceState({ ...history.state, readerFind: null }, "")
+    findSession.value = null
+  }
+  await refreshMobileLayout()
+  if (seq !== chapterLoadSeq || !range.startContainer.isConnected || (!read && !findSession.value)) return
+  const rect = range.getClientRects()[0]
+  if (!rect) return
+  interruptRestore()
+  if (!isMobileLayout.value) {
+    window.scrollBy(0, rect.top - window.innerHeight * 0.38)
+    desktopProgress.value = Math.round(currentPosition())
+  } else if (pageMode.value === "scroll") {
+    const el = scrollViewport.value
+    if (!el) return
+    el.scrollTop += rect.top - el.getBoundingClientRect().top - el.clientHeight * 0.35
+    updateMobileScrollProgress()
+  } else if (pageContent.value) {
+    const el = pageContent.value
+    // Both rectangles share the same transform, including during a page turn.
+    const x = rect.left - el.getBoundingClientRect().left
+    const stride = el.clientWidth + parseFloat(getComputedStyle(el).columnGap)
+    currentPage.value = Math.max(0, Math.min(pageCount.value - 1, Math.floor(x / stride)))
+    applyPageTransform()
+  }
+  if (read) savePosition()
 }
 
 // ---------------- bookmarks ----------------
@@ -741,6 +807,10 @@ function prevPageOrChapter() {
 }
 
 function handleTap(event: MouseEvent) {
+  if (findSession.value) {
+    if (document.activeElement instanceof HTMLInputElement) document.activeElement.blur()
+    return
+  }
   if (menuVisible.value) {
     closeMenu()
     return
@@ -822,7 +892,7 @@ function tapActionFor(event: MouseEvent): ReaderTapAction {
 }
 
 function onTouchStart(event: TouchEvent) {
-  if (menuVisible.value) return
+  if (menuVisible.value || findSession.value) return
   if (event.touches.length !== 1) {
     touchStartTime = 0
     return
@@ -835,7 +905,7 @@ function onTouchStart(event: TouchEvent) {
 }
 
 function onTouchEnd(event: TouchEvent) {
-  if (menuVisible.value || pageMode.value === "scroll" || !touchStartTime || event.touches.length) return
+  if (menuVisible.value || findSession.value || pageMode.value === "scroll" || !touchStartTime || event.touches.length) return
   const touch = event.changedTouches[0]
   const dx = touch.clientX - touchStartX
   const dy = touch.clientY - touchStartY
@@ -880,7 +950,8 @@ function updateMobileLayout() {
 function onResize() {
   clearTimeout(resizeTimer)
   resizeTimer = setTimeout(() => {
-    if (chapter.value && isMobileLayout.value) void restoreLayout(currentPosition())
+    if (findBar.value) findBar.value.locate()
+    else if (chapter.value && isMobileLayout.value) void restoreLayout(currentPosition())
   }, 150)
 }
 
@@ -969,6 +1040,7 @@ async function loadChapter(id: string) {
   flushPageProgress()
   const seq = ++chapterLoadSeq
   readLocation.value = null
+  findSession.value = null
   chapter.value = null
   lastWrite = ""
   saveFailed.value = false
@@ -1013,12 +1085,15 @@ async function loadChapter(id: string) {
     nextContentOffset.value = loaded.next_offset
     contentTotalLength.value = loaded.total_length || contentTotalLength.value
     const requested = route.query.position
+    const preview = history.state?.readerFind
     if (pendingBookmarkPosition.value !== null) {
       pendingRestorePercent.value = pendingBookmarkPosition.value
     } else if (pendingPage.value !== null) {
       pendingRestorePercent.value = pendingPage.value === "last" ? 100 : 0
     } else if (typeof requested === "string" && requested !== "" && Number.isFinite(Number(requested))) {
       pendingRestorePercent.value = Math.max(0, Math.min(100, Number(requested)))
+    } else if (preview?.userId === auth.user?.id && preview?.chapterId === id && typeof preview.term === "string" && preview.term) {
+      findSession.value = { term: preview.term, origin: 0 }
     } else {
       await restoreChapterProgress(id, seq)
     }
@@ -1026,7 +1101,12 @@ async function loadChapter(id: string) {
     pendingPage.value = null
     pendingBookmarkPosition.value = null
     loading.value = false
-    await restoreLayout(pendingRestorePercent.value ?? 0)
+    if (findSession.value) {
+      window.scrollTo(0, 0)
+      await refreshMobileLayout()
+    } else {
+      await restoreLayout(pendingRestorePercent.value ?? 0)
+    }
     if (seq !== chapterLoadSeq) return
     readLocation.value = { book_id: bookId.value, chapter_id: id }
     // Only now start prefetching the rest of a long chapter.
@@ -1154,6 +1234,7 @@ watch([
   if (cancelled || id !== chapter.value?.id || loading.value) return
   if (isMobileLayout.value) await refreshMobileLayout()
   if (cancelled || id !== chapter.value?.id || loading.value) return
+  if (findBar.value) return findBar.value.locate()
   pendingRestorePercent.value = position
   applyRestoredPosition()
 })
@@ -1204,6 +1285,7 @@ watch(bookId, (id) => {
 })
 
 onMounted(() => {
+  window.addEventListener("keydown", findShortcut)
   window.addEventListener("scroll", onScroll, { passive: true })
   window.addEventListener("resize", onResize, { passive: true })
   mediaQuery = window.matchMedia("(max-width: 900px) and (pointer: coarse), (max-width: 700px)")
@@ -1224,6 +1306,7 @@ onBeforeUnmount(() => {
   readLocation.value = null
   chapterLoadSeq++
   clearTimeout(bookmarkToastTimer)
+  window.removeEventListener("keydown", findShortcut)
   window.removeEventListener("scroll", onScroll)
   window.removeEventListener("resize", onResize)
   mediaQuery?.removeEventListener?.("change", mediaListener as EventListener)
@@ -1238,6 +1321,12 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="reader-canvas min-h-screen" @wheel.passive="interruptRestore" @touchmove.passive="interruptRestore" :style="readerCanvasStyle">
+    <ReaderFindBar
+      v-if="findSession && chapter && !loading" ref="findBar"
+      :body="findBody" :rendered="chapterBodyHtml" :convert="converter" :initial="findSession.term"
+      :mobile="isMobileLayout" :partial="contentHasMore" :loading="contentChunkLoading" :failed="!!contentChunkError"
+      @locate="locateMatch" @read="locateMatch($event, true)" @cancel="cancelFind" @more="loadRemainingContent"
+    />
     <div
       v-if="bookmarkToast"
       role="status"
@@ -1262,10 +1351,15 @@ onBeforeUnmount(() => {
       <button v-else-if="contentChunkError" @click="loadRemainingContent">{{ i18n.t('reader_chunk_retry') }}</button>
       <button v-else @click="loadRemainingContent">{{ i18n.t('reader_restoring', { n: Math.round(pendingRestorePercent ?? 0) }) }}</button>
     </div>
-    <div v-if="isMobileLayout" class="mobile-reader">
-      <header v-if="!menuVisible || loading || error" class="reader-quickbar">
+    <div v-if="isMobileLayout" class="mobile-reader" :class="{ 'finding-text': findSession }">
+      <header v-if="!findSession && (!menuVisible || loading || error)" class="reader-quickbar">
         <button type="button" @click="goBackToBook" class="reader-quick-action">
           <span aria-hidden="true">&larr;</span> {{ i18n.t('reader_book') }}
+        </button>
+        <button v-if="chapter && !loading && !error && !comicPages.length" type="button" @click="openFind"
+          class="reader-quick-action ml-auto inline-flex items-center gap-1" :aria-label="i18n.t('reader_find')">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+          {{ i18n.t('reader_find_short') }}
         </button>
         <button v-if="chapter && !loading && !error" type="button" @click="menuVisible = true" class="reader-quick-action">
           {{ i18n.t('reader_controls') }} <span aria-hidden="true">&ctdot;</span>
@@ -1300,6 +1394,7 @@ onBeforeUnmount(() => {
                   {{ chapterLabel(chapter) }}
                 </h1>
                 <div
+                  ref="findBody"
                   class="page-body"
                   :class="{ 'hide-content-images': !showContentImages }"
                   v-html="chapterBodyHtml"
@@ -1309,7 +1404,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="page-meta">{{ currentPage + 1 }} / {{ pageCount }}</div>
           <button
-            v-if="contentHasMore || contentChunkError"
+            v-if="!findSession && (contentHasMore || contentChunkError)"
             @click.stop="loadRemainingContent"
             :disabled="contentChunkLoading"
             class="page-chunk-hint"
@@ -1331,12 +1426,13 @@ onBeforeUnmount(() => {
               {{ chapterLabel(chapter) }}
             </h1>
             <div
+              ref="findBody"
               class="page-body"
               :class="{ 'hide-content-images': !showContentImages }"
               v-html="chapterBodyHtml"
             />
             <div
-              v-if="contentHasMore || contentChunkError"
+              v-if="!findSession && (contentHasMore || contentChunkError)"
               class="page-chunk-hint page-chunk-hint-scroll"
               @click.stop="loadRemainingContent"
             >{{ contentChunkError
@@ -1365,6 +1461,9 @@ onBeforeUnmount(() => {
             <span class="reader-top-title" :lang="readingLanguage">
               {{ chapterLabel(chapter) }}
             </span>
+            <button v-if="!comicPages.length" class="reader-top-action" @click="openFind" :title="i18n.t('reader_find')">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+            </button>
             <button
               v-if="alternates.length > 1"
               @click="showSourceMenu = !showSourceMenu; showAppearance = false; showPageModeMenu = false; showTapAreaMenu = false"
@@ -1490,9 +1589,9 @@ onBeforeUnmount(() => {
     <template v-else>
       <header
         class="sticky top-0 z-40 border-b h-12 flex items-center justify-between gap-2 px-4 backdrop-blur"
-        :class="isDark ? 'bg-gray-900/95 border-gray-800 text-gray-100' : 'bg-surface/95 border-border text-ink'"
+        :class="[{ invisible: findSession }, isDark ? 'bg-gray-900/95 border-gray-800 text-gray-100' : 'bg-surface/95 border-border text-ink']"
       >
-        <div class="flex items-center gap-3 min-w-0">
+        <div class="flex items-center gap-3 min-w-0 whitespace-nowrap">
           <button
             @click="goBackToBook"
             class="text-sm hover:opacity-70 transition-opacity"
@@ -1501,6 +1600,10 @@ onBeforeUnmount(() => {
             @click="showToc = !showToc"
             class="text-sm hover:opacity-70 transition-opacity"
           >{{ i18n.t('reader_toc') }}</button>
+          <button v-if="chapter && !loading && !comicPages.length" @click="openFind"
+            class="min-h-10 text-sm hover:text-accent" :aria-label="i18n.t('reader_find')" :title="i18n.t('reader_find') + ' (Ctrl / ⌘ F)'">
+            {{ i18n.t('reader_find_short') }}
+          </button>
           <button
             @click="showAI = !showAI"
             class="text-sm hover:opacity-70 transition-opacity"
@@ -1606,7 +1709,7 @@ onBeforeUnmount(() => {
           <h1 class="text-2xl font-bold mb-8 text-center">
             {{ chapterLabel(chapter) }}
           </h1>
-          <div v-html="chapterBodyHtml" @click="openChapterImage" />
+          <div ref="findBody" v-html="chapterBodyHtml" @click="openChapterImage" />
         </article>
 
         <div
@@ -1639,7 +1742,7 @@ onBeforeUnmount(() => {
         <nav
           v-else-if="chapter"
           class="flex items-center justify-between mt-12 pt-6 border-t"
-          :class="isDark ? 'border-gray-800' : 'border-border'"
+          :class="[{ invisible: findSession }, isDark ? 'border-gray-800' : 'border-border']"
         >
           <button
             v-if="prevChapter"
@@ -1813,6 +1916,15 @@ onBeforeUnmount(() => {
   height: 100vh;
   height: 100dvh;
   overflow: hidden;
+}
+
+.mobile-reader.finding-text { --quickbar-height: calc(6rem + env(safe-area-inset-top)); }
+.finding-text .page-columns { transition: none; }
+.reader-canvas :deep(.reader-match) {
+  background: #ffcf63;
+  color: #342100;
+  border-radius: 0.15em;
+  box-shadow: 0 0 0 2px #ffcf63;
 }
 
 .page-surface {
