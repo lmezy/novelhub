@@ -29,6 +29,7 @@ class Library:
         self.approvals = []
         self.requests = []
         self.saves = []
+        self.proxy = dict(enabled=False, http_proxy="", https_proxy="")
         self.errors = {}
         self.delay = {}
         self.sources = [SOURCE]
@@ -91,7 +92,11 @@ class Library:
             "/bookshelf/favorites/b/groups": {"group_ids": ["g"]},
             "/sync/book": {"book_id": "b"},
         }.get(path, [])
-        if path == "/progress" and req.method == "PUT":
+        if path == "/admin/proxy":
+            if req.method == "PUT":
+                self.proxy = req.post_data_json
+            data = self.proxy
+        elif path == "/progress" and req.method == "PUT":
             data = req.post_data_json
             self.saves.append(data)
             self.progress.update(data)
@@ -788,6 +793,39 @@ async def saved_import_index_warning(browser):
         assert lib.requests.count("/books/manual") == 1
 
 
+async def proxy_settings(browser):
+    lib = Library()
+    lib.user = dict(USER, role="admin")
+    lib.errors["/admin/proxy"] = 503
+    async with open_page(browser, lib, "/settings?tab=proxy") as page:
+        save = page.get_by_role("button", name="保存", exact=True)
+        await expect(page.get_by_role("alert")).to_contain_text("暂时不可用")
+        await expect(save).to_have_count(0)
+        lib.errors.clear()
+        await page.get_by_role("button", name="重试", exact=True).click()
+        await page.get_by_role("switch", name="启用代理").check()
+        await save.click()
+        await expect(page.get_by_role("alert")).to_contain_text("至少一个代理地址")
+        assert lib.requests.count("/admin/proxy") == 2
+        direct = page.get_by_label("代理失败时允许直连")
+        await expect(direct).to_be_checked()
+        await direct.uncheck()
+        address = page.get_by_label("HTTPS 代理", exact=True)
+        await address.fill("http://127.0.0.1:7890")
+        lib.errors["/admin/proxy"] = 503
+        await save.click()
+        await expect(page.get_by_role("alert")).to_contain_text("暂时不可用")
+        await expect(address).to_have_value("http://127.0.0.1:7890")
+        await expect(direct).not_to_be_checked()
+        lib.errors.clear()
+        await save.click()
+        await expect(page.get_by_text("代理设置已保存")).to_be_visible()
+        assert lib.proxy["enabled"] and not lib.proxy["allow_direct_fallback"]
+        await page.reload()
+        await expect(address).to_have_value("http://127.0.0.1:7890")
+        await expect(direct).not_to_be_checked()
+
+
 async def main():
     assert (DIST / "index.html").exists(), "Run npm run build first"
     async with async_playwright() as pw:
@@ -797,7 +835,8 @@ async def main():
                          search, passage_preview, find_in_chapter, find_in_late_chunk,
                          shelf_and_import, shelf_filters, library_browse, advanced_search,
                          source_results, directory_recovery, manage_sources, batch_import, sync_selection,
-                         sync_poll_recovery, rating_approval, existing_source_scope, saved_import_index_warning):
+                         sync_poll_recovery, rating_approval, existing_source_scope, saved_import_index_warning,
+                         proxy_settings):
                 await test(browser)
                 print(f"PASS {test.__name__}")
         finally:

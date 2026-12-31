@@ -18,7 +18,6 @@ from app.crawler.playwright_crawler import PlaywrightCrawler
 from app.crawler.plugins.fanqie import FanqiePlugin
 from app.crawler.plugins.qidian import QidianPlugin
 from app.crawler.plugins.yuedu import YueduPlugin
-from app.crawler.plugins.yuedu.js_runtime import JsRuntime
 from app.crawler.plugins.yuedu.login import YueduLoginParser
 from app.services.proxy_config import ProxyConfig, playwright_context_kwargs
 
@@ -216,7 +215,7 @@ class _FakeResponse:
     status_code = 200
 
     def __init__(self):
-        self.headers = SimpleNamespace(get_all=lambda name: [])
+        self.headers = SimpleNamespace(get_list=lambda name: [])
 
     def json(self):
         return {}
@@ -262,19 +261,3 @@ async def test_yuedu_api_login_uses_the_configured_proxy():
 
     assert _RecordingHttpxClient.last_kwargs["proxy"] == PROXY_URL
     assert _RecordingHttpxClient.last_kwargs["trust_env"] is False
-
-
-def test_login_js_curl_honours_the_proxy_env():
-    script = JsRuntime._build_login_script(
-        'java.get("https://example.com/api/login")',
-        "user",
-        "secret",
-        "https://example.com",
-    )
-    assert "process.env.DSH_HTTP_PROXY" in script
-    proxy_line = next(line for line in script.splitlines() if "let proxyArg" in line)
-    assert "-x" in proxy_line and "-k" in proxy_line
-    curl_line = next(
-        line for line in script.splitlines() if "let cmd = " in line and "curl" in line
-    )
-    assert "proxyArg" in curl_line

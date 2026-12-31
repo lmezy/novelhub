@@ -2,12 +2,16 @@
 
 import asyncio
 import time
+from collections import Counter
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Optional
 
 import httpx
 from loguru import logger
 
 from app.crawler.plugins.alicesw.config import AliceSWConfig
+from app.services.proxy_config import get_proxy_config
 
 
 class AliceSWCrawler:
@@ -18,9 +22,15 @@ class AliceSWCrawler:
         self._last_request: float = 0
         self._cookie_header: str = ""
         self._client: Optional[httpx.AsyncClient] = None
+        self._client_proxy: str | None = None
+        self._in_use: Counter[httpx.AsyncClient] = Counter()
 
-    async def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None:
+    @asynccontextmanager
+    async def _get_client(self, url: str) -> AsyncIterator[httpx.AsyncClient]:
+        proxy = get_proxy_config().proxy_for(url)
+        previous = self._client
+        if (previous is None or self._client_proxy != proxy
+                or previous.headers.get("Cookie", "") != self._cookie_header):
             headers = {
                 "User-Agent": (
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -38,13 +48,25 @@ class AliceSWCrawler:
                 headers=headers,
                 timeout=30.0,
                 follow_redirects=True,
+                proxy=proxy,
                 trust_env=False,
             )
-        return self._client
+            self._client_proxy = proxy
+        client = self._client
+        self._in_use[client] += 1
+        try:
+            if previous and previous is not client and not self._in_use[previous]:
+                await previous.aclose()
+            yield client
+        finally:
+            self._in_use[client] -= 1
+            if not self._in_use[client]:
+                del self._in_use[client]
+                if client is not self._client:
+                    await client.aclose()
 
     def set_cookie(self, cookie: str) -> None:
         self._cookie_header = cookie.strip().replace("\n", "")
-        self._client = None
 
     async def _rate_limit(self) -> None:
         now = time.monotonic()
@@ -54,13 +76,13 @@ class AliceSWCrawler:
         self._last_request = time.monotonic()
 
     async def get(self, url: str) -> str:
-        client = await self._get_client()
         last_error: Optional[Exception] = None
         for attempt in range(self.config.max_retries):
             try:
                 await self._rate_limit()
                 logger.debug("GET {} (attempt {})", url, attempt + 1)
-                resp = await client.get(url)
+                async with self._get_client(url) as client:
+                    resp = await client.get(url)
                 resp.raise_for_status()
                 content_type = resp.headers.get("content-type", "")
                 if "charset=" in content_type:
@@ -90,6 +112,6 @@ class AliceSWCrawler:
         raise last_error or RuntimeError(f"Failed to fetch {url}")
 
     async def close(self) -> None:
-        if self._client:
-            await self._client.aclose()
-            self._client = None
+        client, self._client = self._client, None
+        if client and not self._in_use[client]:
+            await client.aclose()

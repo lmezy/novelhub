@@ -83,7 +83,7 @@ class RenderMixin:
             )
             if not fallback_http:
                 raise RuntimeError(f"Playwright is not installed: {url}")
-            return await self._get(url)
+            return await self._get(url, request_headers=request_headers)
 
         # A single transient browser failure (empty page, navigation timeout)
         # is common right after the proxy reconnects, so retry once when the
@@ -132,7 +132,7 @@ class RenderMixin:
             detail = f" ({type(last_error).__name__}: {last_error})" if last_error else ""
             raise RuntimeError(f"Browser request failed: {url}{detail}") from last_error
 
-        html = await self._get(url)
+        html = await self._get(url, request_headers=request_headers)
         if self.engine:
             result = self.engine.eval_web_js(web_js, html)
             if result and result != html:
@@ -147,7 +147,7 @@ class RenderMixin:
     ) -> str:
         """Render ``url`` in Chromium and return the (webJs-processed) HTML."""
         async with async_playwright() as pw:
-            browser = await self._launch_chromium(pw)
+            browser = await self._launch_chromium(pw, url)
             # The render runs as a task that is never cancelled.  A caller that
             # stops waiting -- the cookie health check's per-item timeout, a
             # paused/cancelled crawl task -- used to cancel ``page.goto`` in
@@ -168,7 +168,7 @@ class RenderMixin:
                 except BaseException:
                     pass
                 raise
-    async def _launch_chromium(self, pw: Any) -> Any:
+    async def _launch_chromium(self, pw: Any, url: str = "") -> Any:
         """Launch a browser, preferring the full Chromium build.
 
         Cloudflare/WAF fingerprint checks pass far more often against the full
@@ -183,13 +183,8 @@ class RenderMixin:
                 "--disable-blink-features=AutomationControlled",
             ],
         }
-        try:
-            from app.services.proxy_config import get_playwright_proxy
-            proxy = get_playwright_proxy()
-            if proxy:
-                launch_kwargs["proxy"] = proxy
-        except Exception:
-            pass
+        from app.services.proxy_config import playwright_context_kwargs
+        launch_kwargs.update(playwright_context_kwargs(url))
         try:
             return await pw.chromium.launch(
                 **launch_kwargs,
@@ -218,7 +213,7 @@ class RenderMixin:
         """Render ``url`` in ``browser`` and return the (webJs-processed) HTML."""
         context = None
         try:
-            headers = dict(request_headers or self._build_headers())
+            headers = self._build_headers(request_headers)
             user_agent = headers.pop("User-Agent", None)
             # Cookie is installed through the browser cookie jar below.
             cookie_header = self._merge_cookie_strings(

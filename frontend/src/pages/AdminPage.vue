@@ -25,6 +25,7 @@ const SourcesPanel = defineAsyncComponent(() => import("../components/admin/Sour
 const AddPanel = defineAsyncComponent(() => import("../components/admin/AddPanel.vue"))
 const UsersPanel = defineAsyncComponent(() => import("../components/admin/UsersPanel.vue"))
 const ApprovalsPanel = defineAsyncComponent(() => import("../components/admin/ApprovalsPanel.vue"))
+const ProxyPanel = defineAsyncComponent(() => import("../components/admin/ProxyPanel.vue"))
 const AiPanel = defineAsyncComponent(() => import("../components/admin/AiPanel.vue"))
 
 const i18n = useI18nStore()
@@ -226,39 +227,6 @@ const yueduSyncError = ref("")
 
 function splitFilterText(value: string): string[] {
   return [...new Set(value.split(/[,，、;；\n]+/).map((item) => item.trim()).filter(Boolean))]
-}
-
-// Proxy config
-const proxyEnabled = ref(false)
-const proxyHttps = ref("")
-const proxyHttp = ref("")
-const proxySaving = ref(false)
-
-async function loadProxyConfig() {
-  try {
-    const res = await api.get("/admin/proxy") as any
-    proxyEnabled.value = res.enabled
-    proxyHttps.value = res.https_proxy || ""
-    proxyHttp.value = res.http_proxy || ""
-  } catch {}
-}
-
-async function saveProxyConfig() {
-  proxySaving.value = true
-  try {
-    const res = await api.put("/admin/proxy", {
-      enabled: proxyEnabled.value,
-      https_proxy: proxyHttps.value,
-      http_proxy: proxyHttp.value,
-    }) as any
-    proxyEnabled.value = res.enabled
-    proxyHttps.value = res.https_proxy || ""
-    proxyHttp.value = res.http_proxy || ""
-  } catch (e) {
-    alert(e instanceof Error ? e.message : i18n.t('admin_proxy_save_failed'))
-  } finally {
-    proxySaving.value = false
-  }
 }
 
 const yueduPreviewing = ref(false)
@@ -756,9 +724,6 @@ watch(tab, async (panel) => {
         break
       case "approvals":
         await approvalsStore.loadApprovals()
-        break
-      case "proxy":
-        await loadProxyConfig()
         break
       case "ai":
         await Promise.all([aiStore.loadAIConfig(), aiStore.loadIndexedBooks()])
@@ -1325,30 +1290,7 @@ onUnmounted(() => {
 
       <ApprovalsPanel v-if="tab === 'approvals'" />
 
-      <section v-if="tab === 'proxy'" class="space-y-6">
-        <div class="p-5 rounded-lg border border-border dark:border-gray-700 bg-surface dark:bg-gray-900 max-w-lg">
-          <h2 class="text-sm font-semibold mb-4">{{ i18n.t('admin_proxy_title') }}</h2>
-          <p class="text-xs text-muted dark:text-gray-400 mb-3">{{ i18n.t('admin_proxy_hint') }}</p>
-          <div class="flex items-center justify-between mb-4">
-            <span class="text-sm">{{ i18n.t('admin_proxy_enable') }}</span>
-            <button @click="proxyEnabled = !proxyEnabled" :class="proxyEnabled ? 'bg-green-500' : 'bg-gray-300 dark:bg-gray-600'" class="relative w-11 h-6 rounded-full transition-colors duration-200">
-              <span :class="proxyEnabled ? 'translate-x-5' : 'translate-x-0.5'" class="absolute top-0.5 w-5 h-5 bg-white rounded-full shadow transition-transform duration-200"></span>
-            </button>
-          </div>
-          <div class="mb-3">
-            <label class="block text-xs text-muted dark:text-gray-400 mb-1">{{ i18n.t('admin_https_proxy') }}</label>
-            <input v-model="proxyHttps" placeholder="http://127.0.0.1:7890" class="w-full px-3 py-2 rounded border border-border dark:border-gray-700 text-sm bg-paper dark:bg-gray-800" />
-          </div>
-          <div class="mb-4">
-            <label class="block text-xs text-muted dark:text-gray-400 mb-1">{{ i18n.t('admin_http_proxy') }}</label>
-            <input v-model="proxyHttp" placeholder="http://127.0.0.1:7890" class="w-full px-3 py-2 rounded border border-border dark:border-gray-700 text-sm bg-paper dark:bg-gray-800" />
-          </div>
-          <button @click="saveProxyConfig" :disabled="proxySaving" class="px-4 py-2 rounded bg-accent text-white text-sm font-medium hover:opacity-90 disabled:opacity-50">
-            {{ proxySaving ? i18n.t('admin_saving') : i18n.t('admin_save') }}
-          </button>
-        </div>
-      </section>
-
+      <ProxyPanel v-if="tab === 'proxy'" />
       <AiPanel v-if="tab === 'ai'" />
         </div>
       </div>

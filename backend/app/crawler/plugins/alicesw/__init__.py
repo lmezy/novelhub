@@ -53,12 +53,14 @@ class AliceSWPlugin:
         import httpx
         from bs4 import BeautifulSoup
         from loguru import logger
+        from app.services.proxy_config import get_proxy_config
 
         login_url = f"{self.config.base_url}/login"
         try:
             async with httpx.AsyncClient(
                 timeout=30,
                 follow_redirects=True,
+                proxy=get_proxy_config().proxy_for(login_url),
                 trust_env=False,
             ) as client:
                 resp = await client.get(login_url)
@@ -69,12 +71,13 @@ class AliceSWPlugin:
                 if token:
                     form_data["_token"] = token
                 login_resp = await client.post(login_url, data=form_data)
-                cookies = login_resp.headers.get_all("set-cookie")
+                login_resp.raise_for_status()
+                cookies = login_resp.headers.get_list("set-cookie")
                 if cookies:
                     cookie_str = "; ".join(c.split(";")[0] for c in cookies)
                     if len(cookie_str) > 20:
                         self.set_cookie(cookie_str)
-                        logger.info("AliceSW auto-login successful for {}", username)
+                        logger.info("AliceSW auto-login successful")
                         return cookie_str
         except Exception as exc:
             logger.warning("AliceSW auto-login failed: {}", exc)

@@ -509,6 +509,30 @@ class ExploreMixin:
         if options is not None:
             options["url"] = request_url
         return request_url, options
+
+    async def _fetch_list_page(
+        self, url: str, options: dict[str, Any] | None, *, search: bool = False,
+    ) -> str:
+        """Pass Legado URL options through after resolving the list URL."""
+        options = options or {}
+        headers = options.get("headers") or {}
+        charset = {"charset": options["charset"]} if options.get("charset") else {}
+        post = str(options.get("method", "GET")).upper() == "POST"
+        browser = options.get("web_view") or options.get("web_js")
+        if post and (search or not browser):
+            return await self._post(url, body=options.get("body"), headers=headers, **charset)
+        # Discovery pages only use the content script when a browser was
+        # requested explicitly. Search historically also uses it by default.
+        web_js = options.get("web_js") or (self.engine.get_web_js() if search or browser else "")
+        if browser or web_js:
+            return await self._get_with_web_js(
+                url, web_js, request_headers=headers or None,
+                fallback_http=not options.get("web_view"),
+            )
+        if headers:
+            return await self._get(url, request_headers=headers, **charset)
+        return await self._get(url, **charset)
+
     async def _fetch_explore_url(
         self,
         explore_url: str,
@@ -520,24 +544,7 @@ class ExploreMixin:
             options = self._parse_url_options(explore_url)
         request_url = options["url"] if options else explore_url
         request_url = self._make_absolute(request_url, self.base_url)
-        if options and (options.get("web_view") or options.get("web_js")):
-            html = await self._get_with_web_js(
-                request_url,
-                options.get("web_js") or self.engine.get_web_js(),
-            )
-        elif options and str(options.get("method", "GET")).upper() == "POST":
-            post_kwargs = {
-                "body": options.get("body"),
-                "headers": options.get("headers") or {},
-            }
-            if options.get("charset"):
-                post_kwargs["charset"] = options["charset"]
-            html = await self._post(request_url, **post_kwargs)
-        else:
-            if options and options.get("charset"):
-                html = await self._get(request_url, charset=options["charset"])
-            else:
-                html = await self._get(request_url)
+        html = await self._fetch_list_page(request_url, options)
         if learn_page_template:
             self._remember_page_template(request_url, html)
         items = self._explore_items_from_html(html, request_url)
@@ -736,24 +743,7 @@ class ExploreMixin:
         request_url = options["url"] if options else search_url
         request_url = self._make_absolute(request_url, self.base_url)
 
-        if options and str(options.get("method", "GET")).upper() == "POST":
-            post_kwargs = {
-                "body": options.get("body"),
-                "headers": options.get("headers") or {},
-            }
-            if options.get("charset"):
-                post_kwargs["charset"] = options["charset"]
-            html = await self._post(request_url, **post_kwargs)
-        else:
-            web_js = (options or {}).get("web_js") or self.engine.get_web_js()
-            if web_js or (options or {}).get("web_view"):
-                html = await self._get_with_web_js(request_url, web_js)
-            else:
-                if options and options.get("charset"):
-                    html = await self._get(request_url, charset=options["charset"])
-                else:
-                    html = await self._get(request_url)
-
+        html = await self._fetch_list_page(request_url, options, search=True)
         items = self.engine.parse_search_results(html)
         results = self._normalize_search_items(items, request_url)
         if not results:

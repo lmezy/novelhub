@@ -1966,7 +1966,7 @@ async def test_get_falls_back_to_direct_when_proxy_unreachable():
 
     try:
         with (
-            patch("httpx.AsyncClient", FakeClient),
+            patch("app.crawler.plugins.yuedu.transport.SourceHttpClient", FakeClient),
             patch("asyncio.sleep", AsyncMock()),
             patch(
                 "app.services.proxy_config.get_proxy_config",
@@ -1997,7 +1997,6 @@ async def test_proxy_failure_warning_names_the_url(caplog):
     """
     YueduPlugin._clients.clear()
     YueduPlugin._transport_bad_until.clear()
-    YueduPlugin._transport_preferred.clear()
     plugin = YueduPlugin({
         "bookSourceUrl": "https://warn.example.com",
         "concurrentRate": "0",
@@ -2022,7 +2021,7 @@ async def test_proxy_failure_warning_names_the_url(caplog):
 
     try:
         with (
-            patch("httpx.AsyncClient", FakeClient),
+            patch("app.crawler.plugins.yuedu.transport.SourceHttpClient", FakeClient),
             patch("asyncio.sleep", AsyncMock()),
             patch(
                 "app.services.proxy_config.get_proxy_config",
@@ -2038,7 +2037,6 @@ async def test_proxy_failure_warning_names_the_url(caplog):
     finally:
         YueduPlugin._clients.clear()
         YueduPlugin._transport_bad_until.clear()
-        YueduPlugin._transport_preferred.clear()
 
     assert html == "<html>ok</html>"
     assert proxy_calls[0] == "http://127.0.0.1:27890"
@@ -2059,14 +2057,13 @@ async def test_get_still_tries_the_proxy_when_direct_is_ranked_first():
     """A direct-first ordering must not skip the proxy candidate.
 
     ``_ordered_transports`` ranks direct first while the proxy is in cooldown
-    (and after any direct success).  The loop used to raise as soon as the
+    after a failure. The loop used to raise as soon as the
     *direct* attempt failed -- guaranteed for a source that is only reachable
     through the proxy -- so one proxy hiccup became a full 60s cooldown window
     of failures in which the working proxy was never tried again.
     """
     YueduPlugin._clients.clear()
     YueduPlugin._transport_bad_until.clear()
-    YueduPlugin._transport_preferred.clear()
     proxy = "http://127.0.0.1:27890"
     plugin = YueduPlugin({
         "bookSourceUrl": "https://direct-first.example.com",
@@ -2094,7 +2091,7 @@ async def test_get_still_tries_the_proxy_when_direct_is_ranked_first():
 
     try:
         with (
-            patch("httpx.AsyncClient", FakeClient),
+            patch("app.crawler.plugins.yuedu.transport.SourceHttpClient", FakeClient),
             patch.object(YueduPlugin, "_looks_polluted", return_value=False),
             patch("asyncio.sleep", AsyncMock()),
             patch(
@@ -2110,7 +2107,6 @@ async def test_get_still_tries_the_proxy_when_direct_is_ranked_first():
     finally:
         YueduPlugin._clients.clear()
         YueduPlugin._transport_bad_until.clear()
-        YueduPlugin._transport_preferred.clear()
 
     assert html == "<html>via-proxy</html>"
     assert proxy_calls[0] is None, proxy_calls
@@ -2122,7 +2118,6 @@ async def test_get_raises_only_after_the_last_candidate_fails():
     """Every candidate gets its turn; the *last* failure is what propagates."""
     YueduPlugin._clients.clear()
     YueduPlugin._transport_bad_until.clear()
-    YueduPlugin._transport_preferred.clear()
     proxy = "http://127.0.0.1:27890"
     plugin = YueduPlugin({
         "bookSourceUrl": "https://all-dead.example.com",
@@ -2145,7 +2140,7 @@ async def test_get_raises_only_after_the_last_candidate_fails():
 
     try:
         with (
-            patch("httpx.AsyncClient", FakeClient),
+            patch("app.crawler.plugins.yuedu.transport.SourceHttpClient", FakeClient),
             patch.object(YueduPlugin, "_looks_polluted", return_value=False),
             patch("asyncio.sleep", AsyncMock()),
             patch(
@@ -2162,7 +2157,6 @@ async def test_get_raises_only_after_the_last_candidate_fails():
     finally:
         YueduPlugin._clients.clear()
         YueduPlugin._transport_bad_until.clear()
-        YueduPlugin._transport_preferred.clear()
 
     assert proxy_calls[0] is None, proxy_calls
     assert proxy_calls[-1] == proxy, proxy_calls
@@ -2185,7 +2179,6 @@ async def test_get_resets_pooled_client_after_transport_error_and_succeeds(
     """
     YueduPlugin._clients.clear()
     YueduPlugin._transport_bad_until.clear()
-    YueduPlugin._transport_preferred.clear()
     plugin = YueduPlugin({
         "bookSourceUrl": "https://stale-proxy.example.com",
         "concurrentRate": "0",
@@ -2216,7 +2209,7 @@ async def test_get_resets_pooled_client_after_transport_error_and_succeeds(
         async def aclose(self):
             return None
 
-    async def fake_reset(proxy):
+    async def fake_reset(proxy, failed):
         reset_calls.append(proxy)
 
     try:
@@ -2241,16 +2234,14 @@ async def test_get_resets_pooled_client_after_transport_error_and_succeeds(
     finally:
         YueduPlugin._clients.clear()
         YueduPlugin._transport_bad_until.clear()
-        YueduPlugin._transport_preferred.clear()
 
     assert html == "<html>ok</html>"
     assert calls["n"] == 2
     assert reset_calls == ["http://127.0.0.1:27890"]
 
 
-def test_ordered_transports_prefers_last_success_and_demotes_failures():
+def test_ordered_transports_prefers_configured_proxy_and_demotes_failures():
     YueduPlugin._transport_bad_until.clear()
-    YueduPlugin._transport_preferred.clear()
     plugin = YueduPlugin({"bookSourceUrl": "https://order.example.com"})
     proxy = "http://127.0.0.1:27890"
 
@@ -2258,7 +2249,7 @@ def test_ordered_transports_prefers_last_success_and_demotes_failures():
         assert plugin._ordered_transports(proxy)[0] == proxy
 
         plugin._mark_transport_success(None)
-        assert plugin._ordered_transports(proxy)[0] is None
+        assert plugin._ordered_transports(proxy)[0] == proxy
 
         plugin._mark_transport_success(proxy)
         assert plugin._ordered_transports(proxy)[0] == proxy
@@ -2270,7 +2261,6 @@ def test_ordered_transports_prefers_last_success_and_demotes_failures():
         assert proxy in plugin._ordered_transports(proxy)
     finally:
         YueduPlugin._transport_bad_until.clear()
-        YueduPlugin._transport_preferred.clear()
 
 
 @pytest.mark.asyncio
@@ -4660,7 +4650,6 @@ async def test_get_does_not_fall_back_to_direct_on_definitive_404():
     """A 404 from the proxy is final; retrying direct only wasted 26s."""
     YueduPlugin._clients.clear()
     YueduPlugin._transport_bad_until.clear()
-    YueduPlugin._transport_preferred.clear()
     plugin = YueduPlugin({
         "bookSourceUrl": "https://example.com",
         "concurrentRate": "0",
@@ -4686,7 +4675,7 @@ async def test_get_does_not_fall_back_to_direct_on_definitive_404():
 
     try:
         with (
-            patch("httpx.AsyncClient", FakeClient),
+            patch("app.crawler.plugins.yuedu.transport.SourceHttpClient", FakeClient),
             patch("asyncio.sleep", AsyncMock()),
             patch(
                 "app.services.proxy_config.get_proxy_config",
@@ -4702,7 +4691,6 @@ async def test_get_does_not_fall_back_to_direct_on_definitive_404():
     finally:
         YueduPlugin._clients.clear()
         YueduPlugin._transport_bad_until.clear()
-        YueduPlugin._transport_preferred.clear()
 
     assert seen_proxies == ["http://127.0.0.1:27890"]
 

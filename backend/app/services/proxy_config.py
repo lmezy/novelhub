@@ -1,15 +1,17 @@
-"""Hot-swappable proxy configuration for Playwright manual login.
+"""Shared proxy settings for source imports, HTTP, browsers and JS requests."""
 
-Stored in-memory; survives as long as the process runs.
-Can be read/written via the admin API without restart.
-Also reads HTTPS_PROXY env var as initial default.
-"""
-
-import os
 import json
+import os
+import tempfile
 import threading
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
+from functools import lru_cache
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+
+class ProxyConfigError(RuntimeError):
+    """A saved config could not be used. Do not silently switch to direct."""
 
 
 @dataclass
@@ -17,6 +19,41 @@ class ProxyConfig:
     enabled: bool = False
     https_proxy: str = ""
     http_proxy: str = ""
+    allow_direct_fallback: bool = True
+
+    def proxy_for(self, url: str) -> str | None:
+        """One mixed port can serve both protocols. Use the target scheme for two."""
+        if not self.enabled:
+            return None
+        if url.lower().startswith("http://"):
+            server = self.http_proxy or self.https_proxy
+        else:
+            server = self.https_proxy or self.http_proxy
+        if not server:
+            raise ProxyConfigError("启用代理时请填写至少一个代理地址。")
+        return server
+
+    def validated(self) -> "ProxyConfig":
+        cfg = replace(self, http_proxy=self.http_proxy.strip(), https_proxy=self.https_proxy.strip())
+        if not cfg.enabled:
+            return cfg
+        if not (cfg.http_proxy or cfg.https_proxy):
+            raise ProxyConfigError("启用代理时请填写至少一个代理地址。")
+        for address in (cfg.https_proxy, cfg.http_proxy):
+            if not address:
+                continue
+            try:
+                parsed = urlsplit(address)
+                if (
+                    parsed.scheme not in {"http", "https"} or not parsed.hostname
+                    or parsed.port == 0 or parsed.netloc.endswith(":")
+                    or parsed.path not in {"", "/"} or parsed.query or parsed.fragment
+                    or any(c.isspace() or not c.isprintable() for c in address)
+                ):
+                    raise ValueError
+            except ValueError:
+                raise ProxyConfigError("代理地址格式错误，请填写 HTTP 或 HTTPS 代理地址。") from None
+        return cfg
 
 
 _lock = threading.Lock()
@@ -57,75 +94,74 @@ def _legacy_config_path() -> Path:
     return Path(settings.STORAGE_PATH).parent / "proxy_config.json"
 
 
-def _read_file_config() -> ProxyConfig | None:
-    for path in (_config_path(), _legacy_config_path()):
-        config = _read_config_file(path)
-        if config is not None:
-            return config
-    return None
-
-
-def _read_config_file(path: Path) -> ProxyConfig | None:
+@lru_cache(maxsize=2)
+def _read_config_file(path: Path, _signature: tuple[int, int, int]) -> ProxyConfig:
+    """Check for atomic replacements on every call, parse only once per version."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    try:
+        if not isinstance(data, dict) or not isinstance(data.get("enabled"), bool):
+            raise ValueError
+        if not isinstance(data.get("allow_direct_fallback", True), bool):
+            raise ValueError
         return ProxyConfig(
-            enabled=bool(data.get("enabled", False)),
-            https_proxy=str(data.get("https_proxy", "") or ""),
-            http_proxy=str(data.get("http_proxy", "") or ""),
-        )
-    except Exception:
-        return None
+            enabled=data["enabled"],
+            https_proxy=data.get("https_proxy") or "",
+            http_proxy=data.get("http_proxy") or "",
+            allow_direct_fallback=data.get("allow_direct_fallback", True),
+        ).validated()
+    except (ValueError, AttributeError):
+        raise ProxyConfigError("代理配置文件格式错误，请检查 proxy_config.json。") from None
 
 
 def get_proxy_config() -> ProxyConfig:
     with _lock:
-        file_cfg = _read_file_config()
-        if file_cfg is not None:
-            return file_cfg
-        return ProxyConfig(
-            enabled=_config.enabled,
-            https_proxy=_config.https_proxy,
-            http_proxy=_config.http_proxy,
-        )
-
-
-def set_proxy_config(cfg: ProxyConfig) -> None:
-    with _lock:
-        _config.enabled = cfg.enabled
-        _config.https_proxy = cfg.https_proxy
-        _config.http_proxy = cfg.http_proxy
         try:
-            path = _config_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(
-                json.dumps({
-                    "enabled": cfg.enabled,
-                    "https_proxy": cfg.https_proxy,
-                    "http_proxy": cfg.http_proxy,
-                }, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            os.replace(tmp, path)
-        except Exception:
-            pass
+            for path in (_config_path(), _legacy_config_path()):
+                try:
+                    stat = path.stat()
+                except FileNotFoundError:
+                    continue
+                return replace(_read_config_file(path, (stat.st_ino, stat.st_mtime_ns, stat.st_size)))
+        except OSError as exc:
+            raise ProxyConfigError("无法读取代理配置，请检查共享书库目录的挂载和读取权限。") from exc
+        return replace(_config)
 
 
-def get_playwright_proxy() -> dict | None:
+def set_proxy_config(cfg: ProxyConfig) -> ProxyConfig:
+    cfg = cfg.validated()
+    with _lock:
+        path = _config_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # API workers may write concurrently. Never share a staging file or
+        # report a change before it is visible to the crawler.
+        tmp = tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=".proxy-", suffix=".tmp", mode="w", encoding="utf-8", delete=False,
+        )
+        try:
+            with tmp:
+                json.dump(asdict(cfg), tmp, ensure_ascii=False)
+            os.replace(tmp.name, path)
+            _read_config_file.cache_clear()
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+    return cfg
+
+
+def get_playwright_proxy(url: str = "") -> dict | None:
     """Return Playwright proxy dict or None if disabled."""
-    cfg = get_proxy_config()
-    if not cfg.enabled:
-        return None
-    server = cfg.https_proxy or cfg.http_proxy
+    server = get_proxy_config().proxy_for(url)
     if not server:
         return None
-    return {"server": server}
+    parsed = urlsplit(server)
+    proxy = {"server": server}
+    if parsed.username is not None:
+        proxy["server"] = parsed.scheme + "://" + parsed.netloc.rsplit("@", 1)[-1]
+        proxy["username"] = unquote(parsed.username)
+        proxy["password"] = unquote(parsed.password or "")
+    return proxy
 
 
-def playwright_context_kwargs() -> dict:
+def playwright_context_kwargs(url: str = "") -> dict:
     """Context kwargs that keep a Playwright context on the configured proxy.
 
     ``browser.new_context(**playwright_context_kwargs())`` makes the browser's
@@ -134,5 +170,5 @@ def playwright_context_kwargs() -> dict:
     the egress IP, so a direct context invalidates the session the proxied
     path obtained.
     """
-    proxy = get_playwright_proxy()
+    proxy = get_playwright_proxy(url)
     return {"proxy": proxy} if proxy else {}

@@ -13,7 +13,7 @@ import json
 import logging
 import re
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urlencode, urljoin
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +123,6 @@ class YueduLoginParser:
         candidates = [login_url]
         if self.base_url and login_url == self.base_url:
             # Also try common login paths in parallel with the base URL
-            from urllib.parse import urljoin
             for path in [
                 "/login", "/login.html", "/login.php",
                 "/user/login", "/member/login", "/signin",
@@ -151,7 +150,7 @@ class YueduLoginParser:
                 context = await browser.new_context(
                     viewport={"width": 1280, "height": 720},
                     locale="zh-CN",
-                    **playwright_context_kwargs(),
+                    **playwright_context_kwargs(login_url),
                 )
                 page = await context.new_page()
 
@@ -205,8 +204,6 @@ class YueduLoginParser:
         If loginUrl is empty/missing, defaults to common login paths
         on the source's base URL (matching Legado's WebView behavior).
         """
-        from urllib.parse import urljoin
-
         raw = (self.login_url_js or "").strip()
 
         # If loginUrl is set, try to resolve it
@@ -576,35 +573,28 @@ class YueduLoginParser:
         token_path = login_info.get("token_path")
         cookie_pattern = login_info.get("cookie_pattern", "token={token}")
 
-        # Build request body
-        body: str | None = None
-        if body_template and isinstance(body_template, dict) and not body_template.get("_form"):
-            body = json.dumps(body_template)
-            body = body.replace('"username"', f'"{username}"') if '"username"' in body else body
-            body = body.replace('"password"', f'"{password}"') if '"password"' in body else body
-            # Try to match actual field names
-            for key in list(body_template.keys()):
-                if "user" in key.lower():
-                    body = body.replace(f'"{body_template[key]}"', f'"{username}"')
-                if "pass" in key.lower() or "pwd" in key.lower():
-                    body = body.replace(f'"{body_template[key]}"', f'"{password}"')
-        elif body_template and body_template.get("_form"):
-            # Form-encoded
-            body = f"username={username}&password={password}"
+        # Substitute values before encoding. Replacing strings in serialized
+        # JSON also changed the field names and broke quoting in credentials.
+        fields = {"username": username, "password": password}
+        if body_template and not body_template.get("_form"):
+            fields = dict(body_template)
+            for key, value in fields.items():
+                if "user" in key.lower() or value == "username":
+                    fields[key] = username
+                elif "pass" in key.lower() or "pwd" in key.lower() or value == "password":
+                    fields[key] = password
+        content_type = headers.get("Content-Type", "").lower()
+        if (body_template or {}).get("_form") or "application/x-www-form-urlencoded" in content_type:
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            body = urlencode(fields)
+        else:
+            headers.setdefault("Content-Type", "application/json")
+            body = json.dumps(fields)
 
-        # If body_template didn't have username/password fields, inject them
-        if body is None:
-            body = json.dumps({"username": username, "password": password})
-            headers["Content-Type"] = "application/json"
-
-        logger.info(f"Yuedu auto-login: {method} {url}")
-
+        logger.info("Yuedu auto-login: %s", method)
         from app.services.proxy_config import get_proxy_config
 
-        proxy_url = None
-        cfg = get_proxy_config()
-        if cfg.enabled:
-            proxy_url = cfg.https_proxy or cfg.http_proxy
+        proxy_url = get_proxy_config().proxy_for(url)
 
         try:
             async with httpx.AsyncClient(
@@ -622,18 +612,10 @@ class YueduLoginParser:
                 else:
                     resp = await client.get(url)
 
-                # Try to extract token/cookie from response
+                if resp.status_code >= 400:
+                    logger.warning("Yuedu auto-login failed (HTTP %s)", resp.status_code)
+                    return None
                 cookie = self._extract_cookie_from_response(resp, token_path, cookie_pattern)
-
-                if not cookie:
-                    # Fallback: collect Set-Cookie headers
-                    set_cookies = resp.headers.get_all("set-cookie")
-                    if set_cookies:
-                        cookie_parts = []
-                        for sc in set_cookies:
-                            part = sc.split(";")[0].strip()
-                            cookie_parts.append(part)
-                        cookie = "; ".join(cookie_parts)
 
                 if cookie:
                     logger.info(f"Yuedu auto-login succeeded for {self.config.get('bookSourceName', 'unknown')}")
@@ -643,7 +625,7 @@ class YueduLoginParser:
                 return None
 
         except Exception as e:
-            logger.error(f"Yuedu auto-login HTTP failed: {e}")
+            logger.error("Yuedu auto-login HTTP failed (%s)", type(e).__name__)
             return None
 
     def _extract_cookie_from_response(self, resp, token_path: str | None, cookie_pattern: str) -> str | None:
@@ -678,14 +660,14 @@ class YueduLoginParser:
                         token = data["data"][key]
                         break
 
-            if token:
+            if isinstance(token, str) and token:
                 return cookie_pattern.replace("{token}", token)
 
-        except (json.JSONDecodeError, ValueError, AttributeError):
+        except (ValueError, AttributeError, TypeError):
             pass
 
         # Try Set-Cookie headers
-        set_cookies = resp.headers.get_all("set-cookie")
+        set_cookies = resp.headers.get_list("set-cookie")
         if set_cookies:
             parts = []
             for sc in set_cookies:

@@ -99,23 +99,20 @@ class ChapterMixin:
         # stores page-scoped variables (baseUrl/bookUrl), so sharing it here
         # lets one in-flight request overwrite another chapter's context.
         # Use a private engine for the complete parse of this chapter.
-        chapter_engine = YueduRuleEngine(self.config)
+        chapter_engine = self.engine.for_chapter()
         # A ``chapter.url`` may carry a Legado ``,{...}`` URL-option suffix
         # (wn09 appends ``,{"webView":true}`` to every album URL): strip it
         # for identity/page-context purposes, exactly like ``fetch_book``
         # does, and let ``_get`` dispatch on the webView flag.
-        fetch_url = chapter.url
-        _, chapter_options = self._split_options_suffix(str(chapter.url or ""))
+        fetch_url, chapter_options = self._split_options_suffix(chapter.url)
         chapter_web_view = bool((chapter_options or {}).get("web_view"))
-        if chapter_web_view:
-            fetch_url = str(fetch_url).split(",{", 1)[0].strip()
         chapter_engine.set_page_url(fetch_url)
         web_js = chapter_engine.get_web_js()
         if web_js:
-            html = await self._get_with_web_js(fetch_url, web_js,
+            html = await self._get_with_web_js(chapter.url, web_js,
                                                fallback_http=not chapter_web_view)
         else:
-            html = await self._get(fetch_url)
+            html = await self._get(chapter.url)
         if self._looks_like_removed_page(html):
             raise RuntimeError(
                 "章节在源站已被删除或禁用（站点提示：小说被禁用或已删除）: "
@@ -131,7 +128,7 @@ class ChapterMixin:
             await progress_cb(page_fetches_completed)
         chapter_engine.set_chapter_context({
             "title": str(getattr(chapter, "title", "") or ""),
-            "url": chapter.url,
+            "url": fetch_url,
             "tag": str(getattr(chapter, "tags", "") or ""),
         })
         content = self._extract_chapter_page(chapter_engine, html, fetch_url)
@@ -238,6 +235,7 @@ class ChapterMixin:
                 await asyncio.gather(*fetches, return_exceptions=True)
                 raise
             for next_url, next_html in zip(batch, htmls):
+                next_url, _ = self._split_options_suffix(next_url)
                 if self._looks_like_upstream_error(next_html):
                     raise RuntimeError(f"Upstream server returned a transient 5xx error page: {next_url}")
                 if self._looks_like_removed_page(next_html):
@@ -371,7 +369,7 @@ class ChapterMixin:
             return content
         try:
             previous_html = await fetch_page(previous_url)
-            engine = YueduRuleEngine(self.config)
+            engine = self.engine.for_chapter()
             engine.set_page_url(previous_page_url)
             previous_content = self._extract_chapter_page(engine, previous_html, previous_page_url)
             if "<" in previous_content or ">" in previous_content:

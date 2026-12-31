@@ -38,10 +38,10 @@ async def _fetch_response(
     headers: dict[str, str] | None = None,
 ) -> httpx.Response:
     cfg = get_proxy_config()
-    proxy_url = (cfg.https_proxy or cfg.http_proxy) if cfg.enabled else None
-    proxies: list[str | None] = [None]
-    if proxy_url:
-        proxies.insert(0, proxy_url)
+    proxy_url = cfg.proxy_for(url)
+    proxies = [proxy_url]
+    if proxy_url and cfg.allow_direct_fallback:
+        proxies.append(None)
 
     last_error: httpx.HTTPError | None = None
     for proxy in proxies:
@@ -59,12 +59,11 @@ async def _fetch_response(
                 return resp
         except httpx.RequestError as exc:
             last_error = exc
-            if proxy is None:
+            if proxy is None or not cfg.allow_direct_fallback:
                 raise
             logger.warning(
-                "Configured proxy {} unreachable ({}); retrying direct",
-                proxy_url,
-                exc,
+                "Source import via proxy failed ({}), retrying direct",
+                type(exc).__name__,
             )
 
     if last_error is not None:

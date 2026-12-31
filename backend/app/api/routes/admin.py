@@ -1,4 +1,4 @@
-from dataclasses import replace
+from dataclasses import asdict, replace
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -31,7 +31,7 @@ from app.services.ai_config import (
     get_ai_config,
     set_ai_config,
 )
-from app.services.proxy_config import get_proxy_config, ProxyConfig, set_proxy_config
+from app.services.proxy_config import get_proxy_config, ProxyConfig, ProxyConfigError, set_proxy_config
 from app.services.security import hash_password
 from app.services.settings import (
     get_auto_sync_settings,
@@ -265,16 +265,15 @@ class ProxyConfigRequest(BaseModel):
     enabled: bool = False
     https_proxy: str = ""
     http_proxy: str = ""
+    allow_direct_fallback: bool = True
 
 
 @router.get("/proxy")
 async def admin_get_proxy(current_user: User = Depends(require_admin)):
-    cfg = get_proxy_config()
-    return ProxyConfigRequest(
-        enabled=cfg.enabled,
-        https_proxy=cfg.https_proxy or "",
-        http_proxy=cfg.http_proxy or "",
-    )
+    try:
+        return ProxyConfigRequest(**asdict(get_proxy_config()))
+    except ProxyConfigError as exc:
+        raise HTTPException(503, str(exc)) from exc
 
 
 @router.put("/proxy")
@@ -282,13 +281,13 @@ async def admin_update_proxy(
     payload: ProxyConfigRequest,
     current_user: User = Depends(require_admin),
 ):
-    cfg = ProxyConfig(
-        enabled=payload.enabled,
-        https_proxy=payload.https_proxy,
-        http_proxy=payload.http_proxy,
-    )
-    set_proxy_config(cfg)
-    return payload
+    try:
+        cfg = set_proxy_config(ProxyConfig(**payload.model_dump()))
+    except ProxyConfigError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(503, "无法保存代理配置，请检查共享书库目录的写入权限和剩余空间。") from exc
+    return ProxyConfigRequest(**asdict(cfg))
 
 
 # ---------------------------------------------------------------------------

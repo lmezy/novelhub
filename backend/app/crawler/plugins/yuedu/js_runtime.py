@@ -37,6 +37,19 @@ except Exception:
     _JSOUP_SHIM = ""
 
 
+# Both the persistent rule engine and the login subprocess call curl. An
+# explicit empty proxy overrides ambient HTTP_PROXY/ALL_PROXY when disabled.
+_CURL_OPTIONS = """
+function __nhCurlOptions(url, skipVerify) {
+  const proxies = globalThis.__nhProxies;
+  const proxy = /^http:/i.test(String(url)) ? proxies.http : proxies.https;
+  const args = ['-q', '--proxy', proxy, '--noproxy', '', '--proto', '=http,https'];
+  if (proxy || skipVerify) args.push('-k');
+  return args;
+}
+"""
+
+
 def json_safe(value: Any) -> Any:
     """Return a JSON-serializable stand-in for a rule input value.
 
@@ -197,23 +210,14 @@ class JsRuntime:
         """Async alias of start_sync() for await-based callers."""
         return await asyncio.to_thread(self.start_sync)
 
-    def _subprocess_env(self) -> dict:
-        """Build the Node subprocess env, forwarding the configured proxy.
+    @staticmethod
+    def _proxy_prelude() -> str:
+        """Refresh the running shim without losing the source's JS state."""
+        from app.services.proxy_config import get_proxy_config
 
-        The jsoup shim (Reload / java.get / java.ajax) performs its own
-        synchronous curl requests; pointing them at the same proxy keeps
-        behavior consistent with the Python httpx client."""
-        env = dict(os.environ)
-        try:
-            from app.services.proxy_config import get_proxy_config
-            cfg = get_proxy_config()
-            if cfg.enabled:
-                proxy = cfg.https_proxy or cfg.http_proxy
-                if proxy:
-                    env["DSH_HTTP_PROXY"] = proxy
-        except Exception:
-            pass
-        return env
+        cfg = get_proxy_config()
+        proxies = {"http": cfg.proxy_for("http://") or "", "https": cfg.proxy_for("https://") or ""}
+        return "globalThis.__nhProxies=" + json.dumps(proxies) + ";\n"
 
     async def _start_impl(self) -> bool:
         try:
@@ -221,7 +225,7 @@ class JsRuntime:
             # and writes results to stdout.
             # The shim plus eval loop is too large for a Windows
             # command line (WinError 206), so persist it to a temp file.
-            bootstrap_code = _JSOUP_SHIM + (
+            bootstrap_code = _CURL_OPTIONS + _JSOUP_SHIM + (
                 'var _buf="";'
                 'var _endMarker="\\n__CODEX_EVAL_END__\\n";'
                 # The rule-variable store travels back with every answer, so the
@@ -264,7 +268,6 @@ class JsRuntime:
                 "node",
                 "--no-warnings",
                 str(self._bootstrap_path),
-                env=self._subprocess_env(),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -337,6 +340,7 @@ class JsRuntime:
         """Send one command while holding the session lock."""
         try:
             async with asyncio.timeout(_EVAL_TIMEOUT_SECONDS):
+                snippet = self._proxy_prelude() + snippet
                 self._proc.stdin.write((snippet + "\n__CODEX_EVAL_END__\n").encode("utf-8"))
                 await self._proc.stdin.drain()
                 return await self._read_result(raise_errors=raise_errors)
@@ -398,6 +402,8 @@ class JsRuntime:
                         "if(globalThis.__nhSetSourceConfig){globalThis.__nhSetSourceConfig(" + 
                         ctx_json + ");}"
                     )
+                else:
+                    context_js = "__nhSetVars({});__nhSetSourceConfig({});"
                 src_json = json.dumps(user_code, ensure_ascii=False)
                 content_json = (
                     json.dumps(content if isinstance(content, str) else str(content),
@@ -525,6 +531,7 @@ class JsRuntime:
                 b64_input = base64.b64encode(raw_bytes).decode("ascii")
                 user_code = js_code.strip()
                 snippet = (
+                    "__nhSetVars({});__nhSetSourceConfig({});"
                     "(function(){"
                     "var inputBytes=Buffer.from('" + b64_input + "','base64');"
                     "var result;"
@@ -615,44 +622,34 @@ class JsRuntime:
     ) -> str | None:
         """Execute a YueDu loginUrl JS with java.* API stubs.
 
-        Writes a Node.js script to a temp file (avoiding shell escaping
-        issues) that provides synchronous java.post/get/ajax stubs using
-        curl, executes the login JS, and returns cookie strings.
+        Pass the program via stdin so credentials are never written to a file.
         """
-        import tempfile
-        import os as _os
-
-        # Build the Node.js script
-        script = self._build_login_script(js_code, login_info, password, base_url)
-
-        # Write to temp file
-        tmp_path = None
         try:
-            fd, tmp_path = tempfile.mkstemp(suffix=".js", prefix="yuedu_login_")
-            _os.write(fd, script.encode("utf-8"))
-            _os.close(fd)
-
+            script = self._proxy_prelude() + self._build_login_script(
+                js_code, login_info, password, base_url,
+            )
             proc = await asyncio.create_subprocess_exec(
-                "node",
-                "--no-warnings",
-                tmp_path,
+                "node", "--no-warnings", "-",
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
                 limit=16 * 1024 * 1024,
             )
             try:
-                stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(), timeout=60
+                stdout, _ = await asyncio.wait_for(
+                    proc.communicate(script.encode("utf-8")), timeout=60
                 )
-            except asyncio.TimeoutError:
-                proc.kill()
+            except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+                if proc.returncode is None:
+                    proc.kill()
                 await proc.wait()
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
                 logger.warning("Login JS execution timed out")
                 return None
 
             if proc.returncode != 0:
-                err_msg = stderr.decode("utf-8", errors="replace")[:500]
-                logger.warning(f"Login JS execution failed: {err_msg}")
+                logger.warning("Login JS execution failed (exit %s)", proc.returncode)
                 return None
 
             output = stdout.decode("utf-8", errors="replace")
@@ -687,12 +684,6 @@ class JsRuntime:
         except Exception as e:
             logger.warning(f"Login JS execution error: {e}")
             return None
-        finally:
-            if tmp_path and _os.path.exists(tmp_path):
-                try:
-                    _os.unlink(tmp_path)
-                except OSError:
-                    pass
 
     @staticmethod
     def _build_login_script(
@@ -716,7 +707,8 @@ class JsRuntime:
         safe_js = json.dumps(js_code)
 
         return f"""// YueDu login script (faithful to Legado BaseSource.login())
-const {{ execSync }} = require('child_process');
+{_CURL_OPTIONS}
+const {{ execFileSync }} = require('child_process');
 const baseUrl = {safe_base_url};
 
 // ------- Cache (java.put / java.get / java.getLoginInfo) -------
@@ -730,26 +722,17 @@ let _cookies = [];
 // ------- HTTP helper -------
 function _httpSync(url, method, body, extraHeaders) {{
     try {{
-        let headers = Object.assign({{}}, extraHeaders || {{}});
-        let headerArgs = '';
-        for (let key in headers) {{
-            let val = headers[key].replace(/'/g, "'\\\\''");
-            headerArgs += " -H '" + key + ": " + val + "'";
+        const args = __nhCurlOptions(url);
+        args.push('-s', '-L', '--max-time', '30', '-X', String(method));
+        const headers = typeof extraHeaders === 'string' ? JSON.parse(extraHeaders) : extraHeaders;
+        for (const [key, value] of Object.entries(headers || {{}})) {{
+            args.push('-H', key + ': ' + String(value));
         }}
-        let bodyArg = '';
-        if (body) {{
-            let escapedBody = body.replace(/'/g, "'\\\\''");
-            bodyArg = " -d '" + escapedBody + "'";
-        }}
-        // curl does not read the DSH_HTTP_PROXY name and the container exports
-        // no HTTPS_PROXY, so hand the configured proxy to curl explicitly --
-        // the same way the jsoup shim's __nhCurlRaw does.  -k matches the
-        // proxy's local-CA TLS interception.
-        let proxy = (typeof process !== 'undefined' && process.env && process.env.DSH_HTTP_PROXY) || '';
-        let proxyArg = proxy ? ("-x '" + String(proxy).replace(/'/g, "'\\\\''") + "' -k") : "";
-        let cmd = 'curl -s -S -L --max-time 30 ' + proxyArg + ' -X ' + method + headerArgs + bodyArg + ' "' + url + '"';
-        let output = execSync(cmd, {{ maxBuffer: 10 * 1024 * 1024, timeout: 35000 }});
-        return output.toString('utf-8');
+        if (body != null) args.push('--data-raw', String(body));
+        args.push('--', String(url));
+        return execFileSync('curl', args, {{
+            encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024, timeout: 35000,
+        }});
     }} catch(e) {{
         return null;
     }}
@@ -760,10 +743,8 @@ var java = {{
     post: function(url, body, headers) {{
         return _httpSync(url, 'POST', typeof body === 'string' ? body : JSON.stringify(body), headers);
     }},
-    get: function(url) {{
-        return _httpSync(url, 'GET', null, null);
-    }},
     ajax: function(options) {{
+        if (typeof options === 'string') return _httpSync(options, 'GET', null, null);
         return _httpSync(options.url, options.method || 'GET', options.body || null, options.headers);
     }},
     setCookie: function(c) {{
@@ -796,7 +777,10 @@ var java = {{
         _cache[key] = String(value);
         return value;
     }},
-    get: function(key) {{
+    get: function(key, headers) {{
+        if (arguments.length >= 2 || /^https?:/i.test(String(key))) {{
+            return _httpSync(key, 'GET', null, headers);
+        }}
         return _cache[key] || "";
     }}
 }};
@@ -834,8 +818,7 @@ if (typeof login === 'function') {{
 // ------- Output -------
 var output = {{
     cookies: _cookies,
-    cookieString: _cookies.join('; '),
-    cache: _cache
+    cookieString: _cookies.join('; ')
 }};
 
 console.log('__CODEX_RESULT_START__');

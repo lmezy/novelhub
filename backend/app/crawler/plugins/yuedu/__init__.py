@@ -106,11 +106,8 @@ class YueduPlugin(UrlsMixin, ParsingMixin, ExploreMixin, BookMixin, ChapterMixin
     # Clients replaced by ``_reset_http_client``.  They are closed by a
     # background task after the in-flight requests holding them finished.
     _retired_clients: list[tuple[asyncio.Task, asyncio.AbstractEventLoop]] = []
-    # Transport health, keyed by "<source base url>::proxy|direct".  A proxy
-    # (or a direct connection) that just hung or refused is remembered so the
-    # next request does not pay for the dead path first.
-    _transport_bad_until: dict[str, float] = {}
-    _transport_preferred: dict[str, str] = {}
+    # A failed endpoint must not demote a new proxy on the same source.
+    _transport_bad_until: dict[tuple[str, str | None], float] = {}
     # ``{image url: expiry}`` for images a CDN answered 404/410 on.  Manga
     # pages reference placeholders (321cdn's ``/img/88.webp``) that never
     # exist; the response is permanent, so remembering it stops every chapter

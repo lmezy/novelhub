@@ -1,7 +1,7 @@
 """HTTP transport for the YueDu (Legado) plugin.
 
 Split out of the ``YueduPlugin`` god class.  This module owns the whole
-request path: the per-(base_url, proxy) client pool and the retirement
+request path: the per-proxy client pool and the retirement
 dance that keeps a proxy restart from killing in-flight requests that
 share a client, transport health ordering, request rate limiting, the
 source ``header`` rule, DoH fallback, and the retrying ``_get``/``_post``.
@@ -14,6 +14,8 @@ It is a mixin: it only ever touches shared state through ``self`` /
 from app.crawler.plugins.yuedu.common import logger
 from app.crawler.plugins.yuedu.errors import is_transient_transport_error
 from app.core.transient import UpstreamBackoff, UpstreamStatusError
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -26,6 +28,29 @@ import os
 import random
 import re
 import time
+
+
+class SourceHttpClient(httpx.AsyncClient):
+    """Share TCP connections, but limit httpx cookies to one redirect chain.
+
+    Each source instance manages its own persistent cookies. A client-wide
+    jar would also send Set-Cookie values to other readers on the same site.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._redirect_cookies: ContextVar[httpx.Cookies] = ContextVar("redirect_cookies")
+
+    @property
+    def cookies(self) -> httpx.Cookies:
+        return self._redirect_cookies.get(super().cookies)
+
+    async def send(self, request: httpx.Request, **kwargs) -> httpx.Response:
+        token = self._redirect_cookies.set(httpx.Cookies())
+        try:
+            return await super().send(request, **kwargs)
+        finally:
+            self._redirect_cookies.reset(token)
 
 
 class TransportMixin:
@@ -57,9 +82,9 @@ class TransportMixin:
     async def _get_http_client(self, proxy: str | None) -> httpx.AsyncClient:
         """Reuse one AsyncClient per proxy so TLS/connections are pooled."""
         async with self._client_lock:
-            client = self.__class__._clients.get(proxy)
+            client = self._clients.pop(proxy, None)
             if client is None:
-                client = httpx.AsyncClient(
+                client = SourceHttpClient(
                     timeout=self._http_timeout(),
                     follow_redirects=True,
                     proxy=proxy,
@@ -75,9 +100,17 @@ class TransportMixin:
                     # browsers accept it interactively but httpx cannot.
                     verify=False,
                 )
-                self.__class__._clients[proxy] = client
+            self._clients[proxy] = client
+            # Direct, HTTP and HTTPS fit in three pools. A history of edits
+            # to the admin setting should not keep old pools alive forever.
+            while len(self._clients) > 3:
+                oldest = self._clients.pop(next(iter(self._clients)))
+                self._retire_http_client(oldest)
             return client
-    async def _reset_http_client(self, proxy: str | None) -> None:
+
+    async def _reset_http_client(
+        self, proxy: str | None, failed: httpx.AsyncClient | None = None,
+    ) -> None:
         """Retire the pooled client for ``proxy`` so the retry reconnects.
 
         httpx happily reuses a pooled socket that the peer already dropped
@@ -95,6 +128,9 @@ class TransportMixin:
         longer than the 25s read timeout).
         """
         async with self._client_lock:
+            # Other requests may already have replaced this broken pool.
+            if failed is not None and self._clients.get(proxy) is not failed:
+                return
             client = self.__class__._clients.pop(proxy, None)
         if client is not None:
             self.__class__._retire_http_client(client)
@@ -153,54 +189,73 @@ class TransportMixin:
             return max(1, int(os.getenv("YUEDU_HTTP_MAX_RETIRED_CLIENTS", "4") or 4))
         except (TypeError, ValueError):
             return 4
-    def _transport_key(self, proxy: str | None) -> str:
-        return f"{self.base_url or 'default'}::{'proxy' if proxy else 'direct'}"
+    def _transport_key(self, proxy: str | None) -> tuple[str, str | None]:
+        return self.base_url, proxy
+
     @staticmethod
     def _transport_label(proxy: str | None) -> str:
-        """Name the transport that failed, for the fallback warning."""
-        return f"Configured proxy {proxy}" if proxy else "Direct connection"
+        return "Configured proxy" if proxy else "Direct connection"
+
     @staticmethod
     def _retry_transport_label(proxy: str | None) -> str:
-        """Name the transport about to be tried, for the fallback warning."""
-        return f"proxy {proxy}" if proxy else "direct"
+        return "proxy" if proxy else "direct"
+
     def _transport_in_cooldown(self, proxy: str | None) -> bool:
-        until = self.__class__._transport_bad_until.get(
-            self._transport_key(proxy),
-            0.0,
-        )
-        return time.monotonic() < until
+        key = self._transport_key(proxy)
+        if time.monotonic() < self._transport_bad_until.get(key, 0.0):
+            return True
+        self._transport_bad_until.pop(key, None)
+        return False
+
     def _mark_transport_failure(self, proxy: str | None) -> None:
         cooldown = self._env_float("YUEDU_TRANSPORT_COOLDOWN_SECONDS", 60.0)
-        self.__class__._transport_bad_until[self._transport_key(proxy)] = (
-            time.monotonic() + cooldown
-        )
+        self._transport_bad_until[self._transport_key(proxy)] = time.monotonic() + cooldown
+
     def _mark_transport_success(self, proxy: str | None) -> None:
-        key = self._transport_key(proxy)
-        self.__class__._transport_bad_until.pop(key, None)
-        self.__class__._transport_preferred[self.base_url or "default"] = key
+        self._transport_bad_until.pop(self._transport_key(proxy), None)
+
     def _ordered_transports(self, proxy_url: str | None) -> list[str | None]:
-        """Order the proxy/direct attempts, best candidate first.
+        # A working fallback must not override the admin setting indefinitely.
+        if not proxy_url:
+            return [None]
+        if self._transport_in_cooldown(proxy_url) and not self._transport_in_cooldown(None):
+            return [None, proxy_url]
+        return [proxy_url, None]
 
-        Some sources are only reachable through the proxy (直连 returns
-        ConnectTimeout), while the proxy itself restarts now and then, so both
-        paths stay available -- ordering merely avoids paying the known-bad
-        path on every single request.
-        """
-        candidates: list[str | None] = []
-        if proxy_url:
-            candidates.append(proxy_url)
-        candidates.append(None)
-        preferred = self.__class__._transport_preferred.get(
-            self.base_url or "default"
-        )
+    def _request_transports(self, url: str) -> list[str | None]:
+        from app.services.proxy_config import get_proxy_config
 
-        def _rank(transport: str | None) -> tuple[int, int]:
-            return (
-                0 if self._transport_in_cooldown(transport) else 1,
-                1 if self._transport_key(transport) == preferred else 0,
-            )
+        cfg = get_proxy_config()
+        proxy = cfg.proxy_for(url)
+        if proxy and not cfg.allow_direct_fallback:
+            return [proxy]
+        return self._ordered_transports(proxy)
 
-        return sorted(candidates, key=_rank, reverse=True)
+    async def _request_page(
+        self, url: str, request: Callable[[str | None], Awaitable[str]],
+    ) -> str:
+        transports = self._request_transports(url)
+        for index, proxy in enumerate(transports):
+            try:
+                html = await request(proxy)
+            except Exception as exc:
+                if not is_transient_transport_error(exc):
+                    raise
+                self._mark_transport_failure(proxy)
+                if index + 1 == len(transports):
+                    raise
+                logger.warning(
+                    "%s request failed for %s (%s), retrying %s",
+                    self._transport_label(proxy),
+                    str(httpx.URL(url).copy_with(userinfo=b"", query=None, fragment=None)),
+                    type(exc).__name__,
+                    self._retry_transport_label(transports[index + 1]),
+                )
+                continue
+            self._mark_transport_success(proxy)
+            return html
+        raise RuntimeError("No source transport available")
+
     def _build_headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         """Build request headers from source config, cookies, and per-request extras."""
         headers = {
@@ -221,13 +276,15 @@ class TransportMixin:
             headers["User-Agent"] = http_user_agent
 
         header_rule = self.config.get("header", "")
-        if header_rule:
-            custom_headers = self._custom_headers(header_rule)
-            if custom_headers:
-                headers.update(custom_headers)
-
-        if extra:
-            headers.update(extra)
+        custom = self._custom_headers(header_rule) if header_rule else {}
+        # Match header names case-insensitively. Legado's "proxy" entry is
+        # transport metadata. A source cannot override the admin's route.
+        names = {key.lower(): key for key in (*headers, "Cookie", "Referer", "Content-Type")}
+        for layer in (custom, extra or {}):
+            for key, value in layer.items():
+                lowered = key.lower()
+                if lowered not in {"proxy", "proxy-authorization"}:
+                    headers[names.setdefault(lowered, key)] = value
         if self._cookie or headers.get("Cookie"):
             headers["Cookie"] = self._merge_cookie_strings(
                 headers.get("Cookie", ""),
@@ -259,6 +316,8 @@ class TransportMixin:
         scope, like Legado) and the result is cached per source + rule, so the
         per-request cost stays a dict lookup.
         """
+        if isinstance(header_rule, dict):
+            return {str(k): str(v) for k, v in header_rule.items() if k and v is not None}
         rule = str(header_rule or "").strip()
         if not rule:
             return {}
@@ -649,7 +708,13 @@ class TransportMixin:
         """Collect Set-Cookie headers when the source enables its cookie jar."""
         if not self.config.get("enabledCookieJar", False):
             return
-        set_cookies = resp.headers.get_list("set-cookie")
+        # Preserve cookies from intermediate same-origin responses for this
+        # plugin only. The shared HTTP client forgets them after the redirect.
+        set_cookies = []
+        for hop in getattr(resp, "history", ()):
+            if self._origin(str(hop.url)) == self._origin(str(resp.url)):
+                set_cookies.extend(hop.headers.get_list("set-cookie"))
+        set_cookies.extend(resp.headers.get_list("set-cookie"))
         if not set_cookies:
             return
         existing = dict(
@@ -752,23 +817,15 @@ class TransportMixin:
             if method != "POST":
                 # A URL option that isn't a POST should go through the matching
                 # helper (GET / webView) rather than being force-POSTed.
-                return await self._get(clean_url, charset=charset)
+                return await self._get(clean_url, charset=charset, request_headers=headers)
             url = clean_url
         headers = self._build_headers(headers)
-
-        proxy_url = None
-        try:
-            from app.services.proxy_config import get_proxy_config
-            cfg = get_proxy_config()
-            if cfg.enabled:
-                proxy_url = cfg.https_proxy or cfg.http_proxy
-        except Exception:
-            pass
 
         async def _request(proxy: str | None) -> str:
             nonlocal headers
             last_error: Exception | None = None
             for attempt in range(3):
+                client = None
                 try:
                     await self._wait_for_request(url)
                     client = await self._get_http_client(proxy)
@@ -861,6 +918,8 @@ class TransportMixin:
                         raise self._blocked_page_error(url)
                     return text
                 except httpx.RequestError as exc:
+                    if isinstance(exc, httpx.TransportError):
+                        await self._reset_http_client(proxy, client)
                     last_error = exc
                     if attempt < 2:
                         await asyncio.sleep((2 ** attempt) + random.uniform(0.5, 1.5))
@@ -869,7 +928,7 @@ class TransportMixin:
                     # not httpx errors, so they need the same retry path.
                     if not is_transient_transport_error(exc):
                         raise
-                    await self._reset_http_client(proxy)
+                    await self._reset_http_client(proxy, client)
                     last_error = exc
                     if attempt < 2:
                         await asyncio.sleep((2 ** attempt) + random.uniform(0.5, 1.5))
@@ -878,38 +937,11 @@ class TransportMixin:
                 raise last_error
             raise RuntimeError(f"Request failed after retries: {url}")
 
-        transports = self._ordered_transports(proxy_url)
-        last_error: Exception | None = None
-        for index, proxy in enumerate(transports):
-            # Only give up once *every* candidate failed.  ``_ordered_transports``
-            # ranks direct first while the proxy is in cooldown (or after a direct
-            # success), so a failing direct attempt does not mean there is nothing
-            # left to try: raising here skipped the proxy and failed every request
-            # for the whole cooldown window even though the proxy worked.
-            is_last = index == len(transports) - 1
-            try:
-                html = await _request(proxy)
-            except httpx.RequestError as exc:
-                last_error = exc
-                self._mark_transport_failure(proxy)
-                if is_last:
-                    raise
-                logger.warning(
-                    "%s request failed for %s (%s%s); retrying %s",
-                    self._transport_label(proxy),
-                    url,
-                    type(exc).__name__,
-                    f": {exc}" if str(exc) else "",
-                    self._retry_transport_label(transports[index + 1]),
-                )
-                continue
-            self._mark_transport_success(proxy)
-            return html
+        return await self._request_page(url, _request)
 
-        if last_error is not None:
-            raise last_error
-        raise RuntimeError(f"Request failed after retries: {url}")
-    async def _get(self, url: str, charset: str | None = None) -> str:
+    async def _get(
+        self, url: str, charset: str | None = None, *, request_headers: dict[str, str] | None = None,
+    ) -> str:
         """HTTP GET with cookie, headers from config, rate limiting, and cookie jar."""
         import asyncio
         import httpx
@@ -921,11 +953,13 @@ class TransportMixin:
         # as part of the path (which breaks /book/123/,{"webView":true} URLs).
         clean_url, url_options = self._split_options_suffix(url)
         if url_options:
+            if url_options.get("headers"):
+                request_headers = {**(request_headers or {}), **url_options["headers"]}
             if url_options.get("web_view") or url_options.get("web_js"):
                 return await self._get_with_web_js(
                     clean_url,
                     str(url_options.get("web_js") or ""),
-                    request_headers=url_options.get("headers") or None,
+                    request_headers=request_headers,
                     # A ``,{"webView":true}`` suffix means the site *requires* a
                     # browser (e.g. 要撸小说 / forum sources).  Do NOT silently
                     # fall back to plain HTTP when the browser hits an anti-bot
@@ -940,22 +974,13 @@ class TransportMixin:
                 return await self._post(
                     clean_url,
                     body=url_options.get("body"),
-                    headers=url_options.get("headers") or None,
+                    headers=request_headers,
                     charset=url_options.get("charset") or charset,
                 )
             url = clean_url
             if url_options.get("charset"):
                 charset = url_options.get("charset")
-        headers = self._build_headers()
-
-        proxy_url = None
-        try:
-            from app.services.proxy_config import get_proxy_config
-            cfg = get_proxy_config()
-            if cfg.enabled:
-                proxy_url = cfg.https_proxy or cfg.http_proxy
-        except Exception:
-            pass
+        headers = self._build_headers(request_headers)
 
         async def _request(proxy: str | None) -> str:
             nonlocal headers
@@ -963,6 +988,7 @@ class TransportMixin:
             # Set when a polluted system DNS forced a DoH-resolved IP rewrite.
             doh_target: tuple[str, str] | None = None
             for attempt in range(3):
+                client = None
                 try:
                     await self._wait_for_request(url)
                     client = await self._get_http_client(proxy)
@@ -1080,7 +1106,7 @@ class TransportMixin:
                                 )
                                 continue
                     # A dropped/stale socket must not be reused by the retry.
-                    await self._reset_http_client(proxy)
+                    await self._reset_http_client(proxy, client)
                     last_error = exc
                     if attempt < 2:
                         await asyncio.sleep((2 ** attempt) + random.uniform(0.5, 1.5))
@@ -1089,7 +1115,7 @@ class TransportMixin:
                         # The pooled connection hung (proxy restarted, upstream
                         # node vanished). Drop it so the retry dials fresh
                         # instead of burning another read timeout.
-                        await self._reset_http_client(proxy)
+                        await self._reset_http_client(proxy, client)
                     last_error = exc
                     if attempt < 2:
                         await asyncio.sleep((2 ** attempt) + random.uniform(0.5, 1.5))
@@ -1101,7 +1127,7 @@ class TransportMixin:
                     # dialing again on a fresh connection.
                     if not is_transient_transport_error(exc):
                         raise
-                    await self._reset_http_client(proxy)
+                    await self._reset_http_client(proxy, client)
                     last_error = exc
                     if attempt < 2:
                         await asyncio.sleep((2 ** attempt) + random.uniform(0.5, 1.5))
@@ -1110,30 +1136,4 @@ class TransportMixin:
                 raise last_error
             raise RuntimeError(f"Request failed after retries: {url}")
 
-        transports = self._ordered_transports(proxy_url)
-        last_error: Exception | None = None
-        for index, proxy in enumerate(transports):
-            # See ``_get``: a direct-first ordering must not skip the proxy.
-            is_last = index == len(transports) - 1
-            try:
-                html = await _request(proxy)
-            except httpx.RequestError as exc:
-                last_error = exc
-                self._mark_transport_failure(proxy)
-                if is_last:
-                    raise
-                logger.warning(
-                    "%s request failed for %s (%s%s); retrying %s",
-                    self._transport_label(proxy),
-                    url,
-                    type(exc).__name__,
-                    f": {exc}" if str(exc) else "",
-                    self._retry_transport_label(transports[index + 1]),
-                )
-                continue
-            self._mark_transport_success(proxy)
-            return html
-
-        if last_error is not None:
-            raise last_error
-        raise RuntimeError(f"Request failed after retries: {url}")
+        return await self._request_page(url, _request)

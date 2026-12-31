@@ -3182,3 +3182,10 @@ YueDu 的 `book.py` 移除了章节目录的 20 页截断。任务在翻目录�
 - `storage.py` 在锁内核对并写入目录归属。同名书遇到短标识冲突时再用完整标识。手动导入共用文件回滚逻辑，数据库提交成功后分批索引。前端在保存范围变化和导入后索引失败时提示影响。
 - 后端独立构建和仓库根目录构建使用不同的 `.dockerignore`。更新服务时可使用 `docker compose up -d --build backend crawler scheduler frontend`。本轮没有数据库迁移。已有部署先暂停正在写入的任务，待服务就绪后再继续。
 - 在 `backend` 执行 `python -m pytest -q` 和 `python -m alembic heads`。在 `frontend` 执行 `npm run typecheck`、`npm run build` 和 `python tests/ux_regression.py`。重点回归强制中断、重复页、同名目录、手动导入失败和旧索引可见范围。
+
+## 书源代理切换、登录与会话隔离
+
+- 浏览器可访问时，同步可能仍优先直连，常驻 Node 也可能沿用旧代理。`proxy_config.py` 按目标协议选择地址，配置写入失败会在设置页提示。`transport.py` 按书源和具体代理记录故障，冷却结束后恢复代理优先。需要固定走代理时，在「设置 → 系统与网络 → 代理」取消勾选「代理失败时允许直连」。旧配置默认允许，详见[全站同步](full-site-sync.md)。
+- `js_runtime.py` 在每次求值前刷新代理。脚本登录改用标准输入和独立的 curl 参数。`login.py` 正确编码账号字段并读取多条 Set-Cookie。共享 HTTP 连接池仅在单次跳转链内暂存 Cookie，启用 CookieJar 的书源实例自行保留会话。脚本 Cookie 按实例和登录状态隔离。
+- `explore.py`、`chapter.py` 等保留搜索、发现和章节的浏览器渲染要求，网页和图片请求合并书源与 URL 指定的请求头。章节的独立规则引擎沿用当前账号。
+- 更新 backend、crawler、frontend，无数据库迁移。后端 `tests/test_proxy_routing.py` 用本机监听器验证实际请求路径、切换代理、并发跳转、登录和保存失败。前端构建后运行 `python tests/ux_regression.py` 检查加载、重试和保存。

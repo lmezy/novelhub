@@ -47,16 +47,16 @@ class ManualLoginSession:
             result["error"] = "Playwright not installed in Docker image"
             return result
 
+        from app.services.proxy_config import get_playwright_proxy
+        proxy_config = get_playwright_proxy(self.login_url)
         self._pw = await async_playwright().start()
         self._browser = await self._pw.chromium.launch(
             headless=True,
             args=["--no-sandbox", "--disable-setuid-sandbox"],
         )
         # Use hot-swappable proxy config (from admin UI or env vars)
-        from app.services.proxy_config import get_playwright_proxy
-        proxy_config = get_playwright_proxy()
         if proxy_config:
-            logger.info(f"Using proxy: {proxy_config['server']}")
+            logger.info("Using configured proxy")
         else:
             logger.info("No proxy configured - direct connection")
 

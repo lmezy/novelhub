@@ -15,6 +15,7 @@ Supports the full YueDu rule DSL:
 import json
 import logging
 import re
+from itertools import count
 from typing import Any, Callable
 from urllib.parse import urljoin
 
@@ -349,6 +350,8 @@ class _RuleAnalyzer:
 class YueduRuleEngine:
     """Evaluates YueDu book source rules against HTML or JSON responses."""
 
+    _cookie_scopes = count()
+
     # Legado splits on &&/||/%%.  Many exported sources also use single `|`
     # as a fallback separator, so accept it too.
     SEPARATORS = ("&&", "||", "|", "%%")
@@ -373,6 +376,14 @@ class YueduRuleEngine:
         # AI diagnosis missed it, codex-handoff section 27), so the plugin hands it
         # over explicitly via ``set_configured_cookie``.
         self._configured_cookie: str = ""
+        self._cookie_scope = next(self._cookie_scopes)
+
+    def for_chapter(self) -> "YueduRuleEngine":
+        """Keep this login session, but isolate page and rule variables."""
+        engine = YueduRuleEngine(self.config)
+        engine._configured_cookie = self._configured_cookie
+        engine._cookie_scope = self._cookie_scope
+        return engine
 
     def set_configured_cookie(self, cookie: str | None) -> None:
         """Provide the user-imported Cookie so JS-issued requests carry it.
@@ -382,7 +393,9 @@ class YueduRuleEngine:
         nothing -- the same symptom class as sections 8/19, where the fix only
         covered the Python path.
         """
-        self._configured_cookie = cookie or ""
+        if self._configured_cookie != (cookie or ""):
+            self._cookie_scope = next(self._cookie_scopes)
+            self._configured_cookie = cookie or ""
 
     def _get_js_runtime(self) -> "JsRuntime":
         if self._js_runtime is None:
@@ -461,11 +474,6 @@ class YueduRuleEngine:
         # only ``sourceUrl`` was ever injected, so every one of them read back as
         # an empty string.  ``bookSourceUrl`` matters twice over: the shim also
         # uses it to set ``Referer`` on JS-issued requests.
-        #
-        # ``header`` is deliberately NOT injected: that rule may itself be an
-        # ``@js:`` script, so it has to be evaluated first (tier 2 of
-        # ``docs/js-http-request-side.md``).  Passing the raw string would quietly
-        # work for JSON-form headers and quietly drop script-form ones.
         for key in (
             "bookSourceName",
             "bookSourceGroup",
@@ -495,6 +503,7 @@ class YueduRuleEngine:
         # module-level ``cookie`` *object* (``cookie.get``/``cookie.put``), and a
         # context key of that name would overwrite it.  Every context key lands in
         # ``__nhSourceConfig`` anyway, which is where the shim reads it from.
+        context["__nhCookieScope"] = self._cookie_scope
         if self._configured_cookie:
             context["__nhCookie"] = self._configured_cookie
         if self._chapter_context:
@@ -1863,7 +1872,7 @@ class YueduRuleEngine:
         """Synchronous wrapper for real JS evaluation."""
         try:
             runtime = self._get_js_runtime()
-            return runtime.eval_js_sync(js_code, input_value)
+            return runtime.eval_js_sync(js_code, input_value, context=self._build_js_context())
         except Exception:
             return None
     
@@ -1884,10 +1893,7 @@ class YueduRuleEngine:
             result = runtime.eval_js_sync(
                 code,
                 value,
-                context={
-                    "baseUrl": self._variables.get("baseUrl", self.base_url),
-                    "bookUrl": self._variables.get("bookUrl", self.base_url),
-                },
+                context=self._build_js_context(),
                 rule_vars=self._js_rule_vars(),
             )
             self._absorb_js_rule_vars(runtime)
@@ -1907,7 +1913,7 @@ class YueduRuleEngine:
         # For login check, use real JS runtime
         try:
             runtime = self._get_js_runtime()
-            result = runtime.eval_js_sync(code, html)
+            result = runtime.eval_js_sync(code, html, context=self._build_js_context())
             if result is not None:
                 result_str = str(result).strip().lower()
                 if any(w in result_str for w in ("login", "logout", "redirect", "false", "0", "null", "undefined")):
@@ -2333,7 +2339,7 @@ class YueduRuleEngine:
 
         try:
             runtime = self._get_js_runtime()
-            result = runtime.eval_js_sync(js_code, page_html)
+            result = runtime.eval_js_sync(js_code, page_html, context=self._build_js_context())
             if isinstance(result, str):
                 return result
         except Exception:

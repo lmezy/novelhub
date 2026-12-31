@@ -821,7 +821,6 @@ var __nhCookieSource = null;
 var __nhVars = {};
 var __nhSourceConfig = {};
 var __nhContent = '';
-var __nhProxy = (typeof process !== 'undefined' && process.env && process.env.DSH_HTTP_PROXY) || '';
 
 // Turn a `header` rule / header argument into a plain object.
 //
@@ -910,18 +909,22 @@ function __nhCookieHeader() {
 // Applied here, at the single funnel every request goes through, rather than at
 // the four call sites.  A caller-supplied header always wins over the source's.
 function __nhFinalHeaders(headers) {
-  var out = __nhParseHeaders(__nhSourceConfig.header);
+  var out = {};
+  var names = Object.create(null);
   var extra = (typeof headers === 'string') ? __nhParseHeaders(headers) : headers;
-  if (extra) {
-    for (var k in extra) {
-      if (extra[k] !== undefined && extra[k] !== null) out[k] = extra[k];
+  for (var layer of [__nhParseHeaders(__nhSourceConfig.header), extra || {}]) {
+    for (var k in layer) {
+      var name = k.toLowerCase();
+      if (name === 'proxy' || name === 'proxy-authorization' || layer[k] == null) continue;
+      if (!names[name]) names[name] = k;
+      out[names[name]] = layer[k];
     }
   }
-  if (!('Cookie' in out)) {
+  if (!names.cookie) {
     var cookieHeader = __nhCookieHeader();
     if (cookieHeader) out['Cookie'] = cookieHeader;
   }
-  if (!('Referer' in out) && __nhSourceConfig.bookSourceUrl) {
+  if (!names.referer && __nhSourceConfig.bookSourceUrl) {
     out['Referer'] = __nhSourceConfig.bookSourceUrl;
   }
   return out;
@@ -933,8 +936,8 @@ function __nhCurlRaw(url, method, body, headers, timeoutSec) {
   var execFileSync = require('child_process').execFileSync;
   headers = __nhFinalHeaders(headers);
   var t = parseInt(timeoutSec, 10) || 30;
-  var args = ['-s', '-L', '-k', '--max-time', String(t), '--write-out', '%{http_code}'];
-  if (__nhProxy) args.push('--proxy', __nhProxy);
+  var args = __nhCurlOptions(url, true);
+  args.push('-s', '-L', '--max-time', String(t), '--write-out', '%{http_code}');
   if (headers) {
     for (var k in headers) {
       if (k == null) continue;
@@ -942,7 +945,7 @@ function __nhCurlRaw(url, method, body, headers, timeoutSec) {
     }
   }
   if (method === 'POST') args.push('-X', 'POST');
-  if (body) args.push('--data', String(body));
+  if (body) args.push('--data-raw', String(body));
   args.push('--', String(url));
   try {
     var output = execFileSync('curl', args, {
@@ -2784,7 +2787,7 @@ function __nhRuleVarsOut() { return __nhRuleVars; }
 var __nhContextKeys = [
   'baseUrl', 'bookUrl', 'sourceUrl', 'bookSourceUrl', 'url', 'book', 'chapter',
   'bookSourceName', 'bookSourceGroup', 'bookSourceType', 'bookUrlPattern',
-  'customOrder', 'loginUrl', 'searchUrl', 'header', '__nhCookie',
+  'customOrder', 'loginUrl', 'searchUrl', 'header', '__nhCookie', '__nhCookieScope',
 ];
 
 function __nhDropContextKeys(target, incoming) {
@@ -2801,8 +2804,11 @@ function __nhSetSourceConfig(cfg) {
   // source -- so without this a cookie written while syncing source A would be
   // sent on source B's requests.  Clear the jar when the source changes; an
   // engine that only refreshes the same source keeps its session.
-  if (cfg.bookSourceUrl !== undefined && cfg.bookSourceUrl !== __nhCookieSource) {
-    __nhCookieSource = cfg.bookSourceUrl;
+  // Two accounts may use the same source URL. The scope follows a plugin
+  // and its chapter engines, changing when the user replaces their Cookie.
+  var scope = cfg.__nhCookieScope === undefined ? cfg.bookSourceUrl : cfg.__nhCookieScope;
+  if (scope !== __nhCookieSource || cfg.__nhCookie !== __nhSourceConfig.__nhCookie) {
+    __nhCookieSource = scope;
     __nhCookieJar.length = 0;
   }
   __nhDropContextKeys(__nhSourceConfig, cfg);

@@ -42,30 +42,22 @@ class ImagesMixin:
 
         if not url.startswith(("http://", "https://")):
             return None
-        clean_url, _ = self._split_options_suffix(url)
+        clean_url, options = self._split_options_suffix(url)
         url = clean_url or url
         if self._image_known_missing(url):
             return None
         headers = self._build_headers({
             "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
+            **({"Referer": referer} if referer else {}),
+            **(options or {}).get("headers", {}),
         })
-        if referer:
-            headers["Referer"] = referer
-
-        proxy_url = None
-        try:
-            from app.services.proxy_config import get_proxy_config
-            cfg = get_proxy_config()
-            if cfg.enabled:
-                proxy_url = cfg.https_proxy or cfg.http_proxy
-        except Exception:
-            pass
 
         async def _request(proxy: str | None) -> tuple[bytes, str] | None:
             """Fetch over one transport; ``None`` means "gone for good"."""
             nonlocal headers
             last_error: Exception | None = None
             for attempt in range(3):
+                client = None
                 try:
                     await self._wait_for_request(url)
                     client = await self._get_http_client(proxy)
@@ -98,7 +90,7 @@ class ImagesMixin:
                     if not is_transient_transport_error(exc):
                         raise
                     last_error = exc
-                    await self._reset_http_client(proxy)
+                    await self._reset_http_client(proxy, client)
                     if attempt < 2:
                         await asyncio.sleep((2 ** attempt) + random.uniform(0.5, 1.5))
             if last_error is not None:
@@ -106,7 +98,7 @@ class ImagesMixin:
             raise RuntimeError(f"Request failed after retries: {url}")
 
         last_error: Exception | None = None
-        transports = self._ordered_transports(proxy_url)
+        transports = self._request_transports(url)
         for index, proxy in enumerate(transports):
             try:
                 result = await _request(proxy)
