@@ -41,6 +41,14 @@ class RemoteShelfBook:
     tags: list[str] = field(default_factory=list)
 
 
+class BookshelfLoginRequired(ValueError):
+    """The source explicitly rejected the current session."""
+
+
+class BookshelfUnavailable(ValueError):
+    """The shelf could not be checked. This says nothing about login state."""
+
+
 class EmptyTocError(RuntimeError):
     """The source's own TOC rule produced no chapters for a book.
 

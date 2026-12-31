@@ -3197,3 +3197,10 @@ YueDu 的 `book.py` 移除了章节目录的 20 页截断。任务在翻目录�
 - `ProxyPanel.vue` 和 `services/source_repository.py` 支持管理员从 backend 测试当前表单的 HTTPS 代理。测试只检查书源仓库的首次响应。crawler 网络仍需单独验证，详见[全站同步](full-site-sync.md)。
 - `routes/yuedu.py` 修复一键导入链接重复解码、列表逐条下载和嵌套仓库重复请求。批量查找已有规则、Cookie 和审批记录，规则与 Cookie 同次提交。`AdminPage.vue` 清理失效预览并区分审批与同步。
 - 更新 backend、crawler、frontend，无数据库迁移。后端回归见 `tests/test_proxy_routing.py` 和 `tests/test_yuedu_import.py`，前端构建后运行 `python tests/ux_regression.py`。
+
+## 书源手动登录与书架探测
+
+- 书源页只发起登录请求，没有显示远程浏览器。现在由 `ManualLoginDialog.vue` 管理截图、操作和关闭。后端 `manual_login.py` 校验发起人、账号和当前书源，串行处理同一窗口的操作，闲置 5 分钟后回收。会话仍在单个后端进程内。
+- 旧版会用空输入测试 Cookie，把首页推荐当作个人书架，网络故障还可能触发自动登录。`cookies.py`、`bookshelf.py` 和 `cookie_health.py` 现在区分已保存的值、空书架、网络故障和明确拒绝登录的响应。具体用法见 [Cookie 指南](cookie-guide.md)。
+- `transport.py`、`images.py`、`render.py` 和 `jsoup_shim.js` 将自动附加的 Cookie 限于书源同源地址。书架链接、书籍地址也按同源过滤。依赖不同域名的书源需要检查其实际登录和书架地址。
+- 更新 backend、crawler 和 frontend，无数据库迁移。回归见 `tests/test_manual_login.py`、`tests/test_bookshelf_probe.py`、`tests/test_proxy_routing.py` 和前端 `tests/ux_regression.py`。

@@ -4,41 +4,35 @@ import { api } from "../api/client"
 import { useI18nStore } from "./i18n"
 import { useAdminCookiesStore } from "./adminCookies"
 
+interface Credential {
+  id: string
+  source: string
+  username: string
+}
+
 export const useAdminCredsStore = defineStore("adminCreds", () => {
   const i18n = useI18nStore()
-
-  const creds = ref<any[]>([])
+  const creds = ref<Credential[]>([])
   const credForm = ref({ source: "", username: "", password: "" })
   const credError = ref("")
   const credLoggingIn = ref<Record<string, boolean>>({})
-  const credLoginResult = ref<Record<string, any>>({})
+  const credLoginResult = ref<Record<string, string>>({})
   const credLoginError = ref<Record<string, string>>({})
-
-  // Manual login state
-  const manualLoginActive = ref(false)
-  const manualLoginSessionId = ref("")
-  const manualLoginScreenshot = ref("")
-  const manualLoginSourceName = ref("")
-  const manualLoginLoading = ref(false)
-  const manualLoginInput = ref("")
-  const manualLoginError = ref("")
 
   function sourceCreds(sourceId: string) {
     return creds.value.filter((c) => c.source === sourceId)
   }
 
   async function loadCreds() {
-    try {
-      creds.value = await api.get<any[]>("/credentials")
-    } catch { creds.value = [] }
+    creds.value = await api.get<Credential[]>("/credentials")
   }
 
   async function createCred() {
     credError.value = ""
     try {
       await api.post("/credentials", credForm.value)
-      await loadCreds()
       credForm.value = { source: "", username: "", password: "" }
+      await loadCreds()
     } catch (e) {
       credError.value = e instanceof Error ? e.message : i18n.t('admin_failed')
     }
@@ -49,14 +43,32 @@ export const useAdminCredsStore = defineStore("adminCreds", () => {
     await loadCreds()
   }
 
-  async function autoLogin(id: string) {
-    const cookiesStore = useAdminCookiesStore()
-    credLoggingIn.value[id] = true
-    credLoginResult.value[id] = null
+  async function loginSaved(id: string) {
+    const store = useAdminCookiesStore()
+    const source = creds.value.find(c => c.id === id)?.source
+    credLoginResult.value[id] = i18n.t("admin_cookie_saved")
     credLoginError.value[id] = ""
     try {
-      credLoginResult.value[id] = await api.post("/credentials/" + id + "/auto-login")
-      await cookiesStore.loadCookies()
+      await store.loadCookies()
+      if (source && store.cookieForm.source === source) {
+        store.cookieForm.expired_at = store.toDateTimeLocal(store.sourceCookies(source)[0]?.expired_at)
+        store.cookieTestError = ""
+        store.cookieTestResult = null
+      }
+    } catch {
+      credLoginResult.value[id] = ""
+      credLoginError.value[id] = i18n.t("login_reload_failed")
+    }
+  }
+
+  async function autoLogin(id: string) {
+    if (credLoggingIn.value[id]) return
+    credLoggingIn.value[id] = true
+    credLoginResult.value[id] = ""
+    credLoginError.value[id] = ""
+    try {
+      await api.post("/credentials/" + id + "/auto-login")
+      await loginSaved(id)
     } catch (e) {
       credLoginError.value[id] = e instanceof Error ? e.message : i18n.t('admin_login_failed')
     } finally {
@@ -64,114 +76,8 @@ export const useAdminCredsStore = defineStore("adminCreds", () => {
     }
   }
 
-  async function startManualLogin(credId: string) {
-    manualLoginLoading.value = true
-    manualLoginError.value = ""
-    try {
-      const res = await api.post("/credentials/" + credId + "/manual-login/start") as any
-      manualLoginSessionId.value = res.session_id
-      manualLoginScreenshot.value = res.screenshot
-      manualLoginSourceName.value = res.source_name
-      manualLoginActive.value = true
-      if (res.error) {
-        manualLoginError.value = res.error
-      }
-    } catch (e) {
-      manualLoginError.value = e instanceof Error ? e.message : "Failed to start manual login"
-    } finally {
-      manualLoginLoading.value = false
-    }
-  }
-
-  function handleManualClick(e: MouseEvent) {
-    if (!manualLoginActive.value) return
-    const img = e.currentTarget as HTMLImageElement
-    const rect = img.getBoundingClientRect()
-    const scaleX = img.naturalWidth / rect.width
-    const scaleY = img.naturalHeight / rect.height
-    const x = Math.round((e.clientX - rect.left) * scaleX)
-    const y = Math.round((e.clientY - rect.top) * scaleY)
-    manualLoginLoading.value = true
-    api.post("/manual-login/" + manualLoginSessionId.value + "/click", { x, y }).then((res: any) => {
-      manualLoginScreenshot.value = res.screenshot
-    }).catch(e => {
-      manualLoginError.value = e instanceof Error ? e.message : i18n.t('admin_click_failed')
-    }).finally(() => {
-      manualLoginLoading.value = false
-    })
-  }
-
-  async function handleManualType() {
-    if (!manualLoginInput.value) return
-    manualLoginLoading.value = true
-    try {
-      const res = await api.post("/manual-login/" + manualLoginSessionId.value + "/type", { text: manualLoginInput.value }) as any
-      manualLoginScreenshot.value = res.screenshot
-      manualLoginInput.value = ""
-    } catch (e) {
-      manualLoginError.value = e instanceof Error ? e.message : i18n.t('admin_type_failed')
-    } finally {
-      manualLoginLoading.value = false
-    }
-  }
-
-  async function handleManualKey(key: string) {
-    manualLoginLoading.value = true
-    try {
-      const res = await api.post("/manual-login/" + manualLoginSessionId.value + "/key", { key }) as any
-      manualLoginScreenshot.value = res.screenshot
-    } catch (e) {
-      manualLoginError.value = e instanceof Error ? e.message : i18n.t('admin_key_failed')
-    } finally {
-      manualLoginLoading.value = false
-    }
-  }
-
-  async function finishManualLogin() {
-    const cookiesStore = useAdminCookiesStore()
-    manualLoginLoading.value = true
-    try {
-      await api.post("/manual-login/" + manualLoginSessionId.value + "/finish")
-      manualLoginActive.value = false
-      await cookiesStore.loadCookies()
-    } catch (e) {
-      manualLoginError.value = e instanceof Error ? e.message : i18n.t('admin_cookie_save_failed')
-    } finally {
-      manualLoginLoading.value = false
-    }
-  }
-
-  async function cancelManualLogin() {
-    try {
-      await api.post("/manual-login/" + manualLoginSessionId.value + "/cancel")
-    } catch {}
-    manualLoginActive.value = false
-  }
-
   return {
-    creds,
-    credForm,
-    credError,
-    credLoggingIn,
-    credLoginResult,
-    credLoginError,
-    manualLoginActive,
-    manualLoginSessionId,
-    manualLoginScreenshot,
-    manualLoginSourceName,
-    manualLoginLoading,
-    manualLoginInput,
-    manualLoginError,
-    sourceCreds,
-    loadCreds,
-    createCred,
-    deleteCred,
-    autoLogin,
-    startManualLogin,
-    handleManualClick,
-    handleManualType,
-    handleManualKey,
-    finishManualLogin,
-    cancelManualLogin,
+    creds, credForm, credError, credLoggingIn, credLoginResult, credLoginError,
+    sourceCreds, loadCreds, createCred, deleteCred, autoLogin, loginSaved,
   }
 })

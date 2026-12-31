@@ -9,8 +9,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from app.core.database import get_db
-from app.models import Source, Cookie, User
+from app.models import Source, User
 from app.models.source_credential import SourceCredential
+from app.repositories.cookie import CookieRepository
 from app.services.cookie_crypto import encrypt_cookie, decrypt_cookie
 from app.services.auth import get_current_user
 from app.services.source_interval import apply_source_interval
@@ -133,23 +134,10 @@ async def trigger_auto_login(
     password = decrypt_cookie(cred.password_encrypted)
     cookie_str = await plugin.auto_login(cred.username, password)
 
-    if cookie_str is None:
+    if not cookie_str:
         raise HTTPException(status_code=400, detail="Auto-login failed. The source may require manual browser login.")
 
-    # Auto-save the cookie to the Cookie table
-    existing_cookie = await db.scalar(
-        select(Cookie).where(Cookie.source == cred.source)
-    )
-    if existing_cookie:
-        existing_cookie.cookie_data = encrypt_cookie(cookie_str)
-    else:
-        new_cookie = Cookie(
-            id=str(uuid4()),
-            source=cred.source,
-            cookie_data=encrypt_cookie(cookie_str),
-        )
-        db.add(new_cookie)
-
+    await CookieRepository(db).save_login(cred.source, encrypt_cookie(cookie_str))
     await db.commit()
 
     return {

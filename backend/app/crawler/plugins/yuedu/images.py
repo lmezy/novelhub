@@ -65,7 +65,7 @@ class ImagesMixin:
             "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
             **({"Referer": referer} if referer else {}),
             **(options or {}).get("headers", {}),
-        })
+        }, url=url)
         if cover:
             headers.setdefault("Referer", self.base_url.rstrip("/") + "/")
 

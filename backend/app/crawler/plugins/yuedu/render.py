@@ -213,13 +213,10 @@ class RenderMixin:
         """Render ``url`` in ``browser`` and return the (webJs-processed) HTML."""
         context = None
         try:
-            headers = self._build_headers(request_headers)
+            headers = self._build_headers(request_headers, url=url)
             user_agent = headers.pop("User-Agent", None)
             # Cookie is installed through the browser cookie jar below.
-            cookie_header = self._merge_cookie_strings(
-                headers.pop("Cookie", ""),
-                self._cookie,
-            )
+            cookie_header = headers.pop("Cookie", "")
             headers.pop("Connection", None)
             context = await browser.new_context(
                 viewport={"width": 1280, "height": 720},
@@ -243,7 +240,7 @@ class RenderMixin:
             # Apply cookies if set
             if cookie_header:
                 await context.add_cookies(
-                    self._parse_cookies_for_playwright(cookie_header)
+                    self._parse_cookies_for_playwright(cookie_header, url)
                 )
 
             # WAF-protected sites often keep analytics sockets open forever;
@@ -271,8 +268,6 @@ class RenderMixin:
                 # Even after waiting the challenge never cleared; surface
                 # a clear hint instead of parsing the WAF gate as content.
                 raise self._blocked_page_error(url)
-            self._capture_playwright_cookies(await context.cookies())
-
             # Legado webJs may mutate the DOM or return the rendered
             # HTML directly. Preserve both forms instead of discarding
             # the script result.
@@ -304,13 +299,14 @@ class RenderMixin:
     def _parse_cookies_for_playwright(
         self,
         cookie_header: str | None = None,
+        url: str | None = None,
     ) -> list[dict[str, Any]]:
         """Parse cookie string into Playwright cookie format."""
         cookies = []
         cookie_header = str(cookie_header or self._cookie or "")
         if not cookie_header:
             return cookies
-        cookie_url = self.base_url.split("##", 1)[0].rstrip("/") + "/"
+        cookie_url = self._origin(url or self.base_url) + "/"
         for part in cookie_header.split(";"):
             part = part.strip()
             if "=" in part:
@@ -371,7 +367,8 @@ class RenderMixin:
             # Capture session cookies (cf_clearance etc.) as soon as they appear
             # so later plain-HTTP requests can reuse the cleared session.
             try:
-                self._capture_playwright_cookies(await context.cookies())
+                if self._same_source_origin(url):
+                    self._capture_playwright_cookies(await context.cookies(self.base_url.split("##", 1)[0]))
             except Exception:
                 pass
             if last_html and not (

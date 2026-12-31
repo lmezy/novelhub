@@ -5,7 +5,14 @@ check to tell a still-valid session from an expired one, so it must
 fail loudly-but-cheaply rather than hang on a blocked source.
 """
 
-from app.crawler.base import RemoteShelfBook
+import re
+from urllib.parse import urldefrag, urljoin, urlparse
+
+import httpx
+from bs4 import BeautifulSoup, Tag
+
+from app.core.transient import UpstreamStatusError, is_transient_transport_error
+from app.crawler.base import BookshelfLoginRequired, BookshelfUnavailable, RemoteShelfBook
 from app.crawler.plugins.yuedu.common import logger
 from app.crawler.plugins.yuedu.js_runtime import try_eval_js_pattern
 from app.crawler.plugins.yuedu.selectors import BOOKSHELF_LINK_PATTERNS
@@ -13,83 +20,118 @@ from app.crawler.plugins.yuedu.selectors import BOOKSHELF_PATH_CANDIDATES
 from app.crawler.plugins.yuedu.selectors import SHELF_AUTHOR_SELECTORS
 from app.crawler.plugins.yuedu.selectors import SHELF_ITEM_SELECTORS
 from app.crawler.plugins.yuedu.selectors import SHELF_LINK_SELECTORS
-from bs4 import BeautifulSoup
-from bs4 import Tag
-from urllib.parse import urljoin
-from urllib.parse import urlparse
+from app.services.proxy_config import ProxyConfigError
 
 
 class BookshelfMixin:
-    """Methods extracted from ``YueduPlugin``."""
+    """Discover personal shelves separately from public catalogue discovery."""
 
     async def fetch_bookshelf(self, cookie: str) -> list[RemoteShelfBook]:
-        """Fetch user bookshelf by trying the configured URL or auto-detecting it.
+        """Try a saved shelf, site navigation and then distinct conventional paths."""
+        self.set_cookie(cookie)
+        base = self.base_url.split("##", 1)[0]
+        seen: set[str] = set()
+        home: BeautifulSoup | None = None
 
-        Strategy:
-        1. Use bookshelf_url from config if available
-        2. Otherwise try common bookshelf path patterns
-        3. Parse the first successful response
-        """
-        self._cookie = cookie
-        self._configured_cookie = cookie
-        bookshelf_url = self.config.get("bookshelf_url", "")
-
-        if bookshelf_url:
-            # Use the stored bookshelf URL
-            try:
-                html = await self._get(bookshelf_url)
-                books = self._parse_bookshelf_html(html)
-                if books:
-                    return books
-            except Exception as e:
-                logger.warning(f"Configured bookshelf URL failed: {e}")
-
-        # Try common paths
-        for path in BOOKSHELF_PATH_CANDIDATES:
-            url = urljoin(self.base_url, path)
+        async def load(url: str) -> BeautifulSoup | None:
+            if not url or url in seen:
+                return None
+            seen.add(url)
             try:
                 html = await self._get(url)
-                books = self._parse_bookshelf_html(html)
-                if books:
-                    # Save the working bookshelf URL for future use
-                    self.config["bookshelf_url"] = url
-                    logger.info(f"Auto-detected bookshelf URL: {url}")
-                    return books
-            except Exception:
-                continue
+            except UpstreamStatusError:
+                raise
+            except ProxyConfigError as exc:
+                raise BookshelfUnavailable(str(exc)) from exc
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                if status in (404, 405, 410):
+                    return None
+                if status == 401:
+                    raise BookshelfLoginRequired("书源要求登录，请检查账号和 Cookie。") from exc
+                raise BookshelfUnavailable(f"书架请求返回 HTTP {status}，无法确认登录状态。") from exc
+            except Exception as exc:
+                if is_transient_transport_error(exc):
+                    raise BookshelfUnavailable("书架连接失败，请检查网络和代理设置。") from exc
+                if "anti-bot/captcha" in str(exc):
+                    raise BookshelfUnavailable("站点要求人工验证，请在浏览器完成验证后重试。") from exc
+                raise
+            return BeautifulSoup(html, "lxml") if html else None
 
-        # Last resort: try the homepage (some sites show bookshelf there)
-        try:
-            html = await self._get(self.base_url)
-            books = self._parse_bookshelf_html(html)
+        async def probe(url: str) -> list[RemoteShelfBook] | None:
+            soup = await load(url)
+            if soup is None:
+                return None
+            # Some sites serve their homepage with HTTP 200 for every
+            # unknown path. Do not treat the same public list as a shelf.
+            if home is not None and soup == home:
+                return None
+            # Avoid adding a recommendation sidebar to a personal shelf.
+            shelf = soup.select_one("#bookshelf, .bookshelf, #bookcase, .bookcase, .shelf-list")
+            content = shelf if shelf is not None else soup
+            if shelf is None and soup.select_one('form input[type="password" i]'):
+                raise BookshelfUnavailable("书架返回了登录表单，请检查登录状态。")
+            if re.search(r"书架(?:还是|暂时|目前)?(?:为空|是空的|没有书)|暂无收藏|bookshelf is empty",
+                         content.get_text(" ", strip=True), re.I):
+                return []
+            books = self._parse_bookshelf_html(content, base_url=self._strip_url_options_suffix(url))
+            books = [book for book in books if self._same_source_origin(book.url)]
             if books:
-                self.config["bookshelf_url"] = self.base_url
+                self.config["bookshelf_url"] = url
                 return books
-        except Exception:
-            pass
+            return None
 
-        # Try auto-detection by scanning the homepage for bookshelf links
-        try:
-            detected_url = await self.detect_bookshelf_url()
-            if detected_url:
-                html = await self._get(detected_url)
-                books = self._parse_bookshelf_html(html)
-                if books:
-                    self.config["bookshelf_url"] = detected_url
-                    logger.info(f"Auto-detected bookshelf URL in fetch: {detected_url}")
+        configured = self.config.get("bookshelf_url")
+        if configured:
+            url = self._shelf_url(str(configured), base)
+            if not url:
+                raise BookshelfUnavailable("书架地址必须与书源同源，请检查 bookshelf_url。")
+            books = await probe(url)
+            if books is not None:
+                return books
+
+        # The homepage is navigation, not a list of the user's favourites.
+        home = await load(base)
+        detected = self._shelf_links(home, base) if home else []
+        for href in [*detected, *BOOKSHELF_PATH_CANDIDATES]:
+            url = self._shelf_url(href, base)
+            if url and url != base:
+                books = await probe(url)
+                if books is not None:
                     return books
-        except Exception:
-            pass
-
-        logger.warning(f"No bookshelf found for source {self.display_name}")
         return []
+
+    def _shelf_url(self, href: str, base: str) -> str | None:
+        """Do not forward a user's Cookie to third-party navigation links."""
+        try:
+            url = urljoin(base, href.strip())
+            clean, options = self._split_options_suffix(url)
+            if not clean.startswith(("http://", "https://")) or not self._same_source_origin(clean):
+                return None
+            return url if options else urldefrag(clean).url
+        except (ValueError, httpx.InvalidURL):
+            return None
+
+    def _shelf_links(self, soup: BeautifulSoup, base: str) -> list[str]:
+        urls: list[str] = []
+        for link in soup.select("a[href]"):
+            label = link.get_text(strip=True).lower()
+            # Only navigation labels, never "收藏本书" or per-book actions.
+            label = re.sub(r"[\s(（]*\d+[)）]?\s*$", "", label)
+            if label not in BOOKSHELF_LINK_PATTERNS:
+                continue
+            url = self._shelf_url(link["href"], base)
+            if url and url != base and url not in urls:
+                urls.append(url)
+        return urls
+
     def _parse_bookshelf_html(
         self,
-        html: str,
+        html: str | Tag,
         base_url: str | None = None,
     ) -> list[RemoteShelfBook]:
-        """Parse a bookshelf/list page using common CSS patterns."""
-        soup = BeautifulSoup(html, "lxml")
+        """Parse a list page or a shelf container using common CSS patterns."""
+        soup = BeautifulSoup(html, "lxml") if isinstance(html, str) else html
         resolve_base = base_url or self.base_url
         items: list[Tag] = []
 
@@ -282,27 +324,13 @@ class BookshelfMixin:
             ))
 
         return books
+
     async def detect_bookshelf_url(self) -> str | None:
-        """Scan the source homepage for a bookshelf link and return its URL."""
-        try:
-            html = await self._get(self.base_url)
-            soup = BeautifulSoup(html, "lxml")
+        """Return the first same-origin shelf link in the site's navigation."""
+        base = self.base_url.split("##", 1)[0]
+        links = self._shelf_links(BeautifulSoup(await self._get(base), "lxml"), base)
+        return next(iter(links), None)
 
-            # Look for navigation links whose text matches bookshelf patterns
-            all_links = soup.find_all("a")
-            for link in all_links:
-                text = link.get_text(strip=True).lower()
-                for pattern in BOOKSHELF_LINK_PATTERNS:
-                    if pattern.lower() in text:
-                        href = link.get("href", "").strip()
-                        if href:
-                            full_url = self._make_absolute(href, self.base_url)
-                            logger.info(f"Detected bookshelf link: '{text}' -> {full_url}")
-                            return full_url
-        except Exception as e:
-            logger.warning(f"Bookshelf URL detection failed: {e}")
-
-        return None
     def check_login_status(self, html: str) -> bool:
         """Check if the current login session is still valid.
 

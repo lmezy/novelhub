@@ -115,8 +115,9 @@ docker exec novelhub-crawler sh -lc 'cd /app/scheduler_app && python -m celery -
 
 - 再次同步同一本书按章节 URL 去重；失败章节下次会重试；已存在的章节不会被覆盖，
   需要覆盖用阅读页的“重同步本章”或书详情页的“重新同步”。
-- cookie 健康检查（`check_cookie_health`）每项最多 `COOKIE_CHECK_ITEM_TIMEOUT`（默认 60s），
-  避免被反爬的站点把 2 点的任务拖成数小时。
+- Cookie 健康检查（`check_cookie_health`）和「测试 Cookie」共用单项超时 `COOKIE_CHECK_ITEM_TIMEOUT`，默认 60 秒。
+  代理超时、限流和未识别到书架时会跳过自动登录。仅管理员可通过 API 发起全库检查。
+  书架入口的配置、手动登录与测试方法见 [Cookie 指南](cookie-guide.md)。
 
 ## 常见报错排查
 

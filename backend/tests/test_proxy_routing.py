@@ -509,6 +509,41 @@ async def test_request_headers_follow_search_discovery_and_images(listener):
 
 
 @pytest.mark.asyncio
+async def test_session_cookie_is_not_sent_to_or_replaced_by_an_image_host(listener):
+    url, site = listener("site")
+    cdn, images = listener("image" * 40)
+    plugin = source(url + "##rule", enabledCookieJar=True, header={"cookie": "language=cn"})
+    plugin.set_cookie("sid=owner")
+    await plugin.fetch_cover(cdn + "/login")
+    await plugin.fetch_content_image(cdn + "/page")
+    await plugin._get(cdn + "/remote")
+    await plugin._post(cdn + "/remote")
+    assert len(images) == 4 and all("Cookie" not in headers for _, headers, _ in images)
+    await plugin.fetch_content_image(cdn + '/asset,{"headers":{"Cookie":"cdn=own"}}')
+    assert images[-1][1]["Cookie"] == "cdn=own"
+    await plugin._get(url + "/next")
+    assert site[-1][1]["Cookie"] == "language=cn; sid=owner"
+
+
+@pytest.mark.skipif(not (shutil.which("node") and shutil.which("curl")), reason="needs Node and curl")
+def test_js_cookie_defaults_are_limited_to_the_source_origin(listener):
+    url, site = listener("site")
+    cdn, images = listener("cdn")
+    plugin = source(url + "##rule")
+    plugin.set_cookie("sid=reader")
+    js = plugin.engine._try_eval_js
+    assert js("java.ajax(result)", url) == "site"
+    assert site[0][1]["Cookie"] == "sid=reader"
+    assert js("java.connect(result).body()", cdn) == "cdn"
+    assert "Cookie" not in images[-1][1]
+    assert js("java.connect(result, {Cookie:'asset=id'}).body()", cdn) == "cdn"
+    assert images[-1][1]["Cookie"] == "asset=id"
+    plugin = source(url, header={"Cookie": "site=one", "X-Lang": "zh"})
+    assert plugin.engine._try_eval_js("java.connect(result).body()", cdn) == "cdn"
+    assert images[-1][1]["X-Lang"] == "zh" and "Cookie" not in images[-1][1]
+
+
+@pytest.mark.asyncio
 async def test_browser_required_for_lists_and_chapters_without_webjs(listener, monkeypatch):
     url, direct = listener("wrong route")
     suffix = ',{"webView":true,"headers":{"X-Page":"browser"}}'

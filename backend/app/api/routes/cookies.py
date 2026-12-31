@@ -1,16 +1,20 @@
+import asyncio
+import logging
 from uuid import uuid4
 
-import logging
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.database import get_db
+from app.core.transient import UpstreamBackoff, UpstreamStatusError, is_transient_transport_error
+from app.crawler.base import BookshelfLoginRequired, BookshelfUnavailable
 from app.models import Cookie, Source, User
-from app.services.cookie_crypto import encrypt_cookie
+from app.services.cookie_crypto import encrypt_cookie, safe_decrypt_cookie
 from app.repositories.cookie import CookieRepository
 from app.schemas.cookie import CookieCreate, CookieOut, CookieUpdate
-from app.services.auth import get_current_user
+from app.services.auth import get_current_user, require_admin
 from app.services.source_interval import apply_source_interval
 
 logger = logging.getLogger(__name__)
@@ -33,7 +37,6 @@ async def list_cookies(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    repo = CookieRepository(db)
     if user.role not in ("admin", "super_admin"):
         rows = await db.execute(
             select(Cookie)
@@ -41,7 +44,9 @@ async def list_cookies(
             .where(Source.owner_id == user.id)
         )
         return list(rows.scalars().all())
-    return await repo.list()
+    # The settings panel requests the full list, including sources beyond
+    # the generic repository's default first page of fifty.
+    return list(await db.scalars(select(Cookie)))
 
 
 @router.post("", response_model=CookieOut, status_code=201)
@@ -154,14 +159,17 @@ async def test_cookie(
     Does NOT save the cookie. Returns book count if successful.
     """
     from app.crawler.registry import get_plugin
-    from app.models import Source
 
-    # Look up source by ID to get its plugin_name and config
     source = await db.get(Source, payload.source)
-    if source is None:
-        raise HTTPException(status_code=400, detail=f"Source not found: {payload.source}")
-    if not _can_access_source(user, source):
+    if source is None or not _can_access_source(user, source):
         raise HTTPException(status_code=404, detail="Source not found")
+
+    value = payload.cookie_data.strip()
+    if not value:
+        saved = await CookieRepository(db).get_by_source(payload.source)
+        if not saved or not saved.cookie_data:
+            raise HTTPException(400, "请先输入 Cookie 或登录此书源。")
+        value = safe_decrypt_cookie(saved.cookie_data)
 
     config = source.config if source.plugin_name == "yuedu" else None
     try:
@@ -176,23 +184,43 @@ async def test_cookie(
             detail=f"Source '{payload.source}' does not support bookshelf fetch",
         )
 
-    plugin.set_cookie(payload.cookie_data)
+    # This request has no database writes. Release the connection before
+    # waiting for a rate-limited site or a slow proxy.
+    await db.rollback()
+    plugin.set_cookie(value)
 
     try:
-        shelf = await plugin.fetch_bookshelf(payload.cookie_data)
+        async with asyncio.timeout(max(1, settings.COOKIE_CHECK_ITEM_TIMEOUT)):
+            shelf = await plugin.fetch_bookshelf(value)
+        if not shelf:
+            return {
+                "status": "unknown",
+                "message": "书架为空或未找到书架，无法确认 Cookie 是否有效。",
+                "books_count": 0,
+                "sample_books": [],
+            }
         return {
             "status": "ok",
-            "message": f"Cookie is valid. Found {len(shelf)} books on bookshelf.",
+            "message": f"书架请求成功，识别到 {len(shelf)} 本书。",
             "books_count": len(shelf),
             "sample_books": [
                 {"title": b.title, "author": b.author} for b in shelf[:5]
             ],
         }
+    except UpstreamBackoff:
+        raise
+    except UpstreamStatusError as exc:
+        raise HTTPException(502, f"书源返回 HTTP {exc.status_code}，请稍后再测试。") from exc
+    except BookshelfLoginRequired as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except BookshelfUnavailable as exc:
+        raise HTTPException(502, str(exc)) from exc
+    except TimeoutError as exc:
+        raise HTTPException(504, "测试书架超时，请检查网络、代理和书源请求间隔。") from exc
     except Exception as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Cookie test failed: {str(exc)[:300]}",
-        ) from exc
+        if is_transient_transport_error(exc):
+            raise HTTPException(502, "书架连接失败，请检查网络和代理设置。") from exc
+        raise HTTPException(400, "无法测试 Cookie，请检查书架规则。") from exc
     finally:
         if hasattr(plugin, "close"):
             try:
@@ -224,7 +252,7 @@ async def refresh_cookie(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-@router.post("/health-check", status_code=200)
+@router.post("/health-check", status_code=200, dependencies=[Depends(require_admin)])
 async def check_all_cookies_health(db: AsyncSession = Depends(get_db)):
     """Check all cookies and auto-refresh any that are expired/invalid."""
     from app.services.cookie_health import CookieHealthService

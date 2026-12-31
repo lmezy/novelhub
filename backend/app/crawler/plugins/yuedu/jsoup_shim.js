@@ -908,19 +908,27 @@ function __nhCookieHeader() {
 //
 // Applied here, at the single funnel every request goes through, rather than at
 // the four call sites.  A caller-supplied header always wins over the source's.
-function __nhFinalHeaders(headers) {
+function __nhFinalHeaders(headers, url) {
   var out = {};
   var names = Object.create(null);
+  var sameOrigin = url === undefined;
+  if (!sameOrigin) {
+    try {
+      sameOrigin = new URL(String(url)).origin === new URL(__nhSourceConfig.bookSourceUrl).origin;
+    } catch (e) { sameOrigin = false; }
+  }
   var extra = (typeof headers === 'string') ? __nhParseHeaders(headers) : headers;
-  for (var layer of [__nhParseHeaders(__nhSourceConfig.header), extra || {}]) {
+  var sourceHeaders = __nhParseHeaders(__nhSourceConfig.header);
+  for (var layer of [sourceHeaders, extra || {}]) {
     for (var k in layer) {
       var name = k.toLowerCase();
+      if (name === 'cookie' && layer === sourceHeaders && !sameOrigin) continue;
       if (name === 'proxy' || name === 'proxy-authorization' || layer[k] == null) continue;
       if (!names[name]) names[name] = k;
       out[names[name]] = layer[k];
     }
   }
-  if (!names.cookie) {
+  if (sameOrigin && !names.cookie) {
     var cookieHeader = __nhCookieHeader();
     if (cookieHeader) out['Cookie'] = cookieHeader;
   }
@@ -934,7 +942,7 @@ var __nhHttpFailure = '';
 
 function __nhCurlRaw(url, method, body, headers, timeoutSec) {
   var execFileSync = require('child_process').execFileSync;
-  headers = __nhFinalHeaders(headers);
+  headers = __nhFinalHeaders(headers, url);
   var t = parseInt(timeoutSec, 10) || 30;
   var args = __nhCurlOptions(url, true);
   args.push('-s', '-L', '--max-time', String(t), '--write-out', '%{http_code}');
@@ -958,26 +966,6 @@ function __nhCurlRaw(url, method, body, headers, timeoutSec) {
     __nhHttpFailure = 'curl:' + (e.status || 0);
     return null;
   }
-}
-
-// Merge the source's own ``header`` rule with an optional JSON header
-// argument, the way Legado's AnalyzeUrl seeds every java.* request.
-function __nhSourceHeaders(extraJson) {
-  var headers = {};
-  function merge(raw) {
-    if (!raw) return;
-    var parsed = raw;
-    if (typeof raw === 'string') {
-      try { parsed = JSON.parse(raw); } catch (e) { return; }
-    }
-    if (!parsed || typeof parsed !== 'object') return;
-    for (var k in parsed) {
-      if (parsed[k] !== undefined && parsed[k] !== null) headers[k] = String(parsed[k]);
-    }
-  }
-  merge(__nhSourceConfig.header);
-  merge(extraJson);
-  return headers;
 }
 
 function __nhResponse(url, text, status, headers) {
@@ -2306,8 +2294,7 @@ var java = {
   // page source (Icu builds its whole explore category list that way).  The
   // source's own ``header`` rule is applied like Legado's AnalyzeUrl does.
   connect: function (url, header) {
-    var headers = __nhSourceHeaders(header);
-    var text = __nhCurlRaw(url, 'GET', null, headers, 40);
+    var text = __nhCurlRaw(url, 'GET', null, header, 40);
     return new __nhResponse(String(url), text == null ? '' : text, 200, {});
   },
   // ---- java.ajax: accepts "url,{json options}" (Legado) or an object ----

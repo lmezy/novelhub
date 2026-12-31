@@ -11,6 +11,7 @@ from sqlalchemy import select
 
 from app.core.clock import naive_now
 from app.core.database import SessionLocal
+from app.crawler.base import BookshelfLoginRequired
 from app.crawler.registry import get_plugin
 from app.models import Cookie
 from app.models.source_credential import SourceCredential
@@ -74,7 +75,9 @@ class CookieHealthService:
                     )
                 else:
                     valid = await CookieHealthService._validate_cookie(cookie)
-                    if valid:
+                    if valid is None:
+                        detail.update(reason="unconfirmed", status=False, _outcome="failed")
+                    elif valid:
                         detail["status"] = "valid"
                         detail["_outcome"] = "valid"
                     else:
@@ -115,8 +118,8 @@ class CookieHealthService:
         return results
 
     @staticmethod
-    async def _validate_cookie(cookie) -> bool:
-        """Test whether a cookie is still valid via bookshelf fetch."""
+    async def _validate_cookie(cookie) -> bool | None:
+        """Refresh only on a login rejection, never on an inconclusive probe."""
         try:
             source = CookieHealthService._snapshot_field(cookie, "source")
             plugin = get_plugin(source)
@@ -125,9 +128,12 @@ class CookieHealthService:
             )
             plugin.set_cookie(cookie_data)
             shelf = await plugin.fetch_bookshelf(cookie_data)
-            return shelf is not None
-        except Exception:
+            return True if shelf else None
+        except BookshelfLoginRequired:
             return False
+        except Exception as exc:
+            logger.warning("Could not verify shelf login ({})", type(exc).__name__)
+            return None
 
     @staticmethod
     async def _try_refresh(db, cookie, source: str | None = None) -> dict:
@@ -137,7 +143,7 @@ class CookieHealthService:
         cred = await db.scalar(
             select(SourceCredential).where(SourceCredential.source == source)
         )
-        if cred is None:
+        if cred is None or not cred.enabled:
             return {"success": False, "error": "No credentials available for refresh"}
         try:
             plugin = get_plugin(source)

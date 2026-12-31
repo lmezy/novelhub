@@ -5,6 +5,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 
 import asyncio
+from contextlib import asynccontextmanager
 from uuid import uuid4
 
 from loguru import logger
@@ -13,6 +14,7 @@ from sqlalchemy import select
 from app.core.database import SessionLocal
 from app.models import User
 from app.services.security import hash_password
+from app.services.manual_login import ManualLoginManager
 
 from app.api.router import router as api_router
 from app.core.config import settings
@@ -28,7 +30,17 @@ from app.core.error_handlers import (
 
 setup_logging()
 
-app = FastAPI(title=settings.PROJECT_NAME, version=settings.VERSION)
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await seed_default_super_admin()
+    await ensure_search_indexes()
+    try:
+        yield
+    finally:
+        await ManualLoginManager.close_all()
+
+
+app = FastAPI(title=settings.PROJECT_NAME, version=settings.VERSION, lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -55,9 +67,6 @@ app.add_exception_handler(
 app.include_router(api_router)
 
 
-
-
-@app.on_event("startup")
 async def seed_default_super_admin():
     async with SessionLocal() as db:
         result = await db.scalar(select(User).where(User.role == "super_admin"))
@@ -78,7 +87,6 @@ async def seed_default_super_admin():
         await AutoCategorizationService.ensure_default_categories(db)
 
 
-@app.on_event("startup")
 async def ensure_search_indexes():
     """Create Meilisearch indexes on startup so stats/search do not 404."""
     try:

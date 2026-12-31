@@ -758,6 +758,7 @@ def test_java_connect_returns_a_response_with_get_body():
     value = engine._try_eval_js(
         "var __saved = __nhCurlRaw;"
         "__nhCurlRaw = function (url, method, body, headers) {"
+        "  headers = __nhFinalHeaders(headers, url);"
         "  return 'BODY:' + url + ':' + (headers && headers['User-Agent']);"
         "};"
         "var out;"
@@ -2644,7 +2645,7 @@ def test_curl_raw_applies_the_default_headers():
     engine = _engine()
 
     assert engine._try_eval_js(
-        "String(__nhCurlRaw).indexOf('__nhFinalHeaders(headers)') >= 0;", ""
+        "String(__nhCurlRaw).indexOf('__nhFinalHeaders(headers, url)') >= 0;", ""
     ) is True
 
 

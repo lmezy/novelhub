@@ -60,6 +60,7 @@ class Settings(BaseSettings):
 
 
     COOKIE_SECRET:str
+    COOKIE_CHECK_ITEM_TIMEOUT: int = 60
 
 
 

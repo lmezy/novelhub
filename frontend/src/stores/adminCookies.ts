@@ -43,16 +43,22 @@ export const useAdminCookiesStore = defineStore("adminCookies", () => {
   }
 
   async function testCookie() {
+    if (cookieTesting.value) return
+    const form = cookieForm.value
+    const value = form.cookie_data
     cookieTestError.value = ""
     cookieTestResult.value = null
     cookieTesting.value = true
     try {
-      cookieTestResult.value = await api.post("/cookies/test", {
-        source: cookieForm.value.source,
-        cookie_data: cookieForm.value.cookie_data,
+      const result = await api.post("/cookies/test", {
+        source: form.source,
+        cookie_data: value,
       })
+      if (form === cookieForm.value && value === form.cookie_data) cookieTestResult.value = result
     } catch (e) {
-      cookieTestError.value = e instanceof Error ? e.message : i18n.t('admin_test_failed')
+      if (form === cookieForm.value && value === form.cookie_data) {
+        cookieTestError.value = e instanceof Error ? e.message : i18n.t('admin_test_failed')
+      }
     } finally {
       cookieTesting.value = false
     }
@@ -80,7 +86,10 @@ export const useAdminCookiesStore = defineStore("adminCookies", () => {
       }
       await loadCookies()
       cookieEditingId.value = ""
-      cookieForm.value = { source: "", cookie_data: "", expired_at: "" }
+      const saved = sourceCookies(body.source)[0]
+      cookieForm.value = { source: body.source, cookie_data: "", expired_at: toDateTimeLocal(saved?.expired_at) }
+      cookieTestResult.value = null
+      cookieTestError.value = ""
     } catch (e) {
       cookieError.value = e instanceof Error ? e.message : i18n.t('admin_failed')
     }

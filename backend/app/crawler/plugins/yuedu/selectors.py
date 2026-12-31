@@ -22,7 +22,6 @@ BOOKSHELF_PATH_CANDIDATES = [
     "/mybooks",
     "/user/books",
     "/member/bookshelf",
-    "/user",
     "/user/bookcase",
     "/user/shelf",
     "/home/bookcase",
@@ -30,19 +29,15 @@ BOOKSHELF_PATH_CANDIDATES = [
     "/space/bookshelf",
     "/reader/bookshelf",
     "/book/shelf",
-    "/books",
-    "/my",
     "/ucenter/bookshelf",
-    "/ucenter",
-    "/center",
-    "/personal",
 ]
 
 # Common link text patterns that indicate a bookshelf link
 BOOKSHELF_LINK_PATTERNS = [
     "书架", "我的书架", "bookshelf", "收藏", "我的收藏",
     "favorites", "my bookshelf", "bookcase", "书柜",
-    "我的书柜", "追书", "我的追书",
+    "我的书柜", "追书", "我的追书", "个人书架", "我的收藏夹",
+    "my favorites", "my bookcase", "favourites", "書架", "我的書架", "書櫃", "我的書櫃",
 ]
 
 # CSS selectors that commonly identify book entries on bookshelf pages

@@ -36,6 +36,8 @@ class Library:
         self.delay = {}
         self.sources = [SOURCE]
         self.cookies = []
+        self.credentials = []
+        self.login_actions = []
         self.import_rows = []
         self.import_payloads = []
         self.tasks = []
@@ -86,7 +88,8 @@ class Library:
             "/books/manual": dict(book_id="saved", created_chapters=1, index_error=True),
             "/books/b": BOOK, "/books/b/chapters": CHAPTERS, "/books/b/sources": {"sources": []},
             "/sources": self.sources, "/books/favorites": self.favorites,
-            "/cookies": self.cookies, "/yuedu/import": {"sources": self.import_rows, "status": "imported"},
+            "/cookies": self.cookies, "/credentials": self.credentials,
+            "/yuedu/import": {"sources": self.import_rows, "status": "imported"},
             "/crawl/tasks": self.tasks,
             "/books/home": self.home, "/bookshelf/groups": self.groups,
             "/categories": [dict(id="urban", name="都市")],
@@ -102,6 +105,16 @@ class Library:
             self.import_payloads.append(req.post_data_json)
             if req.post_data_json["scope"] == "global" and self.user["role"] == "user":
                 data = dict(status="pending_approval", imported=2, total=2, skipped=0)
+        elif path == "/credentials/account/manual-login/start" or path.startswith("/manual-login/"):
+            self.login_actions.append((path.split("/")[-1], req.post_data_json))
+            data = dict(session_id="window", origin="https://b.example.org",
+                        screenshot="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' "
+                                   "width='1280' height='800'%3E%3C/svg%3E")
+            if path.endswith("/finish"):
+                self.cookies[0]["expired_at"] = None
+        elif path == "/cookies/test":
+            assert req.post_data_json == {"source": "beta", "cookie_data": ""}
+            data = dict(status="unknown", message="无法确认 Cookie 是否有效")
         elif path == "/admin/proxy":
             if req.method == "PUT":
                 self.proxy = req.post_data_json
@@ -687,6 +700,60 @@ async def manage_sources(browser):
         assert not lib.crawls
 
 
+async def manual_login(browser):
+    lib = source_library()
+    lib.credentials = [dict(id="account", source="beta", username="reader")]
+    async with open_page(browser, lib, "/settings?tab=sources") as page:
+        await page.get_by_role("searchbox").fill("西山阅读")
+        await page.get_by_text("Cookie / 账号密码", exact=True).click()
+        start = page.get_by_role("button", name="手动登录")
+        dialog = page.get_by_role("dialog")
+        await start.click()
+        await expect(dialog).to_contain_text("https://b.example.org")
+        image = dialog.get_by_role("img")
+        await image.click()
+        await expect(dialog.locator("fieldset")).to_be_enabled()
+        action, coords = lib.login_actions[-1]
+        assert action == "click" and abs(coords["x"] - 640) < 5 and abs(coords["y"] - 400) < 5
+        await dialog.get_by_text("放大").click()
+        assert await image.evaluate("el => el.width") == 1280
+        assert await dialog.evaluate("el => el.scrollWidth <= el.clientWidth")
+        await dialog.get_by_text("适应窗口").click()
+        text = dialog.get_by_label("发送到选中的输入框")
+        await text.fill("输入内容")
+        await text.press("Enter")
+        await expect(text).to_have_value("")
+        assert lib.login_actions[-1] == ("type", {"text": "输入内容"})
+        for button in ("Enter", "下滚", "刷新"):
+            await dialog.get_by_text(button, exact=True).click()
+        await expect(dialog.locator("fieldset")).to_be_enabled()
+        assert [step[0] for step in lib.login_actions[-3:]] == ["key", "scroll", "screenshot"]
+        save = dialog.get_by_role("button", name="保存 Cookie")
+        lib.errors["/manual-login/window/finish"] = 400
+        await save.click()
+        await expect(dialog.get_by_role("alert")).to_contain_text("暂时不可用")
+        lib.errors.clear()
+        await save.click()
+        await expect(dialog).to_have_count(0)
+        await expect(page.locator("input[type=datetime-local]")).to_have_value("")
+        assert lib.login_actions[-1][0] == "finish"
+        await page.get_by_role("button", name="测试 Cookie").click()
+        await expect(page.get_by_text("无法确认 Cookie 是否有效")).to_be_visible()
+
+        # Escape, and cancelling while start is in flight, release both browsers.
+        await start.click()
+        await expect(dialog.get_by_role("img")).to_be_visible()
+        await expect(dialog.get_by_label("发送到选中的输入框")).to_have_value("")
+        async with page.expect_request("**/manual-login/window/cancel"):
+            await page.keyboard.press("Escape")
+        await expect(dialog).to_have_count(0)
+        lib.delay["/credentials/account/manual-login/start"] = 0.4
+        async with page.expect_request("**/manual-login/window/cancel"):
+            await start.click()
+            await dialog.get_by_text("取消").click()
+        await expect(dialog).to_have_count(0)
+
+
 async def preview_and_submit_import(browser):
     lib = source_library()
     async with open_page(browser, lib, "/settings?tab=yuedu") as page:
@@ -904,7 +971,7 @@ async def main():
             for test in (desktop_exit, reading, long_chapter, details, comic_page, session_recovery,
                          search, passage_preview, find_in_chapter, find_in_late_chunk,
                          shelf_and_import, shelf_filters, library_browse, advanced_search,
-                         source_results, directory_recovery, manage_sources, preview_and_submit_import,
+                         source_results, directory_recovery, manage_sources, manual_login, preview_and_submit_import,
                          batch_import, sync_selection,
                          sync_poll_recovery, rating_approval, existing_source_scope, saved_import_index_warning,
                          proxy_settings):

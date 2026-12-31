@@ -339,7 +339,18 @@ class TransportMixin:
             raise last_failure
         raise RuntimeError("Source request retry limit reached")
 
-    def _build_headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+    def _same_source_origin(self, url: str) -> bool:
+        """Raw source Cookies have no domain metadata. Scope them to the source."""
+        if not self.base_url:
+            return False
+        try:
+            return self._origin(url) == self._origin(self.base_url)
+        except (ValueError, httpx.InvalidURL):
+            return False
+
+    def _build_headers(
+        self, extra: dict[str, str] | None = None, *, url: str | None = None,
+    ) -> dict[str, str]:
         """Build request headers from source config, cookies, and per-request extras."""
         headers = {
             "User-Agent": "Mozilla/5.0 (Linux; Android 13) Mobile Safari/537.36",
@@ -351,15 +362,16 @@ class TransportMixin:
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
         }
-        if self._cookie:
-            headers["Cookie"] = self._cookie
-
         http_user_agent = str(self.config.get("httpUserAgent", "") or "").strip()
         if http_user_agent:
             headers["User-Agent"] = http_user_agent
 
         header_rule = self.config.get("header", "")
         custom = self._custom_headers(header_rule) if header_rule else {}
+        same_origin = url is None or self._same_source_origin(url)
+        if not same_origin:
+            # A CDN may still have its own explicit URL options.
+            custom = {k: v for k, v in custom.items() if k.lower() != "cookie"}
         # Match header names case-insensitively. Legado's "proxy" entry is
         # transport metadata. A source cannot override the admin's route.
         names = {key.lower(): key for key in (*headers, "Cookie", "Referer", "Content-Type")}
@@ -368,7 +380,7 @@ class TransportMixin:
                 lowered = key.lower()
                 if lowered not in {"proxy", "proxy-authorization"}:
                     headers[names.setdefault(lowered, key)] = value
-        if self._cookie or headers.get("Cookie"):
+        if same_origin and (self._cookie or headers.get("Cookie")):
             headers["Cookie"] = self._merge_cookie_strings(
                 headers.get("Cookie", ""),
                 self._cookie,
@@ -794,10 +806,9 @@ class TransportMixin:
         # Preserve cookies from intermediate same-origin responses for this
         # plugin only. The shared HTTP client forgets them after the redirect.
         set_cookies = []
-        for hop in getattr(resp, "history", ()):
-            if self._origin(str(hop.url)) == self._origin(str(resp.url)):
+        for hop in (*getattr(resp, "history", ()), resp):
+            if self._same_source_origin(str(hop.url)):
                 set_cookies.extend(hop.headers.get_list("set-cookie"))
-        set_cookies.extend(resp.headers.get_list("set-cookie"))
         if not set_cookies:
             return
         existing = dict(
@@ -900,7 +911,7 @@ class TransportMixin:
                 # helper (GET / webView) rather than being force-POSTed.
                 return await self._get(clean_url, charset=charset, request_headers=headers)
             url = clean_url
-        return await self._request_page(url, self._build_headers(headers), charset, post=True, body=body)
+        return await self._request_page(url, self._build_headers(headers, url=url), charset, post=True, body=body)
 
     async def _get(
         self, url: str, charset: str | None = None, *, request_headers: dict[str, str] | None = None,
@@ -940,7 +951,7 @@ class TransportMixin:
             url = clean_url
             if url_options.get("charset"):
                 charset = url_options.get("charset")
-        return await self._request_page(url, self._build_headers(request_headers), charset)
+        return await self._request_page(url, self._build_headers(request_headers, url=url), charset)
 
     async def _request_page(
         self, url: str, headers: dict[str, str], charset: str | None,

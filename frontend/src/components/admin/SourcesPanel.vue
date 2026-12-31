@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from "vue"
 import SourceSearch from "../SourceSearch.vue"
+import ManualLoginDialog from "./ManualLoginDialog.vue"
 import { filterSources, sourceHost } from "../../utils/sourceFilter"
 import { useI18nStore } from "../../stores/i18n"
 import { useAuthStore } from "../../stores/auth"
@@ -38,6 +39,13 @@ const scopeChanged = computed(() => originalSource.value &&
   (originalSource.value.owner_id ? "personal" : "global") !== sourcesStore.sourceForm.scope)
 const saving = ref(false)
 const saved = ref("")
+const manual = ref<{ credentialId: string; sourceName: string }>()
+
+function loginSaved() {
+  const id = manual.value?.credentialId
+  manual.value = undefined
+  if (id) void credsStore.loginSaved(id)
+}
 
 function resetFilters() {
   query.value = ""
@@ -129,6 +137,8 @@ async function saveSourceCred(s: Source) {
 
 <template>
 <section class="space-y-4">
+  <ManualLoginDialog v-if="manual" :credential-id="manual.credentialId" :source-name="manual.sourceName"
+    @close="manual = undefined" @saved="loginSaved" />
   <div class="flex flex-wrap items-center justify-between gap-2">
     <h2 class="text-lg font-semibold">{{ i18n.t('admin_tab_sources') }}
       <span role="status" class="ml-1 text-sm font-normal tabular-nums text-muted dark:text-gray-400">{{ filtered.length }} / {{ sourcesStore.sources.length }}</span>
@@ -291,6 +301,7 @@ async function saveSourceCred(s: Source) {
             type="datetime-local"
             class="w-full px-3 py-2 rounded border border-border dark:border-gray-700 text-xs bg-paper dark:bg-gray-800 mb-2"
           />
+          <p v-if="cookiesStore.sourceCookies(s.id).length" class="mb-2 text-xs text-muted dark:text-gray-400">{{ i18n.t('login_test_hint') }}</p>
           <div class="flex gap-2">
             <button @click="saveSourceCookie(s)" class="px-3 py-1.5 rounded bg-accent text-white text-xs font-medium">
               {{ cookiesStore.sourceCookies(s.id).length ? i18n.t('admin_update_cookie') : i18n.t('admin_save_cookie') }}
@@ -300,7 +311,8 @@ async function saveSourceCred(s: Source) {
             </button>
           </div>
           <p v-if="cookiesStore.cookieError" class="text-xs text-red-600 mt-2">{{ cookiesStore.cookieError }}</p>
-          <div v-if="cookiesStore.cookieTestResult" class="mt-2 text-xs text-green-700 dark:text-green-400">{{ cookiesStore.cookieTestResult.message }}</div>
+          <div v-if="cookiesStore.cookieTestResult" role="status" class="mt-2 text-xs"
+            :class="cookiesStore.cookieTestResult.status === 'ok' ? 'text-green-700 dark:text-green-400' : 'text-amber-800 dark:text-amber-300'">{{ cookiesStore.cookieTestResult.message }}</div>
           <p v-if="cookiesStore.cookieTestError" class="text-xs text-red-600 mt-2">{{ cookiesStore.cookieTestError }}</p>
         </div>
 
@@ -310,19 +322,19 @@ async function saveSourceCred(s: Source) {
             <div
               v-for="c in credsStore.sourceCreds(s.id)"
               :key="c.id"
-              class="flex items-center justify-between gap-2 text-xs"
+              class="flex flex-wrap items-center justify-between gap-2 text-xs"
             >
-              <span>{{ c.username }}</span>
+              <span class="break-all">{{ c.username }}</span>
               <div class="flex items-center gap-2">
                 <button @click="credsStore.autoLogin(c.id)" :disabled="credsStore.credLoggingIn[c.id]" class="text-green-600 hover:underline disabled:opacity-50">
                   {{ credsStore.credLoggingIn[c.id] ? i18n.t('admin_logging_in') : i18n.t('admin_auto_login') }}
                 </button>
-                <button @click="credsStore.startManualLogin(c.id)" :disabled="credsStore.manualLoginLoading" class="text-blue-600 hover:underline disabled:opacity-50">
+                <button @click="manual = { credentialId: c.id, sourceName: s.name }" :disabled="credsStore.credLoggingIn[c.id]" class="text-blue-600 hover:underline disabled:opacity-50">
                   {{ i18n.t('admin_manual_login') }}
                 </button>
                 <button @click="credsStore.deleteCred(c.id)" class="text-red-500 hover:underline">{{ i18n.t('admin_delete') }}</button>
               </div>
-              <p v-if="credsStore.credLoginResult[c.id]" class="w-full text-green-700 dark:text-green-400">{{ credsStore.credLoginResult[c.id].message }}</p>
+              <p v-if="credsStore.credLoginResult[c.id]" role="status" class="w-full text-green-700 dark:text-green-400">{{ credsStore.credLoginResult[c.id] }}</p>
               <p v-if="credsStore.credLoginError[c.id]" class="w-full text-red-600">{{ credsStore.credLoginError[c.id] }}</p>
             </div>
           </div>

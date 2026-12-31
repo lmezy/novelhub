@@ -6,14 +6,16 @@ login API endpoints and execute HTTP-based authentication.
 Supported login patterns:
 1. JS-based API login: java.post(url, body, headers) -> JSON response with token
 2. JS-based API login: java.ajax(url) -> response with cookies
-3. Simple form URL: just a login page URL (auto-login not possible, manual cookie needed)
+3. Simple form URL: open and submit the login page using Playwright.
 """
 
 import json
 import logging
 import re
 from typing import Any
-from urllib.parse import urlencode, urljoin
+from urllib.parse import urlencode, urljoin, urlsplit
+
+from app.crawler.plugins.yuedu.urls import UrlsMixin
 
 logger = logging.getLogger(__name__)
 
@@ -23,8 +25,8 @@ class YueduLoginParser:
 
     def __init__(self, source_config: dict[str, Any], js_runtime=None):
         self.config = source_config
-        self.base_url = source_config.get("bookSourceUrl", "")
-        self.login_url_js = source_config.get("loginUrl", "")
+        self.base_url = str(source_config.get("bookSourceUrl") or "").split("##", 1)[0].strip()
+        self.login_url_js = str(source_config.get("loginUrl") or "")
         self._js_runtime = js_runtime
 
     def can_auto_login(self) -> bool:
@@ -49,19 +51,15 @@ class YueduLoginParser:
         """Get the login page URL for form-based login sources."""
         if not self.login_url_js:
             return None
-        # If it looks like a simple URL (not JS)
-        if len(self.login_url_js) < 500 and "function" not in self.login_url_js and "java." not in self.login_url_js:
-            url = self.login_url_js.strip()
-            if url.startswith("http"):
-                return url
-            if url.startswith("/") or "login" in url.lower():
-                return urljoin(self.base_url, url)
-        return None
+        target = UrlsMixin._strip_url_options_suffix(self.login_url_js.strip())
+        if self._is_js_code(target) and not re.fullmatch(r"[\w.-]+", target):
+            return None
+        return self.resolve_login_url()
 
     async def execute_login(self, username: str, password: str) -> str | None:
         """Execute the login and return cookie string on success."""
         # If loginUrl is set and contains JS, try API/JS-runtime paths
-        if self.login_url_js and self.login_url_js.strip():
+        if self.login_url_js.strip() and not self.get_login_page_url():
             # First try: regex-based parsing (fast path for simple API patterns)
             login_info = self._parse_js_login()
             if login_info:
@@ -115,7 +113,7 @@ class YueduLoginParser:
     ) -> str | None:
         """Use Playwright to open the login page, fill the form, submit,
         and capture cookies -- replicating Legado's WebView-based login."""
-        login_url = self._resolve_login_url()
+        login_url = self.resolve_login_url()
         if not login_url:
             return None
 
@@ -159,13 +157,13 @@ class YueduLoginParser:
                 for url in candidates:
                     if cookie_str:
                         break
-                    logger.info(f"Playwright form login: trying {url}")
-
                     try:
                         await page.goto(url, wait_until="domcontentloaded", timeout=15000)
                     except Exception:
                         continue
 
+                    if urlsplit(page.url)[:2] != urlsplit(url)[:2]:
+                        continue
                     # Auto-fill the login form
                     filled = await self._fill_login_form(page, username, password)
                     if not filled:
@@ -177,20 +175,17 @@ class YueduLoginParser:
                         continue
 
                     # Wait for login result
-                    await self._wait_for_login_result(page)
+                    if not await self._wait_for_login_result(page):
+                        return None
 
                     # Capture cookies
-                    cookies = await context.cookies()
+                    cookies = await context.cookies(self.base_url or login_url)
                     cookie_str = "; ".join(
                         f"{c['name']}={c['value']}" for c in cookies
                         if c.get("name") and c.get("value")
                     )
                     if cookie_str:
-                        logger.info(
-                            f"Playwright login succeeded on {url} for "
-                            f"{self.config.get('bookSourceName', 'unknown')}: "
-                            f"{len(cookies)} cookies"
-                        )
+                        logger.info("Playwright login captured %d source cookies", len(cookies))
                         break
 
                 await context.close()
@@ -198,43 +193,19 @@ class YueduLoginParser:
             finally:
                 await browser.close()
 
-    def _resolve_login_url(self) -> str | None:
-        """Resolve the loginUrl to an absolute HTTP URL.
-
-        If loginUrl is empty/missing, defaults to common login paths
-        on the source's base URL (matching Legado's WebView behavior).
-        """
-        raw = (self.login_url_js or "").strip()
-
-        # If loginUrl is set, try to resolve it
-        if raw:
-            cleaned = self._clean_login_js(raw)
-            if cleaned.startswith("http://") or cleaned.startswith("https://"):
-                return cleaned
-            if "{{" in cleaned and "}}" in cleaned:
-                cleaned = cleaned.replace("{{baseUrl}}", self.base_url)
-                cleaned = cleaned.replace("{{Url()}}", self.base_url)
-                cleaned = re.sub(r"\{\{[^}]+\}\}", "", cleaned)
-                if cleaned.startswith("http"):
-                    return cleaned
-            if cleaned.startswith("/"):
-                return urljoin(self.base_url, cleaned)
-            if self.base_url and not self._is_js_code(cleaned):
-                return urljoin(self.base_url, cleaned)
-
-        # No loginUrl or couldn't resolve: try common login paths on base URL
-        if self.base_url:
-            for path in [
-                "/login", "/login.html", "/login.php",
-                "/user/login", "/member/login", "/signin",
-                "/user", "/member",
-            ]:
-                candidate = urljoin(self.base_url, path)
-                logger.debug(f"Trying login path: {candidate}")
-                # We'll try each in _execute_playwright_login
-            # Default: use the base URL itself (user may find login link there)
-            return self.base_url
-
+    def resolve_login_url(self) -> str | None:
+        """Resolve a browser target. A login script is never a navigation URL."""
+        target = UrlsMixin._strip_url_options_suffix(self._clean_login_js(self.login_url_js))
+        target = target.replace("{{baseUrl}}", self.base_url).replace("{{Url()}}", self.base_url)
+        if "{{" in target or (self._is_js_code(target) and not re.fullmatch(r"[\w.-]+", target)):
+            target = ""
+        try:
+            url = urljoin(self.base_url, target)
+            parts = urlsplit(url)
+            if parts.scheme in {"https", "http"} and parts.hostname and parts.username is None:
+                return url
+        except ValueError:
+            pass
         return None
 
     @staticmethod
@@ -305,6 +276,10 @@ class YueduLoginParser:
 
         if not username_el or not password_el:
             return False
+        if not await password_el.evaluate(
+            "el => !el.form || new URL(el.form.action, location.href).origin === location.origin"
+        ):
+            return False
 
         # Clear and fill
         await username_el.click()
@@ -357,7 +332,7 @@ class YueduLoginParser:
 
         return False
 
-    async def _wait_for_login_result(self, page) -> None:
+    async def _wait_for_login_result(self, page) -> bool:
         """Wait for login to complete (URL change, cookie set, or element change)."""
         try:
             # WAF pages keep background connections open; DOM readiness is enough.
@@ -373,14 +348,16 @@ class YueduLoginParser:
 
         # Try to detect login failure indicators
         try:
-            page_text = await page.content()
-            if any(
+            page_text = (await page.locator("body").inner_text(timeout=3000)).lower()
+            if await page.query_selector("input[type=password]:visible") or any(
                 kw in page_text
-                for kw in ["密码错误", "用户名错误", "登录失败", "账号或密码", "login failed"]
+                for kw in ["密码错误", "用户名错误", "登录失败", "账号或密码不正确", "login failed"]
             ):
                 logger.warning("Login failure detected on page")
+                return False
         except Exception:
-            pass
+            return False
+        return True
 
     @staticmethod
     def _clean_login_js(js: str) -> str:
