@@ -3189,3 +3189,11 @@ YueDu 的 `book.py` 移除了章节目录的 20 页截断。任务在翻目录�
 - `js_runtime.py` 在每次求值前刷新代理。脚本登录改用标准输入和独立的 curl 参数。`login.py` 正确编码账号字段并读取多条 Set-Cookie。共享 HTTP 连接池仅在单次跳转链内暂存 Cookie，启用 CookieJar 的书源实例自行保留会话。脚本 Cookie 按实例和登录状态隔离。
 - `explore.py`、`chapter.py` 等保留搜索、发现和章节的浏览器渲染要求，网页和图片请求合并书源与 URL 指定的请求头。章节的独立规则引擎沿用当前账号。
 - 更新 backend、crawler、frontend，无数据库迁移。后端 `tests/test_proxy_routing.py` 用本机监听器验证实际请求路径、切换代理、并发跳转、登录和保存失败。前端构建后运行 `python tests/ux_regression.py` 检查加载、重试和保存。
+
+## 代理测试、等待中的请求与批量书源导入
+
+- 旧请求在限速前固定线路，连接池排队超时还会触发换池和回退。YueDu 的 `transport.py`、`images.py` 和 `book.py` 共用重试逻辑，在每次放行时读取代理设置，区分本地排队与实际连接故障。
+- 书架同源重定向时，HTTPX 会丢掉手动传入的 Cookie。`SourceHttpClient` 现在仅在同源跳转链内保留这些值，优先使用服务端更新或删除的结果。用新 Cookie 重新导入书源会清理已过期的时间，保留未来的过期时间。
+- `ProxyPanel.vue` 和 `services/source_repository.py` 支持管理员从 backend 测试当前表单的 HTTPS 代理。测试只检查书源仓库的首次响应。crawler 网络仍需单独验证，详见[全站同步](full-site-sync.md)。
+- `routes/yuedu.py` 修复一键导入链接重复解码、列表逐条下载和嵌套仓库重复请求。批量查找已有规则、Cookie 和审批记录，规则与 Cookie 同次提交。`AdminPage.vue` 清理失效预览并区分审批与同步。
+- 更新 backend、crawler、frontend，无数据库迁移。后端回归见 `tests/test_proxy_routing.py` 和 `tests/test_yuedu_import.py`，前端构建后运行 `python tests/ux_regression.py`。

@@ -136,7 +136,12 @@ def is_transient_transport_error(exc: BaseException) -> bool:
     # the set above (Playwright and friends raise their own subclasses).
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return True
-    if exception_names(exc) & TRANSIENT_EXCEPTION_NAMES:
+    names = exception_names(exc)
+    # HTTPX wraps invalid request headers and unsupported schemes in
+    # TransportError too. A different socket or proxy cannot fix the input.
+    if names & {"LocalProtocolError", "UnsupportedProtocol"}:
+        return False
+    if names & TRANSIENT_EXCEPTION_NAMES:
         return True
     lowered = str(exc).lower()
     return any(marker in lowered for marker in TRANSIENT_MESSAGE_MARKERS)

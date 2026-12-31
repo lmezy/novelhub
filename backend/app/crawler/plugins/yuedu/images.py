@@ -1,4 +1,4 @@
-"""Content-image fetching for the YueDu plugin.
+"""Cover and content-image fetching for the YueDu plugin.
 
 Split out of the ``YueduPlugin`` god class.  Manga pages reference
 placeholder URLs that never exist, so a 404/410 is remembered (with a
@@ -7,11 +7,15 @@ URL.  A CDN failure must not be recorded against the *source* host's
 transport health, which is a mistake this module exists to avoid.
 """
 
-from app.core.transient import UpstreamBackoff
-from app.crawler.plugins.yuedu.common import logger
-from app.crawler.plugins.yuedu.errors import is_transient_transport_error
+import asyncio
 import random
 import time
+
+import httpx
+
+from app.core.transient import UpstreamBackoff
+from app.crawler.plugins.yuedu.common import logger
+from app.services.proxy_config import ProxyConfigError
 
 
 class ImagesMixin:
@@ -27,19 +31,30 @@ class ImagesMixin:
             cls._missing_image_urls.pop(url, None)
             return False
         return True
+
     @classmethod
     def _remember_missing_image(cls, url: str) -> None:
         if len(cls._missing_image_urls) >= cls._missing_image_limit:
             cls._missing_image_urls.clear()
         cls._missing_image_urls[url] = time.monotonic() + cls._missing_image_ttl
+
     async def fetch_content_image(
         self,
         url: str,
         referer: str | None = None,
     ) -> tuple[bytes, str] | None:
         """Fetch one in-content image, applying imageDecode when configured."""
-        import asyncio
+        result = await self._fetch_image(url, referer=referer)
+        if result is None:
+            return None
+        data, content_type = result
+        if self.engine:
+            data = self.engine.decode_content_image(data) or data
+        return data, content_type
 
+    async def _fetch_image(
+        self, url: str, *, referer: str | None = None, cover: bool = False,
+    ) -> tuple[bytes, str] | None:
         if not url.startswith(("http://", "https://")):
             return None
         clean_url, options = self._split_options_suffix(url)
@@ -51,92 +66,45 @@ class ImagesMixin:
             **({"Referer": referer} if referer else {}),
             **(options or {}).get("headers", {}),
         })
+        if cover:
+            headers.setdefault("Referer", self.base_url.rstrip("/") + "/")
 
-        async def _request(proxy: str | None) -> tuple[bytes, str] | None:
-            """Fetch over one transport; ``None`` means "gone for good"."""
+        async def send(client: httpx.AsyncClient, _proxy: str | None, attempt: int) -> httpx.Response | None:
             nonlocal headers
-            last_error: Exception | None = None
-            for attempt in range(3):
-                client = None
-                try:
-                    await self._wait_for_request(url)
-                    client = await self._get_http_client(proxy)
-                    resp = await client.get(url, headers=headers)
-                    if resp.status_code == 403 and attempt == 0:
-                        headers = self._with_403_fallback(headers)
-                        await asyncio.sleep(1.0 + random.uniform(0.5, 1.0))
-                        continue
-                    if resp.status_code in (404, 410):
-                        # Permanent answer, not a blip: the CDN will not start
-                        # serving it during this sync, so do not spend the
-                        # retry budget (and the source's rate limit) on it.
-                        self._remember_missing_image(url)
-                        logger.debug(
-                            "Content image missing (HTTP %s): %s",
-                            resp.status_code,
-                            url,
-                        )
-                        return None
-                    if self._is_transient_upstream_status(resp.status_code):
-                        await self._retry_status(url, resp, attempt)
-                        continue
-                    resp.raise_for_status()
-                    self._capture_cookie_jar(resp)
-                    return resp.content, resp.headers.get("content-type", "")
-                except Exception as exc:
-                    # Includes httpx transport errors *and* the AnyIO stream
-                    # errors a half-dead pooled socket raises; both recover on
-                    # a fresh connection.
-                    if not is_transient_transport_error(exc):
-                        raise
-                    last_error = exc
-                    await self._reset_http_client(proxy, client)
-                    if attempt < 2:
-                        await asyncio.sleep((2 ** attempt) + random.uniform(0.5, 1.5))
-            if last_error is not None:
-                raise last_error
-            raise RuntimeError(f"Request failed after retries: {url}")
+            resp = await client.get(url, headers=headers)
+            if resp.status_code == 403 and attempt == 0:
+                headers = self._with_403_fallback(headers)
+                await asyncio.sleep(1.0 + random.uniform(0.5, 1.0))
+                return None
+            if resp.status_code in (404, 410):
+                self._remember_missing_image(url)
+                return resp
+            if self._is_transient_upstream_status(resp.status_code):
+                await self._retry_status(url, resp, attempt)
+                return None
+            resp.raise_for_status()
+            self._capture_cookie_jar(resp)
+            return resp
 
-        last_error: Exception | None = None
-        transports = self._request_transports(url)
-        for index, proxy in enumerate(transports):
-            try:
-                result = await _request(proxy)
-            except UpstreamBackoff:
-                raise
-            except Exception as exc:
-                if not is_transient_transport_error(exc):
-                    last_error = exc
-                    break
-                last_error = exc
-                # An image CDN failing says nothing about the book site, so it
-                # must not push the *source's* transport into cooldown; that
-                # made the next page request try the dead direct path first.
-                if index + 1 == len(transports):
-                    break
-                logger.warning(
-                    "%s request failed for content image (%s); retrying %s",
-                    self._transport_label(proxy),
-                    type(exc).__name__,
-                    self._retry_transport_label(transports[index + 1]),
-                )
-                continue
-            if result is None:
+        try:
+            # A CDN failure must not demote the book site's proxy.
+            response = await self._request_with_retries(url, send, track_health=False)
+        except ProxyConfigError:
+            raise
+        except httpx.InvalidURL:
+            logger.warning("Invalid image URL in book source")
+            return None
+        except UpstreamBackoff:
+            if cover:  # Optional. The origin cooldown still applies.
                 return None
-            data, content_type = result
-            if not data or len(data) < 128:
-                return None
-            if self.engine:
-                decoded = self.engine.decode_content_image(data)
-                if decoded:
-                    data = decoded
-            return data, content_type
-        if last_error is not None:
-            # HTTPX timeouts stringify to "", which produced log lines ending in
-            # "…: " with no cause at all.
+            raise
+        except Exception as exc:
             logger.warning(
-                "Failed to fetch content image %s: %s",
-                url,
-                str(last_error).strip() or type(last_error).__name__,
+                "Failed to fetch %s from %s: %s",
+                "cover" if cover else "content image", self._origin(url),
+                str(exc.response.status_code) if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__,
             )
-        return None
+            return None
+        if response.status_code in (404, 410) or len(response.content) < 128:
+            return None
+        return response.content, response.headers.get("content-type", "")

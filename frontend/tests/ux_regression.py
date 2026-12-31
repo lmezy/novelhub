@@ -30,11 +30,14 @@ class Library:
         self.requests = []
         self.saves = []
         self.proxy = dict(enabled=False, http_proxy="", https_proxy="")
+        self.proxy_checks = []
+        self.check_result = dict(status_code=200, elapsed_ms=125, error=None)
         self.errors = {}
         self.delay = {}
         self.sources = [SOURCE]
         self.cookies = []
         self.import_rows = []
+        self.import_payloads = []
         self.tasks = []
         self.crawls = []
         self.failed_sources = set()
@@ -92,10 +95,20 @@ class Library:
             "/bookshelf/favorites/b/groups": {"group_ids": ["g"]},
             "/sync/book": {"book_id": "b"},
         }.get(path, [])
-        if path == "/admin/proxy":
+        if path == "/yuedu/preview":
+            assert "cookie" not in req.post_data_json
+            data = dict(count=len(self.sources), sources=self.sources)
+        elif path == "/yuedu/import":
+            self.import_payloads.append(req.post_data_json)
+            if req.post_data_json["scope"] == "global" and self.user["role"] == "user":
+                data = dict(status="pending_approval", imported=2, total=2, skipped=0)
+        elif path == "/admin/proxy":
             if req.method == "PUT":
                 self.proxy = req.post_data_json
             data = self.proxy
+        elif path == "/admin/proxy/test":
+            self.proxy_checks.append(req.post_data_json)
+            data = self.check_result
         elif path == "/progress" and req.method == "PUT":
             data = req.post_data_json
             self.saves.append(data)
@@ -674,6 +687,40 @@ async def manage_sources(browser):
         assert not lib.crawls
 
 
+async def preview_and_submit_import(browser):
+    lib = source_library()
+    async with open_page(browser, lib, "/settings?tab=yuedu") as page:
+        url = page.get_by_label("书源 URL", exact=True)
+        preview = page.get_by_role("button", name="预览", exact=True)
+        await expect(preview).to_be_disabled()
+        await url.fill("https://repo.test/old")
+        await page.locator("#yuedu-cookie").fill("sid=fixture")
+        await expect(page.get_by_text("本次列表中的每个书源", exact=False)).to_be_visible()
+        await preview.click()
+        await expect(page.get_by_text("预览：5 个书源")).to_be_visible()
+        await url.fill("https://repo.test/new")
+        await expect(page.get_by_text("预览：5 个书源")).to_have_count(0)
+        lib.delay["/yuedu/preview"] = 0.35
+        await preview.click()
+        await url.fill("https://repo.test/changed")
+        await expect(preview).to_be_enabled()
+        await page.wait_for_timeout(450)
+        await expect(page.get_by_text("预览：5 个书源")).to_have_count(0)
+        await expect(page.get_by_role("alert")).to_have_count(0)
+        sync = page.get_by_role("button", name="导入并同步", exact=False)
+        await expect(sync).to_be_visible()
+        await page.get_by_label("同时从分类", exact=False).uncheck()
+        await expect(sync).to_have_count(0)
+        await page.get_by_label("同时从分类", exact=False).check()
+        await page.get_by_label("保存范围").select_option("global")
+        await expect(sync).to_have_count(0)
+        await expect(page.locator("#yuedu-cookie")).to_have_count(0)
+        await page.get_by_role("button", name="提交全站书源审批").click()
+        await expect(page.get_by_text("已提交 2 个全站书源", exact=False)).to_be_visible()
+        assert len(lib.import_payloads) == 1 and "cookie" not in lib.import_payloads[0]
+        assert "/yuedu/import-task" not in lib.requests
+
+
 async def batch_import(browser):
     lib = source_library()
     lib.import_rows = [dict(id="alpha", status="imported"), dict(id="beta", status="updated"),
@@ -803,7 +850,11 @@ async def proxy_settings(browser):
         await expect(save).to_have_count(0)
         lib.errors.clear()
         await page.get_by_role("button", name="重试", exact=True).click()
+        check = page.get_by_role("button", name="测试代理", exact=True)
+        await expect(check).to_have_count(0)
         await page.get_by_role("switch", name="启用代理").check()
+        await check.click()
+        assert not lib.proxy_checks
         await save.click()
         await expect(page.get_by_role("alert")).to_contain_text("至少一个代理地址")
         assert lib.requests.count("/admin/proxy") == 2
@@ -812,6 +863,25 @@ async def proxy_settings(browser):
         await direct.uncheck()
         address = page.get_by_label("HTTPS 代理", exact=True)
         await address.fill("http://127.0.0.1:7890")
+        lib.delay["/admin/proxy/test"] = 0.3
+        await check.click()
+        await expect(save).to_be_disabled()
+        await expect(address).to_be_disabled()
+        await expect(page.get_by_text("HTTP 200")).to_be_visible()
+        await expect(page.get_by_text("125 ms", exact=False)).to_be_visible()
+        assert len(lib.proxy_checks) == 1 and not lib.proxy["enabled"]
+        assert lib.proxy_checks[0]["https_proxy"] == "http://127.0.0.1:7890"
+        await address.fill("http://127.0.0.1:7891")
+        await expect(page.get_by_text("HTTP 200")).to_have_count(0)
+        lib.check_result = dict(status_code=None, elapsed_ms=17, error="connect")
+        await check.click()
+        await expect(page.get_by_role("alert")).to_contain_text("后端容器")
+        await address.fill("http://127.0.0.1:7890")
+        lib.check_result = dict(status_code=403, elapsed_ms=51, error=None)
+        await check.click()
+        await expect(page.get_by_text("HTTP 403")).to_be_visible()
+        await expect(page.get_by_text("已收到 HTTP 错误响应", exact=False)).to_be_visible()
+        assert not lib.proxy["enabled"]
         lib.errors["/admin/proxy"] = 503
         await save.click()
         await expect(page.get_by_role("alert")).to_contain_text("暂时不可用")
@@ -834,7 +904,8 @@ async def main():
             for test in (desktop_exit, reading, long_chapter, details, comic_page, session_recovery,
                          search, passage_preview, find_in_chapter, find_in_late_chunk,
                          shelf_and_import, shelf_filters, library_browse, advanced_search,
-                         source_results, directory_recovery, manage_sources, batch_import, sync_selection,
+                         source_results, directory_recovery, manage_sources, preview_and_submit_import,
+                         batch_import, sync_selection,
                          sync_poll_recovery, rating_approval, existing_source_scope, saved_import_index_warning,
                          proxy_settings):
                 await test(browser)

@@ -18,7 +18,7 @@ from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlparse
 import asyncio
 import codecs
@@ -30,6 +30,45 @@ import re
 import time
 
 
+_Result = TypeVar("_Result")
+_ATTEMPTS_PER_ROUTE = 3
+
+
+class _RedirectCookies(httpx.Cookies):
+    """Keep an explicit Cookie header separate from server-scoped cookies."""
+
+    def __init__(self, request: httpx.Request):
+        super().__init__()
+        self.initial = request
+        self.supplied = {}
+        for part in request.headers.get("Cookie", "").split(";"):
+            name, sep, value = part.strip().partition("=")
+            if sep and name:
+                self.supplied[name] = value
+
+    def extract_cookies(self, response: httpx.Response) -> None:
+        super().extract_cookies(response)
+        # Once the server updates or expires a name, the normal jar owns
+        # its value, expiry and path on all subsequent hops.
+        if self.supplied:
+            for header in response.headers.get_list("set-cookie"):
+                self.supplied.pop(header.partition("=")[0].strip(), None)
+
+    def apply_to_redirect(self, request: httpx.Request) -> None:
+        if not self.supplied or request is self.initial:
+            return
+        old, new = self.initial.url, request.url
+        if (old.scheme, old.host, old.port) != (new.scheme, new.host, new.port):
+            self.supplied.clear()
+            return
+        # HTTPX drops the caller's raw Cookie header on every redirect.
+        # Never put these values in a domain jar shared with subdomains.
+        values = [f"{name}={value}" for name, value in self.supplied.items()]
+        if cookies := request.headers.get("Cookie"):
+            values.append(cookies)
+        request.headers["Cookie"] = "; ".join(values)
+
+
 class SourceHttpClient(httpx.AsyncClient):
     """Share TCP connections, but limit httpx cookies to one redirect chain.
 
@@ -39,14 +78,18 @@ class SourceHttpClient(httpx.AsyncClient):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self._redirect_cookies: ContextVar[httpx.Cookies] = ContextVar("redirect_cookies")
+        self._redirect_cookies: ContextVar[_RedirectCookies] = ContextVar("redirect_cookies")
+        self.event_hooks["request"].append(self._apply_redirect_cookies)
+
+    async def _apply_redirect_cookies(self, request: httpx.Request) -> None:
+        self._redirect_cookies.get().apply_to_redirect(request)
 
     @property
     def cookies(self) -> httpx.Cookies:
         return self._redirect_cookies.get(super().cookies)
 
     async def send(self, request: httpx.Request, **kwargs) -> httpx.Response:
-        token = self._redirect_cookies.set(httpx.Cookies())
+        token = self._redirect_cookies.set(_RedirectCookies(request))
         try:
             return await super().send(request, **kwargs)
         finally:
@@ -231,30 +274,70 @@ class TransportMixin:
             return [proxy]
         return self._ordered_transports(proxy)
 
-    async def _request_page(
-        self, url: str, request: Callable[[str | None], Awaitable[str]],
-    ) -> str:
-        transports = self._request_transports(url)
-        for index, proxy in enumerate(transports):
+    async def _request_with_retries(
+        self,
+        url: str,
+        send: Callable[[httpx.AsyncClient, str | None, int], Awaitable[_Result | None]],
+        *,
+        track_health: bool = True,
+    ) -> _Result:
+        """Choose a permitted route *after* each wait, including retries.
+
+        A handler returns None only when it has arranged a response retry.
+        Each route has three attempts. Even repeated admin edits cannot
+        extend a request past the original two-route budget.
+        """
+        attempts: dict[str | None, int] = {}
+        last_failure: Exception | None = None
+        budget = 2 * _ATTEMPTS_PER_ROUTE
+        for total in range(1, budget + 1):
+            await self._wait_for_request(url)
+            available = [
+                route for route in self._request_transports(url)
+                if attempts.get(route, 0) < _ATTEMPTS_PER_ROUTE
+            ]
+            if not available:
+                break
+            proxy = available[0]
+            attempt = attempts.get(proxy, 0)
+            attempts[proxy] = attempt + 1
+            client = await self._get_http_client(proxy)
             try:
-                html = await request(proxy)
+                result = await send(client, proxy, attempt)
             except Exception as exc:
                 if not is_transient_transport_error(exc):
                     raise
-                self._mark_transport_failure(proxy)
-                if index + 1 == len(transports):
+                # A pool wait timed out before a socket was acquired. Opening
+                # another pool would defeat the NAS connection limit. It also
+                # tells us nothing about the proxy or the site's reachability.
+                busy = isinstance(exc, httpx.PoolTimeout)
+                if not busy:
+                    await self._reset_http_client(proxy, client)
+                if attempts[proxy] < _ATTEMPTS_PER_ROUTE and total < budget:
+                    await asyncio.sleep((2 ** attempt) + random.uniform(0.5, 1.5))
+                    continue
+                if busy:
                     raise
+                if track_health:
+                    self._mark_transport_failure(proxy)
+                if len(available) == 1 or total == budget:
+                    raise
+                last_failure = exc
                 logger.warning(
                     "%s request failed for %s (%s), retrying %s",
                     self._transport_label(proxy),
                     str(httpx.URL(url).copy_with(userinfo=b"", query=None, fragment=None)),
                     type(exc).__name__,
-                    self._retry_transport_label(transports[index + 1]),
+                    self._retry_transport_label(available[1]),
                 )
                 continue
-            self._mark_transport_success(proxy)
-            return html
-        raise RuntimeError("No source transport available")
+            if result is not None:
+                if track_health:
+                    self._mark_transport_success(proxy)
+                return result
+        if last_failure is not None:
+            raise last_failure
+        raise RuntimeError("Source request retry limit reached")
 
     def _build_headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         """Build request headers from source config, cookies, and per-request extras."""
@@ -700,7 +783,7 @@ class TransportMixin:
     async def _retry_status(self, url: str, response, attempt: int) -> None:
         status = response.status_code
         self._observe_backoff(url, status, response.headers.get("Retry-After", ""))
-        if attempt == 2:
+        if attempt + 1 >= _ATTEMPTS_PER_ROUTE:
             raise UpstreamStatusError(status, url)
         await asyncio.sleep((2 ** attempt) + random.uniform(0.5, 1.5))
 
@@ -790,6 +873,7 @@ class TransportMixin:
             except UnicodeDecodeError:
                 continue
         return raw.decode("utf-8", errors="replace")
+
     async def _post(
         self,
         url: str,
@@ -798,9 +882,6 @@ class TransportMixin:
         charset: str | None = None,
     ) -> str:
         """HTTP POST with the same retry/proxy behavior as _get."""
-        import asyncio
-        import httpx
-
         if not url.startswith(("http://", "https://")):
             raise ValueError(f"Unsupported URL: {url}")
         clean_url, url_options = self._split_options_suffix(url)
@@ -819,133 +900,12 @@ class TransportMixin:
                 # helper (GET / webView) rather than being force-POSTed.
                 return await self._get(clean_url, charset=charset, request_headers=headers)
             url = clean_url
-        headers = self._build_headers(headers)
-
-        async def _request(proxy: str | None) -> str:
-            nonlocal headers
-            last_error: Exception | None = None
-            for attempt in range(3):
-                client = None
-                try:
-                    await self._wait_for_request(url)
-                    client = await self._get_http_client(proxy)
-                    if isinstance(body, str):
-                        content_type = headers.get("Content-Type", "").lower()
-                        if "json" in content_type:
-                            resp = await client.post(url, content=body, headers=headers)
-                        else:
-                            resp = await client.post(url, data=body, headers=headers)
-                    elif body is None:
-                        resp = await client.post(url, headers=headers)
-                    else:
-                        resp = await client.post(url, json=body, headers=headers)
-
-                    # 403 is the WAF/challenge gate, which a browser can clear.
-                    # 5xx (incl. Cloudflare's 520-527) is an upstream failure:
-                    # retrying it is useful, rendering it in Chromium is not --
-                    # the browser just renders the same error page, which cost a
-                    # Chromium launch (and ~50s) per request while 要撸小说 was
-                    # answering 520.
-                    if resp.status_code == 403:
-                        if attempt < 2:
-                            headers = self._with_403_fallback(headers)
-                            await asyncio.sleep(1.0 + random.uniform(0.5, 1.0))
-                            continue
-                        try:
-                            browser_html = await self._get_with_web_js(
-                                url,
-                                request_headers=headers,
-                                fallback_http=False,
-                            )
-                        except UpstreamStatusError:
-                            raise
-                        except RuntimeError as exc:
-                            if "anti-bot/captcha" in str(exc):
-                                raise
-                            browser_html = None
-                            logger.warning(
-                                "Browser fallback failed for %s: %s",
-                                url,
-                                exc,
-                            )
-                        except Exception as exc:
-                            browser_html = None
-                            logger.warning(
-                                "Browser fallback failed for %s: %s",
-                                url,
-                                exc,
-                            )
-                        if browser_html:
-                            return browser_html
-                        raise self._blocked_page_error(url)
-                    if self._is_transient_upstream_status(resp.status_code):
-                        await self._retry_status(url, resp, attempt)
-                        continue
-                    resp.raise_for_status()
-                    self._capture_cookie_jar(resp)
-                    text = self._response_text(resp, self._request_charset(charset))
-                    if self._is_blocked_page(text):
-                        if attempt == 0:
-                            headers = self._with_403_fallback(headers)
-                            await asyncio.sleep(1.0 + random.uniform(0.5, 1.5))
-                            continue
-                        try:
-                            browser_html = await self._get_with_web_js(
-                                url,
-                                request_headers=headers,
-                                fallback_http=False,
-                            )
-                        except UpstreamStatusError:
-                            raise
-                        except RuntimeError as exc:
-                            if "anti-bot/captcha" in str(exc):
-                                raise
-                            browser_html = None
-                            logger.warning(
-                                "Browser fallback failed for %s: %s",
-                                url,
-                                exc,
-                            )
-                        except Exception as exc:
-                            browser_html = None
-                            logger.warning(
-                                "Browser fallback failed for %s: %s",
-                                url,
-                                exc,
-                            )
-                        if browser_html:
-                            return browser_html
-                        raise self._blocked_page_error(url)
-                    return text
-                except httpx.RequestError as exc:
-                    if isinstance(exc, httpx.TransportError):
-                        await self._reset_http_client(proxy, client)
-                    last_error = exc
-                    if attempt < 2:
-                        await asyncio.sleep((2 ** attempt) + random.uniform(0.5, 1.5))
-                except Exception as exc:
-                    # AnyIO stream errors from a half-dead pooled socket are
-                    # not httpx errors, so they need the same retry path.
-                    if not is_transient_transport_error(exc):
-                        raise
-                    await self._reset_http_client(proxy, client)
-                    last_error = exc
-                    if attempt < 2:
-                        await asyncio.sleep((2 ** attempt) + random.uniform(0.5, 1.5))
-
-            if last_error is not None:
-                raise last_error
-            raise RuntimeError(f"Request failed after retries: {url}")
-
-        return await self._request_page(url, _request)
+        return await self._request_page(url, self._build_headers(headers), charset, post=True, body=body)
 
     async def _get(
         self, url: str, charset: str | None = None, *, request_headers: dict[str, str] | None = None,
     ) -> str:
         """HTTP GET with cookie, headers from config, rate limiting, and cookie jar."""
-        import asyncio
-        import httpx
-
         if not url.startswith(("http://", "https://")):
             raise ValueError(f"Unsupported URL: {url}")
         # A source may append ``,{"webView":true}`` / ``,{"method":"POST",...}``
@@ -980,160 +940,81 @@ class TransportMixin:
             url = clean_url
             if url_options.get("charset"):
                 charset = url_options.get("charset")
-        headers = self._build_headers(request_headers)
+        return await self._request_page(url, self._build_headers(request_headers), charset)
 
-        async def _request(proxy: str | None) -> str:
-            nonlocal headers
-            last_error: Exception | None = None
-            # Set when a polluted system DNS forced a DoH-resolved IP rewrite.
-            doh_target: tuple[str, str] | None = None
-            for attempt in range(3):
-                client = None
-                try:
-                    await self._wait_for_request(url)
-                    client = await self._get_http_client(proxy)
-                    req_url = url
-                    req_headers = headers
-                    if doh_target is not None:
-                        req_url, original_host = doh_target
-                        req_headers = dict(headers)
-                        req_headers["Host"] = original_host
-                    resp = await client.get(req_url, headers=req_headers)
-                    # 403 is the WAF/challenge gate, which a browser can clear.
-                    # 5xx (incl. Cloudflare's 520-527) is an upstream failure:
-                    # see :meth:`_is_transient_upstream_status`.
-                    if resp.status_code == 403:
-                        if attempt < 2:
-                            headers = self._with_403_fallback(headers)
-                            await asyncio.sleep(1.0 + random.uniform(0.5, 1.0))
-                            continue
-                        try:
-                            browser_html = await self._get_with_web_js(
-                                url,
-                                request_headers=headers,
-                                fallback_http=False,
-                            )
-                        except UpstreamStatusError:
+    async def _request_page(
+        self, url: str, headers: dict[str, str], charset: str | None,
+        *, post: bool = False, body: Any = None,
+    ) -> str:
+        doh_target: tuple[str, str] | None = None
+
+        async def send(client: httpx.AsyncClient, proxy: str | None, attempt: int) -> str | None:
+            nonlocal headers, doh_target
+            if post:
+                if isinstance(body, str):
+                    if "json" in headers.get("Content-Type", "").lower():
+                        resp = await client.post(url, content=body, headers=headers)
+                    else:
+                        resp = await client.post(url, data=body, headers=headers)
+                elif body is None:
+                    resp = await client.post(url, headers=headers)
+                else:
+                    resp = await client.post(url, json=body, headers=headers)
+            else:
+                # A previously resolved direct address must never replace
+                # the hostname on a subsequent proxied attempt.
+                if proxy is None and doh_target:
+                    address, host = doh_target
+                    resp = await client.get(address, headers={**headers, "Host": host})
+                else:
+                    try:
+                        resp = await client.get(url, headers=headers)
+                    except httpx.ConnectError as exc:
+                        if proxy is not None or attempt + 1 >= _ATTEMPTS_PER_ROUTE:
                             raise
-                        except RuntimeError as exc:
-                            if "anti-bot/captcha" in str(exc):
-                                raise
-                            browser_html = None
-                            logger.warning(
-                                "Browser fallback failed for %s: %s",
-                                url,
-                                exc,
-                            )
-                        except Exception as exc:
-                            browser_html = None
-                            logger.warning(
-                                "Browser fallback failed for %s: %s",
-                                url,
-                                exc,
-                            )
-                        if browser_html:
-                            return browser_html
-                        # The WAF blocked plain HTTP *and* the browser could not
-                        # clear the challenge.  Surface a clear hint instead of a
-                        # bare httpx 403 that hides the real cause.
-                        raise self._blocked_page_error(url)
-                    if self._is_transient_upstream_status(resp.status_code):
-                        await self._retry_status(url, resp, attempt)
-                        continue
-                    resp.raise_for_status()
-                    self._capture_cookie_jar(resp)
-                    text = self._response_text(resp, self._request_charset(charset))
-                    if self._is_blocked_page(text):
-                        if attempt == 0:
-                            headers = self._with_403_fallback(headers)
-                            await asyncio.sleep(1.0 + random.uniform(0.5, 1.5))
-                            continue
-                        try:
-                            browser_html = await self._get_with_web_js(
-                                url,
-                                request_headers=headers,
-                                fallback_http=False,
-                            )
-                        except UpstreamStatusError:
-                            raise
-                        except RuntimeError as exc:
-                            if "anti-bot/captcha" in str(exc):
-                                raise
-                            browser_html = None
-                            logger.warning(
-                                "Browser fallback failed for %s: %s",
-                                url,
-                                exc,
-                            )
-                        except Exception as exc:
-                            browser_html = None
-                            logger.warning(
-                                "Browser fallback failed for %s: %s",
-                                url,
-                                exc,
-                            )
-                        if browser_html:
-                            return browser_html
-                        raise self._blocked_page_error(url)
-                    return text
-                except httpx.ConnectError as exc:
-                    # DNS pollution bypass: when the direct connect fails and
-                    # the system resolver is poisoned (or the site is simply
-                    # unreachable by name), resolve via DoH and retry with the
-                    # real IP plus an explicit Host header. Only used without
-                    # a proxy, since a proxy resolves the name itself.
-                    if (
-                        proxy is None
-                        and doh_target is None
-                        and isinstance(exc, httpx.ConnectError)
-                    ):
                         hostname = urlparse(url).hostname or ""
-                        needs_doh = bool(hostname) and (
-                            self._looks_polluted(hostname)
-                            or "Name or service not known" in str(exc)
+                        if hostname and (
+                            "Name or service not known" in str(exc)
                             or "getaddrinfo failed" in str(exc)
                             or "Temporary failure in name resolution" in str(exc)
-                        )
-                        if needs_doh:
-                            ip = await self._resolve_via_doh(hostname)
-                            rewritten = self._doh_rewrite(url) if ip else None
-                            if rewritten:
-                                doh_target = rewritten
-                                logger.warning(
-                                    "DNS pollution detected for %s; retrying via %s",
-                                    hostname,
-                                    rewritten[0],
-                                )
-                                continue
-                    # A dropped/stale socket must not be reused by the retry.
-                    await self._reset_http_client(proxy, client)
-                    last_error = exc
-                    if attempt < 2:
-                        await asyncio.sleep((2 ** attempt) + random.uniform(0.5, 1.5))
-                except httpx.RequestError as exc:
-                    if isinstance(exc, httpx.TransportError):
-                        # The pooled connection hung (proxy restarted, upstream
-                        # node vanished). Drop it so the retry dials fresh
-                        # instead of burning another read timeout.
-                        await self._reset_http_client(proxy, client)
-                    last_error = exc
-                    if attempt < 2:
-                        await asyncio.sleep((2 ** attempt) + random.uniform(0.5, 1.5))
-                except Exception as exc:
-                    # A socket that dies under an in-flight request surfaces as
-                    # an AnyIO stream error (``ClosedResourceError``, ``pop
-                    # from an empty deque``) rather than an httpx one.  Without
-                    # this branch the book/chapter failed outright instead of
-                    # dialing again on a fresh connection.
-                    if not is_transient_transport_error(exc):
+                            or await asyncio.to_thread(self._looks_polluted, hostname)
+                        ):
+                            if await self._resolve_via_doh(hostname):
+                                doh_target = self._doh_rewrite(url)
+                                if doh_target:
+                                    return None
                         raise
-                    await self._reset_http_client(proxy, client)
-                    last_error = exc
-                    if attempt < 2:
-                        await asyncio.sleep((2 ** attempt) + random.uniform(0.5, 1.5))
 
-            if last_error is not None:
-                raise last_error
-            raise RuntimeError(f"Request failed after retries: {url}")
+            if self._is_transient_upstream_status(resp.status_code):
+                await self._retry_status(url, resp, attempt)
+                return None
 
-        return await self._request_page(url, _request)
+            if resp.status_code == 403:
+                retry = attempt + 1 < _ATTEMPTS_PER_ROUTE
+            else:
+                resp.raise_for_status()
+                self._capture_cookie_jar(resp)
+                text = self._response_text(resp, self._request_charset(charset))
+                if not self._is_blocked_page(text):
+                    return text
+                retry = attempt == 0
+
+            if retry:
+                headers = self._with_403_fallback(headers)
+                await asyncio.sleep(1.0 + random.uniform(0.5, 1.0))
+                return None
+            try:
+                browser_html = await self._get_with_web_js(
+                    url, request_headers=headers, fallback_http=False,
+                )
+                if browser_html:
+                    return browser_html
+            except UpstreamStatusError:
+                raise
+            except Exception as exc:
+                if isinstance(exc, RuntimeError) and "anti-bot/captcha" in str(exc):
+                    raise
+                logger.warning("Browser fallback failed for %s: %s", self._origin(url), type(exc).__name__)
+            raise self._blocked_page_error(url)
+
+        return await self._request_with_retries(url, send)

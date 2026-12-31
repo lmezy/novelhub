@@ -219,6 +219,7 @@ const yueduCookie = ref("")
 const yueduDiscover = ref(true)
 const yueduIsR18 = ref(false)
 const yueduScope = ref("personal")
+const yueduRequiresApproval = computed(() => yueduScope.value === "global" && !auth.isAdmin)
 const yueduShowContributor = ref(true)
 const yueduExcludeTags = ref("耽美, BL")
 const yueduExcludeCategories = ref("")
@@ -245,21 +246,42 @@ async function loadSourcePanel() {
   }
 }
 const yueduError = ref("")
+const yueduPreviewError = ref("")
 const yueduPreview = ref<any>(null)
+const yueduCanSubmit = computed(() => !yueduPreviewing.value && !!(yueduUrl.value.trim() || yueduJsonText.value.trim()))
+let previewController: AbortController | undefined
+
+function clearYueduErrors() {
+  yueduPreviewError.value = ""
+  yueduError.value = ""
+  yueduSyncError.value = ""
+}
+
+function yueduPayload(preview = false) {
+  return {
+    url: yueduUrl.value.trim() || undefined,
+    json_text: yueduJsonText.value.trim() || undefined,
+    scope: yueduScope.value,
+    show_contributor: yueduShowContributor.value,
+    is_r18: yueduIsR18.value,
+    cookie: preview || yueduRequiresApproval.value ? undefined : yueduCookie.value.trim() || undefined,
+  }
+}
+
+watch([yueduUrl, yueduJsonText, yueduScope], () => {
+  previewController?.abort()
+  clearYueduErrors()
+  yueduPreview.value = null
+  yueduResult.value = null
+})
+onUnmounted(() => previewController?.abort())
 
 async function yueduImport() {
-  yueduError.value = ""
+  clearYueduErrors()
   yueduResult.value = null
   yueduImporting.value = true
   try {
-    const body: any = {}
-    if (yueduUrl.value) body.url = yueduUrl.value
-    if (yueduJsonText.value) body.json_text = yueduJsonText.value
-    body.is_r18 = yueduIsR18.value
-    body.scope = yueduScope.value
-    body.show_contributor = yueduShowContributor.value
-    if (yueduCookie.value.trim()) body.cookie = yueduCookie.value.trim()
-    yueduResult.value = await api.post("/yuedu/import", body)
+    yueduResult.value = await api.post("/yuedu/import", yueduPayload())
     yueduCookie.value = ""
     if (
       yueduResult.value.status !== "pending_approval" &&
@@ -278,19 +300,16 @@ async function yueduImport() {
 }
 
 async function yueduImportAndSync() {
-  yueduSyncError.value = ""
+  clearYueduErrors()
   yueduSyncResult.value = null
   yueduSyncImporting.value = true
   try {
-    const body: any = { discover: yueduDiscover.value, is_r18: yueduIsR18.value }
-    body.scope = yueduScope.value
-    body.show_contributor = yueduShowContributor.value
-    body.exclude_tags = splitFilterText(yueduExcludeTags.value)
-    body.exclude_categories = splitFilterText(yueduExcludeCategories.value)
-    if (yueduUrl.value) body.url = yueduUrl.value
-    if (yueduJsonText.value) body.json_text = yueduJsonText.value
-    if (yueduCookie.value.trim()) body.cookie = yueduCookie.value.trim()
-    yueduSyncResult.value = await api.post("/yuedu/import-task", body)
+    yueduSyncResult.value = await api.post("/yuedu/import-task", {
+      ...yueduPayload(),
+      discover: yueduDiscover.value,
+      exclude_tags: splitFilterText(yueduExcludeTags.value),
+      exclude_categories: splitFilterText(yueduExcludeCategories.value),
+    })
     yueduCookie.value = ""
     if (yueduSyncResult.value?.tasks?.length) {
       await crawlStore.setTask(yueduSyncResult.value.tasks[0])
@@ -304,19 +323,20 @@ async function yueduImportAndSync() {
 }
 
 async function yueduPreviewAction() {
-  yueduError.value = ""
+  const controller = new AbortController()
+  previewController = controller
+  clearYueduErrors()
   yueduPreview.value = null
   yueduPreviewing.value = true
   try {
-    const body: any = {}
-    if (yueduUrl.value) body.url = yueduUrl.value
-    if (yueduJsonText.value) body.json_text = yueduJsonText.value
-    body.scope = yueduScope.value
-    body.show_contributor = yueduShowContributor.value
-    yueduPreview.value = await api.post("/yuedu/preview", body)
+    const preview = await api.post("/yuedu/preview", yueduPayload(true), controller.signal)
+    if (!controller.signal.aborted) yueduPreview.value = preview
   } catch (e) {
-    yueduError.value = e instanceof Error ? e.message : i18n.t('admin_preview_failed')
+    if (!controller.signal.aborted) {
+      yueduPreviewError.value = e instanceof Error ? e.message : i18n.t('admin_preview_failed')
+    }
   } finally {
+    previewController = undefined
     yueduPreviewing.value = false
   }
 }
@@ -1186,14 +1206,27 @@ onUnmounted(() => {
           <h2 class="text-base font-bold mb-1">{{ i18n.t('admin_yuedu_title') }}</h2>
           <p class="text-xs text-muted dark:text-gray-400 mb-5">{{ i18n.t('admin_yuedu_hint') }}</p>
 
-          <div class="space-y-4">
+          <fieldset :disabled="yueduImporting || yueduSyncImporting" class="space-y-4 min-w-0">
             <div>
-              <label class="block text-xs font-medium mb-1.5">{{ i18n.t('admin_yuedu_source_url_label') }}</label>
-              <input v-model="yueduUrl" :placeholder="i18n.t('admin_yuedu_url_placeholder')" class="w-full px-3 py-2.5 rounded border border-border dark:border-gray-700 text-sm bg-paper dark:bg-gray-800 focus:ring-2 focus:ring-accent/30 focus:border-accent" />
+              <label for="yuedu-url" class="block text-xs font-medium mb-1.5">{{ i18n.t('admin_yuedu_source_url_label') }}</label>
+              <input id="yuedu-url" v-model="yueduUrl" :placeholder="i18n.t('admin_yuedu_url_placeholder')" class="w-full px-3 py-2.5 rounded border border-border dark:border-gray-700 text-sm bg-paper dark:bg-gray-800 focus:ring-2 focus:ring-accent/30 focus:border-accent" />
             </div>
             <div>
-              <label class="block text-xs font-medium mb-1.5">{{ i18n.t('admin_yuedu_advanced_json_placeholder') }}</label>
-              <textarea v-model="yueduJsonText" :placeholder="i18n.t('admin_yuedu_advanced_json_placeholder')" rows="4" class="w-full px-3 py-2 rounded border border-border dark:border-gray-700 text-sm bg-paper dark:bg-gray-800 resize-y font-mono text-xs" />
+              <label for="yuedu-json" class="block text-xs font-medium mb-1.5">{{ i18n.t('admin_yuedu_json_label') }}</label>
+              <textarea id="yuedu-json" v-model="yueduJsonText" :placeholder="i18n.t('admin_yuedu_advanced_json_placeholder')" rows="4" class="w-full px-3 py-2 rounded border border-border dark:border-gray-700 text-sm bg-paper dark:bg-gray-800 resize-y font-mono text-xs" />
+            </div>
+            <div class="space-y-2">
+              <button @click="yueduPreviewAction" :disabled="!yueduCanSubmit"
+                class="px-3 py-2 rounded border border-accent text-accent text-sm hover:bg-accent/10 disabled:opacity-50">
+                {{ yueduPreviewing ? i18n.t('admin_loading') : i18n.t('admin_yuedu_btn_preview') }}
+              </button>
+              <div v-if="yueduPreview" class="p-3 rounded bg-blue-50 dark:bg-blue-950 text-sm">
+                <p role="status" class="font-medium">{{ i18n.t('admin_yuedu_preview_count', { n: yueduPreview.count }) }}</p>
+                <ul class="max-h-40 overflow-y-auto break-words text-xs leading-6">
+                  <li v-for="s in yueduPreview.sources" :key="s.url">{{ s.name }}</li>
+                </ul>
+              </div>
+              <p v-if="yueduPreviewError" role="alert" class="text-sm text-red-600 dark:text-red-400">{{ yueduPreviewError }}</p>
             </div>
             <div class="flex items-center gap-2">
               <input type="checkbox" id="yuedu-r18" v-model="yueduIsR18" class="rounded" />
@@ -1211,21 +1244,23 @@ onUnmounted(() => {
               </label>
             </div>
 
-            <div>
+            <div v-if="!yueduRequiresApproval">
               <label for="yuedu-cookie" class="block text-xs font-medium mb-1.5">{{ i18n.t('admin_yuedu_cookie_label') }}</label>
               <textarea
                 id="yuedu-cookie"
                 v-model="yueduCookie"
                 :placeholder="i18n.t('admin_yuedu_cookie_placeholder')"
                 rows="2"
+                autocomplete="off" spellcheck="false"
                 class="w-full px-3 py-2 rounded border border-border dark:border-gray-700 text-sm bg-paper dark:bg-gray-800 resize-y font-mono text-xs"
               ></textarea>
+              <p v-if="yueduCookie.trim()" class="mt-1 text-xs leading-relaxed text-amber-700 dark:text-amber-400">{{ i18n.t('admin_yuedu_cookie_hint') }}</p>
             </div>
-            <label class="inline-flex items-center gap-2 text-xs text-muted dark:text-gray-400 cursor-pointer">
+            <label v-if="!yueduRequiresApproval" class="inline-flex items-center gap-2 text-xs text-muted dark:text-gray-400 cursor-pointer">
               <input type="checkbox" v-model="yueduDiscover" class="rounded" />
               {{ i18n.t('admin_yuedu_discover_label') }}
             </label>
-            <div v-if="yueduDiscover" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div v-if="!yueduRequiresApproval && yueduDiscover" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label class="block">
                 <span class="block text-xs font-medium mb-1.5">{{ i18n.t('admin_exclude_tags') }}</span>
                 <input v-model="yueduExcludeTags" :placeholder="i18n.t('admin_exclude_tags_placeholder')" class="w-full px-3 py-2 rounded border border-border dark:border-gray-700 text-sm bg-paper dark:bg-gray-800" />
@@ -1236,20 +1271,21 @@ onUnmounted(() => {
               </label>
             </div>
             <button
+              v-if="!yueduRequiresApproval && yueduDiscover"
               @click="yueduImportAndSync"
-              :disabled="yueduSyncImporting || yueduImporting"
+              :disabled="!yueduCanSubmit"
               class="w-full py-3 rounded-lg border border-accent text-accent font-semibold hover:bg-accent/10 disabled:opacity-50 transition-all text-sm"
             >{{ yueduSyncImporting ? i18n.t('admin_yuedu_importing_sync') : i18n.t('admin_yuedu_import_sync_btn') }}</button>
 
-            <p v-if="yueduSyncError" class="text-sm text-red-600">{{ yueduSyncError }}</p>
+            <p v-if="yueduSyncError" role="alert" class="text-sm text-red-600 dark:text-red-400">{{ yueduSyncError }}</p>
 
-            <button @click="yueduImport" :disabled="yueduImporting || yueduSyncImporting"
+            <button @click="yueduImport" :disabled="!yueduCanSubmit"
               class="w-full py-3 rounded-lg bg-accent text-white font-semibold hover:opacity-90 disabled:opacity-50 transition-all text-sm">
               {{ yueduImporting ? '...' : (yueduScope === 'global' ? (auth.isAdmin ? i18n.t('admin_yuedu_import_global') : i18n.t('admin_yuedu_submit_global')) : i18n.t('admin_yuedu_import_personal')) }}
             </button>
 
-            <p v-if="yueduError" class="text-sm text-red-600 mt-3">{{ yueduError }}</p>
-            <div v-if="yueduResult" class="mt-3 p-3 rounded bg-green-50 dark:bg-green-950 text-sm">
+            <p v-if="yueduError" role="alert" class="text-sm text-red-600 dark:text-red-400">{{ yueduError }}</p>
+            <div v-if="yueduResult" role="status" class="mt-3 p-3 rounded bg-green-50 dark:bg-green-950 text-sm">
               <p class="font-medium">
                 {{ yueduResult.status === 'pending_approval'
                   ? i18n.t('admin_yuedu_pending_approval', { n: yueduResult.imported })
@@ -1263,24 +1299,7 @@ onUnmounted(() => {
                 class="mt-3 px-3 py-1.5 rounded bg-accent text-white text-xs font-medium"
               >{{ i18n.t('admin_yuedu_go_sync') }}</button>
             </div>
-
-            <details class="mt-3">
-              <summary class="text-xs text-muted dark:text-gray-400 cursor-pointer hover:text-ink">{{ i18n.t('admin_yuedu_advanced') }}</summary>
-              <div class="mt-3 space-y-3">
-                <div class="flex gap-3">
-                  <button @click="yueduPreviewAction" :disabled="yueduPreviewing" class="px-3 py-1.5 rounded border border-border dark:border-gray-700 text-xs hover:bg-gray-50 dark:hover:bg-gray-800 disabled:opacity-50">
-                    {{ yueduPreviewing ? '...' : i18n.t('admin_yuedu_btn_preview') }}
-                  </button>
-                </div>
-                <div v-if="yueduPreview" class="p-2 rounded bg-blue-50 dark:bg-blue-950 text-xs">
-                  <p class="font-medium mb-1">{{ i18n.t('admin_yuedu_preview_count', { n: yueduPreview.count }) }}</p>
-                  <div class="max-h-32 overflow-y-auto">
-                    <p v-for="(s, i) in yueduPreview.sources" :key="i">{{ s.name }}</p>
-                  </div>
-                </div>
-              </div>
-            </details>
-          </div>
+          </fieldset>
         </div>
       </section>
 

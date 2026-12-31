@@ -1,22 +1,31 @@
 import json
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 from bs4 import BeautifulSoup
+from fastapi import HTTPException
+from sqlalchemy import event, func, select
 
 from app.api.routes.yuedu import (
     YueduImportSyncRequest,
     YueduImportRequest,
     _fetch_sources_from_url,
+    _load_import_sources,
+    _load_sources_from_text,
     _make_source_id,
     _normalize_import_url,
     _parse_yckceo_listing_ids,
     import_and_sync_all,
     import_yuedu_sources,
+    import_yuedu_sources_as_tasks,
     preview_yuedu_sources,
 )
+from app.core.clock import naive_now
+from app.models import Cookie, CrawlTask, Source, SourceChange
+from app.services.proxy_config import ProxyConfigError
 from app.services.sync import SyncService
 
 
@@ -70,6 +79,112 @@ def test_parse_yckceo_listing_ids():
         "lxml",
     )
     assert _parse_yckceo_listing_ids(soup) == ["7630", "7657"]
+
+
+@pytest.mark.asyncio
+async def test_listing_prefers_batches_over_per_row_links():
+    listing = "".join(
+        f'<input name="ids[]" value="{i}"><a href="/json/{i}.json">import</a>'
+        for i in range(1, 102)
+    )
+    listing += '<input name="ids[]" value="101"><input name="ids[]" value="invalid">'
+    url = "https://www.yckceo.com/yuedu/shuyuan/index.html"
+    seen = []
+
+    async def fetch(target, **kwargs):
+        seen.append(target)
+        if target == url:
+            return fake_response(listing, target)
+        assert "/shuyuan/jsons?id=" in target
+        ids = target.split("?id=")[1].split("-")
+        payload = [{"bookSourceName": i, "bookSourceUrl": f"https://{i}.test"} for i in ids]
+        return fake_response(json.dumps(payload), target)
+
+    with patch("app.api.routes.yuedu._fetch_response", side_effect=fetch):
+        sources = await _fetch_sources_from_url(url)
+    assert len(seen) == 3 and seen[-1].endswith("?id=101")
+    assert [src["bookSourceName"] for src in sources] == [str(i) for i in range(1, 102)]
+
+
+@pytest.mark.asyncio
+async def test_nested_repository_cycle_redirects_and_latest_rule():
+    root = "https://repo.test/"
+    seen = []
+
+    async def fetch(url, **kwargs):
+        assert url not in seen
+        seen.append(url)
+        if url == root:
+            return fake_response(
+                json.dumps({"sourceUrls": [root, "a.json", "b.json", "./a.json#part"]}),
+                root + "dir/list.json",
+            )
+        if url.endswith("a.json"):
+            return fake_response(
+                '<a href="list.json">back</a><input id="jsonurl" value="./c.json">', url,
+            )
+        timestamp = 20 if url.endswith("b.json") else 10
+        return fake_response("\ufeff" + json.dumps([{
+            "bookSourceName": "Book", "bookSourceUrl": "https://book.test", "lastUpdateTime": timestamp,
+        }]), url)
+
+    with patch("app.api.routes.yuedu._fetch_response", side_effect=fetch):
+        sources = await _load_sources_from_text(json.dumps({"sourceUrls": [root, root]}))
+    assert seen == [root, root + "dir/a.json", root + "dir/c.json", root + "dir/b.json"]
+    assert len(sources) == 1 and sources[0]["lastUpdateTime"] == 20
+
+
+@pytest.mark.asyncio
+async def test_encoded_legado_link_preserves_signed_values_and_inner_ua_flag():
+    from urllib.parse import quote
+
+    target = "https://repo.test/book.json?sig=a%2Bb%26c%3D&path=x%2Fy"
+    url = "legado://import/bookSource?src=" + quote(target + "#requestWithoutUA", safe="")
+    result = fake_response('[{"bookSourceUrl":"https://book.test"}]', target)
+    with patch("app.api.routes.yuedu._fetch_response", AsyncMock(return_value=result)) as fetch:
+        assert len(await _fetch_sources_from_url(url)) == 1
+    fetch.assert_awaited_once_with(target, headers={"User-Agent": "null"})
+    with pytest.raises(ValueError):
+        _normalize_import_url("yuedu://booksource/importonline?src=file%3A%2F%2Ftest")
+
+
+@pytest.mark.asyncio
+async def test_changing_query_cycle_reports_error_before_writing(mock_db):
+    calls = []
+
+    async def fetch(url, **kwargs):
+        calls.append(url)
+        return fake_response(json.dumps({"sourceUrls": [f"?step={len(calls)}"]}), url)
+
+    with (
+        patch("app.api.routes.yuedu._MAX_IMPORT_LINKS", 3),
+        patch("app.api.routes.yuedu._fetch_response", side_effect=fetch),
+        pytest.raises(HTTPException) as caught,
+    ):
+        await import_yuedu_sources(
+            YueduImportRequest(url="https://repo.test/list"),
+            SimpleNamespace(id="reader", role="user"), mock_db,
+        )
+    assert len(calls) == 3 and caught.value.status_code == 400
+    assert "循环引用" in caught.value.detail
+    mock_db.add.assert_not_called()
+    mock_db.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_import_errors_are_actionable_and_omit_credentials():
+    url = "https://repo.test/book.json?token=private"
+    status = httpx.Response(403, request=httpx.Request("GET", url))
+    for exc, code, expected in (
+        (httpx.HTTPStatusError(url, request=status.request, response=status), 502, "403"),
+        (httpx.ReadTimeout(""), 502, "超时"),
+        (ProxyConfigError("代理配置文件格式错误"), 503, "代理配置"),
+    ):
+        with patch("app.api.routes.yuedu._fetch_response", side_effect=exc):
+            with pytest.raises(HTTPException) as caught:
+                await _load_import_sources(YueduImportRequest(url=url))
+            assert caught.value.status_code == code
+            assert expected in caught.value.detail and "private" not in caught.value.detail
 
 
 @pytest.mark.asyncio
@@ -162,8 +277,6 @@ async def test_fetch_sources_from_json_object_with_source_urls():
 
 @pytest.mark.asyncio
 async def test_load_sources_from_text_accepts_url():
-    from app.api.routes.yuedu import _load_sources_from_text
-
     async def fake_fetch(url: str, timeout: float = 30.0, headers: dict | None = None):
         return fake_response(
             json.dumps(
@@ -181,19 +294,18 @@ async def test_load_sources_from_text_accepts_url():
 
 @pytest.mark.asyncio
 async def test_load_sources_from_text_skips_html_parser_for_cookie_text():
-    from app.api.routes.yuedu import _load_sources_from_text
-
-    with patch("app.api.routes.yuedu._load_sources_from_html", AsyncMock()) as parse_html:
+    with patch("app.api.routes.yuedu._load_sources_from_html") as parse_html:
         sources = await _load_sources_from_text(
             "server_name_session=708a51e1dbbab4fad1062dc28739af2c; theme=light"
         )
 
     assert sources == []
-    parse_html.assert_not_awaited()
+    parse_html.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_import_yuedu_sources_falls_back_to_url_when_json_text_is_cookie(mock_db):
+    mock_db.scalars = AsyncMock(return_value=[])
     source = {"bookSourceName": "Alice", "bookSourceUrl": "https://www.alicesw.com"}
     import_url = "https://www.yckceo.com/yuedu/shuyuan/json/id/7585.json"
 
@@ -218,7 +330,7 @@ async def test_import_yuedu_sources_falls_back_to_url_when_json_text_is_cookie(m
 @pytest.mark.asyncio
 async def test_import_yuedu_sources_saves_cookie_for_new_source(mock_db):
     source = {"bookSourceName": "Cookie source", "bookSourceUrl": "https://cookie.example"}
-    mock_db.scalar = AsyncMock(return_value=None)
+    mock_db.scalars = AsyncMock(return_value=[])
 
     with (
         patch("app.api.routes.yuedu._fetch_sources_from_url", AsyncMock(return_value=[source])),
@@ -234,10 +346,10 @@ async def test_import_yuedu_sources_saves_cookie_for_new_source(mock_db):
         )
 
     assert result.imported == 1
-    saved_cookie = mock_db.add.call_args_list[-1].args[0]
+    saved_cookie, = (call.args[0] for call in mock_db.add.call_args_list if isinstance(call.args[0], Cookie))
     assert saved_cookie.source == _make_source_id("Cookie source", "https://cookie.example", "u1")
     assert saved_cookie.cookie_data == "encrypted"
-    assert mock_db.commit.await_count == 2
+    mock_db.commit.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -264,6 +376,7 @@ async def test_preview_yuedu_sources_falls_back_to_url_when_json_text_is_cookie(
 
 @pytest.mark.asyncio
 async def test_import_yuedu_sources_imports_yckceo_listing(mock_db):
+    mock_db.scalars = AsyncMock(return_value=[])
     listing = """
     <html><body>
       <input type="checkbox" class="class_one" name="ids[]" value="7630">
@@ -368,7 +481,7 @@ async def test_import_yuedu_sources_updates_newer_existing_source(mock_db):
         owner_id="u1",
         submitter_id=None,
     )
-    mock_db.get = AsyncMock(return_value=existing)
+    mock_db.scalars = AsyncMock(return_value=[existing])
 
     with patch(
         "app.api.routes.yuedu._fetch_sources_from_url",
@@ -384,6 +497,89 @@ async def test_import_yuedu_sources_updates_newer_existing_source(mock_db):
     assert result.imported == 0
     assert existing.name == "New"
     assert existing.config == remote
+
+
+@pytest.mark.asyncio
+async def test_large_import_batches_queries_and_refreshes_unchanged_cookies(session_factory):
+    user = SimpleNamespace(id="u1", role="user")
+    sources = [
+        dict(bookSourceName=str(i), bookSourceUrl=f"https://{i}.test", lastUpdateTime=10)
+        for i in range(501)
+    ]
+    async with session_factory() as db:
+        reads = []
+
+        @event.listens_for(db.get_bind(), "before_cursor_execute")
+        def record_reads(conn, cursor, statement, *args):
+            if statement.startswith("SELECT"):
+                reads.append(statement)
+
+        with patch("app.api.routes.yuedu.encrypt_cookie", side_effect=["first", "updated"]):
+            first = await import_yuedu_sources(
+                YueduImportRequest(json_text=json.dumps(sources), cookie="session=1"), user, db,
+            )
+            assert first.imported == 501 and len(reads) == 4
+            reads.clear()
+            sources[-1]["lastUpdateTime"] = 20
+            again = await import_yuedu_sources(
+                YueduImportRequest(json_text=json.dumps(sources), cookie="session=2"), user, db,
+            )
+        assert len(reads) == 4
+        assert (again.imported, again.updated, again.skipped) == (0, 1, 500)
+        assert again.sources[-1]["status"] == "updated"
+        assert [entry["name"] for entry in again.sources] == [str(i) for i in range(501)]
+        assert await db.scalar(select(func.count()).select_from(Cookie)) == 501
+        assert set(await db.scalars(select(Cookie.cookie_data))) == {"updated"}
+        assert set(await db.scalars(select(Source.owner_id))) == {"u1"}
+
+
+@pytest.mark.asyncio
+async def test_reimport_replaces_past_cookie_expiry_but_keeps_future_deadline(session_factory):
+    user = SimpleNamespace(id="u1", role="user")
+    sources = [dict(bookSourceName=i, bookSourceUrl=f"https://{i}.test") for i in ("a", "b")]
+    request = YueduImportRequest(json_text=json.dumps(sources), cookie="session=new")
+    async with session_factory() as db:
+        future = naive_now() + timedelta(days=7)
+        rows = [
+            Cookie(id=name, source=_make_source_id(name, f"https://{name}.test", user.id),
+                   cookie_data="old", expired_at=expiry)
+            for name, expiry in [("a", naive_now() - timedelta(days=1)), ("b", future)]
+        ]
+        db.add_all(rows)
+        await db.commit()
+        with patch("app.api.routes.yuedu.encrypt_cookie", return_value="updated"):
+            await import_yuedu_sources(request, user, db)
+        assert all(row.cookie_data == "updated" for row in rows)
+        assert [row.expired_at for row in rows] == [None, future]
+
+
+@pytest.mark.asyncio
+async def test_global_approval_batches_reuse_pending_ids_and_do_not_store_cookies(session_factory):
+    user = SimpleNamespace(id="u1", role="user")
+    sources = [dict(bookSourceName=i, bookSourceUrl=f"https://{i}.test") for i in ("a", "b", "c")]
+    request = YueduImportRequest(json_text=json.dumps(sources), scope="global", cookie="session=1")
+    async with session_factory() as db:
+        source_id = _make_source_id("b", "https://b.test")
+        db.add(Source(id=source_id, name="b", url="https://b.test"))
+        await db.commit()
+        first = await import_yuedu_sources(request, user, db)
+        again = await import_yuedu_sources(request, user, db)
+        assert [row["status"] for row in first.sources] == ["pending", "skipped", "pending"]
+        assert first.approval_ids == again.approval_ids
+        assert await db.scalar(select(func.count()).select_from(SourceChange)) == 2
+        assert await db.scalar(select(func.count()).select_from(Cookie)) == 0
+
+
+@pytest.mark.asyncio
+async def test_batch_import_tasks_have_timestamps_and_keep_order(session_factory):
+    sources = [dict(bookSourceName=i, bookSourceUrl=f"https://{i}.test") for i in ("b", "a", "c")]
+    async with session_factory() as db:
+        result = await import_yuedu_sources_as_tasks(
+            YueduImportSyncRequest(json_text=json.dumps(sources)), SimpleNamespace(id="u1", role="user"), db,
+        )
+        assert [task["source_name"] for task in result.tasks] == ["b", "a", "c"]
+        assert all(task["created_at"] and task["status"] == "pending" for task in result.tasks)
+        assert set(await db.scalars(select(CrawlTask.id))) == {task["task_id"] for task in result.tasks}
 
 
 def test_legacy_v3_field_names_are_renamed():

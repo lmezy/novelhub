@@ -32,6 +32,7 @@ from app.services.ai_config import (
     set_ai_config,
 )
 from app.services.proxy_config import get_proxy_config, ProxyConfig, ProxyConfigError, set_proxy_config
+from app.services.source_repository import ProxyCheck, check_repository_proxy
 from app.services.security import hash_password
 from app.services.settings import (
     get_auto_sync_settings,
@@ -288,6 +289,17 @@ async def admin_update_proxy(
     except OSError as exc:
         raise HTTPException(503, "无法保存代理配置，请检查共享书库目录的写入权限和剩余空间。") from exc
     return ProxyConfigRequest(**asdict(cfg))
+
+
+@router.post("/proxy/test")
+async def admin_test_proxy(
+    payload: ProxyConfigRequest,
+    current_user: User = Depends(require_admin),
+) -> ProxyCheck:
+    try:
+        return await check_repository_proxy(ProxyConfig(**payload.model_dump()))
+    except ProxyConfigError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------

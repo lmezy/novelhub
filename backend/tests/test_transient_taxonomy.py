@@ -56,6 +56,11 @@ def test_the_plugin_and_the_service_share_one_taxonomy_object():
         is core_transient.TRANSIENT_EXCEPTION_NAMES
 
 
+@pytest.mark.parametrize("error", [httpx.UnsupportedProtocol, httpx.LocalProtocolError])
+def test_bad_request_cannot_be_fixed_by_dialling_another_route(error):
+    assert not core_transient.is_transient_transport_error(error("invalid request"))
+
+
 def test_the_service_module_keeps_no_second_copy_of_the_taxonomy():
     """The service must classify *through* ``core_transient``, not beside it.
 

@@ -12,7 +12,6 @@ from app.crawler.base import EmptyTocError
 from app.crawler.base import RemoteBook
 from app.crawler.base import RemoteChapter
 from app.crawler.plugins.yuedu.common import logger
-from app.crawler.plugins.yuedu.errors import is_transient_transport_error
 from app.crawler.plugins.yuedu.page_kind import PageKindMixin
 from app.crawler.plugins.yuedu.post import (
     apply_article_rules, article_chapters, article_selector, read_article, use_article_body,
@@ -26,7 +25,6 @@ from typing import Any
 from urllib.parse import urldefrag, urljoin
 from urllib.parse import urlparse
 import asyncio
-import random
 import re
 
 
@@ -572,101 +570,15 @@ class BookMixin:
         ]
     async def fetch_cover(self, url: str) -> tuple[bytes, str] | None:
         """Fetch a cover image, applying coverDecodeJs when configured."""
-        import asyncio
-
-        if not url.startswith(("http://", "https://")):
+        result = await self._fetch_image(url, cover=True)
+        if result is None:
             return None
-        # A source may append a Legado ``,{...}`` URL-options suffix to the
-        # cover URL too. Strip it before requesting so it is not sent as part
-        # of the path (which turns into a 404 for otherwise valid images).
-        clean_url, options = self._split_options_suffix(url)
-        url = clean_url or url
-        if self._image_known_missing(url):
-            return None
-        headers = self._build_headers({
-            "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
-            **(options or {}).get("headers", {}),
-        })
-        # Cover CDNs commonly reject a direct request without the book site's
-        # Referer. A source-defined Referer wins over this default.
-        headers.setdefault("Referer", self.base_url.rstrip("/") + "/")
+        data, content_type = result
+        data = self._decode_inline_cover_rule(data)
+        if self.engine:
+            data = self.engine.decode_cover(data) or data
+        return data, content_type
 
-        async def _request(proxy: str | None) -> tuple[bytes, str] | None:
-            """Fetch over one transport; ``None`` means "gone for good"."""
-            nonlocal headers
-            last_error: Exception | None = None
-            for attempt in range(3):
-                client = None
-                try:
-                    await self._wait_for_request(url)
-                    client = await self._get_http_client(proxy)
-                    resp = await client.get(url, headers=headers)
-                    if resp.status_code == 403 and attempt == 0:
-                        headers = self._with_403_fallback(headers)
-                        await asyncio.sleep(1.0 + random.uniform(0.5, 1.0))
-                        continue
-                    if resp.status_code in (404, 410):
-                        self._remember_missing_image(url)
-                        logger.debug(
-                            "Cover missing (HTTP %s): %s",
-                            resp.status_code,
-                            url,
-                        )
-                        return None
-                    if self._is_transient_upstream_status(resp.status_code):
-                        await self._retry_status(url, resp, attempt)
-                        continue
-                    resp.raise_for_status()
-                    self._capture_cookie_jar(resp)
-                    return resp.content, resp.headers.get("content-type", "")
-                except Exception as exc:
-                    if not is_transient_transport_error(exc):
-                        raise
-                    last_error = exc
-                    await self._reset_http_client(proxy, client)
-                    if attempt < 2:
-                        await asyncio.sleep((2 ** attempt) + random.uniform(0.5, 1.5))
-            if last_error is not None:
-                raise last_error
-            raise RuntimeError(f"Request failed after retries: {url}")
-
-        last_error: Exception | None = None
-        transports = self._request_transports(url)
-        for index, proxy in enumerate(transports):
-            try:
-                result = await _request(proxy)
-            except Exception as exc:
-                if not is_transient_transport_error(exc):
-                    last_error = exc
-                    break
-                last_error = exc
-                if index + 1 == len(transports):
-                    break
-                logger.warning(
-                    "%s request failed for cover (%s); retrying %s",
-                    self._transport_label(proxy),
-                    type(exc).__name__,
-                    self._retry_transport_label(transports[index + 1]),
-                )
-                continue
-            if result is None:
-                return None
-            data, content_type = result
-            if not data or len(data) < 128:
-                return None
-            data = self._decode_inline_cover_rule(data)
-            if self.engine:
-                decoded = self.engine.decode_cover(data)
-                if decoded:
-                    data = decoded
-            return data, content_type
-        if last_error is not None:
-            logger.warning(
-                "Failed to fetch cover %s: %s",
-                url,
-                str(last_error).strip() or type(last_error).__name__,
-            )
-        return None
     def _decode_inline_cover_rule(self, data: bytes) -> bytes:
         """Support AES-CBC cover snippets exported by some YueDu sources."""
         rule = str((self.config.get("ruleBookInfo") or {}).get("coverUrl") or "")

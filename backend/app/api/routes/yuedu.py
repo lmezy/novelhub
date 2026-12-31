@@ -2,7 +2,7 @@
 
 Endpoints:
 - POST /api/yuedu/import   Import yuedu sources from URL or raw JSON
-- GET  /api/yuedu/preview  Preview what sources a URL would import
+- POST /api/yuedu/preview  Preview what sources a URL would import
 """
 
 import asyncio
@@ -10,6 +10,7 @@ import hashlib
 import html
 import json
 import re
+from collections.abc import Iterator
 from typing import Any
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 from uuid import uuid4
@@ -23,84 +24,51 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.clock import naive_now
 from app.core.database import get_db
 from app.models import Cookie, CrawlTask, Source, SourceChange, User
 from app.services.auth import get_current_user
 from app.services.cookie_crypto import encrypt_cookie
-from app.services.proxy_config import get_proxy_config
+from app.services.proxy_config import ProxyConfigError
+from app.services.source_repository import (
+    YCKCEO_LISTING_PATH,
+    fetch_source_response as _fetch_response,
+)
 
 router = APIRouter(prefix="/yuedu", tags=["yuedu"])
 
 
-async def _fetch_response(
-    url: str,
-    timeout: float = 30.0,
-    headers: dict[str, str] | None = None,
-) -> httpx.Response:
-    cfg = get_proxy_config()
-    proxy_url = cfg.proxy_for(url)
-    proxies = [proxy_url]
-    if proxy_url and cfg.allow_direct_fallback:
-        proxies.append(None)
-
-    last_error: httpx.HTTPError | None = None
-    for proxy in proxies:
-        try:
-            async with httpx.AsyncClient(
-                timeout=timeout,
-                follow_redirects=True,
-                proxy=proxy,
-                trust_env=False,
-                # Proxy (Clash) TLS interception uses a local CA cert.
-                verify=False,
-            ) as client:
-                resp = await client.get(url, headers=headers)
-                resp.raise_for_status()
-                return resp
-        except httpx.RequestError as exc:
-            last_error = exc
-            if proxy is None or not cfg.allow_direct_fallback:
-                raise
-            logger.warning(
-                "Source import via proxy failed ({}), retrying direct",
-                type(exc).__name__,
-            )
-
-    if last_error is not None:
-        raise last_error
-    raise httpx.ConnectError(f"Request failed for {url}")
-
-
 _YCKCEO_HOSTS = ("yckceo.com", "yckceo.vip")
-_YCKCEO_LISTING_PATH = "/yuedu/shuyuan/index.html"
+_MAX_IMPORT_LINKS = 512
 _YCKCEO_CONTENT_ID_RE = re.compile(
     r"/yuedu/shuyuan/content/id/(\d+)\.html",
     re.IGNORECASE,
 )
 
 
-def _normalize_import_url(raw_url: str) -> str:
-    """Accept yckceo/legado one-click links and plain http(s) URLs."""
+def _import_target(raw_url: str) -> tuple[str, bool]:
+    """Unwrap one-click links without unescaping the target's own parameters."""
     url = raw_url.strip()
-    if url.endswith("#requestWithoutUA"):
-        url = url[: -len("#requestWithoutUA")]
+    no_ua = url.endswith("#requestWithoutUA")
     if url.lower().startswith(("yuedu://", "legado://")):
-        if "?" not in url:
-            raise ValueError("Import link must contain a src parameter")
-        params = parse_qs(url.split("?", 1)[1])
-        src = (params.get("src") or [""])[0]
-        if not src:
-            raise ValueError("Import link has no src parameter")
-        return unquote(src)
-    if url.startswith(("http://", "https://")):
-        return url
-    raise ValueError(
-        "Only http(s), yuedu:// or legado:// import URLs are supported"
-    )
+        params = parse_qs(urlsplit(url).query)
+        url = (params.get("src") or [""])[0].strip()
+        if not url:
+            raise ValueError("一键导入链接缺少 src 参数。")
+        # parse_qs already decoded one layer. Some older wrappers encode
+        # the entire URL twice. Only those still have an escaped scheme.
+        if url.lower().startswith(("https%3a", "http%3a")):
+            url = unquote(url)
+        no_ua = no_ua or url.endswith("#requestWithoutUA")
+    url = url.split("#", 1)[0]
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("请填写 HTTP、HTTPS 或阅读的一键导入链接。")
+    return url, no_ua
 
 
-def _has_no_ua_flag(raw_url: str) -> bool:
-    return raw_url.strip().endswith("#requestWithoutUA")
+def _normalize_import_url(raw_url: str) -> str:
+    return _import_target(raw_url)[0]
 
 
 def _is_yckceo_host(host: str | None) -> bool:
@@ -121,18 +89,16 @@ def _source_last_update(config: Any) -> int:
 
 
 def _dedupe_sources(sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    seen: set[str] = set()
-    result: list[dict[str, Any]] = []
+    """Retain first-seen order and prefer a newer rule for the same source."""
+    result: dict[str, dict[str, Any]] = {}
     for src in sources:
         if not isinstance(src, dict):
             continue
         src = _normalize_source_config(src)
         url = str(src.get("bookSourceUrl", "") or "").strip()
-        if not url or url in seen:
-            continue
-        seen.add(url)
-        result.append(src)
-    return result
+        if url and (url not in result or _source_last_update(src) > _source_last_update(result[url])):
+            result[url] = src
+    return list(result.values())
 
 
 def _normalize_source_config(src: dict[str, Any]) -> dict[str, Any]:
@@ -600,21 +566,17 @@ def _convert_very_old_source(src: dict[str, Any]) -> dict[str, Any]:
 
 
 def _parse_yckceo_listing_ids(soup: BeautifulSoup) -> list[str]:
-    ids: list[str] = []
-    for node in soup.select('input[name="ids[]"]'):
-        value = (node.get("value") or "").strip()
-        if value and value not in ids:
-            ids.append(value)
-    return ids
+    ids = [(node.get("value") or "").strip() for node in soup.select('input[name="ids[]"]')]
+    return list(dict.fromkeys(value for value in ids if re.fullmatch(r"[0-9]+", value)))
 
 
 def _parse_yckceo_content_ids(soup: BeautifulSoup) -> list[str]:
-    ids: list[str] = []
+    ids = []
     for node in soup.select('a[href*="/yuedu/shuyuan/content/id/"]'):
         match = _YCKCEO_CONTENT_ID_RE.search(node.get("href", ""))
-        if match and match.group(1) not in ids:
+        if match:
             ids.append(match.group(1))
-    return ids
+    return list(dict.fromkeys(ids))
 
 
 def _collect_import_urls(soup: BeautifulSoup, page_url: str) -> list[str]:
@@ -623,137 +585,124 @@ def _collect_import_urls(soup: BeautifulSoup, page_url: str) -> list[str]:
     if json_input:
         value = (json_input.get("value") or "").strip()
         if value:
-            urls.append(value)
+            urls.append(urljoin(page_url, value))
     for node in soup.select("a[href]"):
         href = (node.get("href") or "").strip()
-        if not href:
-            continue
         lowered = href.lower()
         if lowered.startswith(("yuedu://", "legado://")):
             urls.append(href)
         elif any(marker in lowered for marker in (".json", "/json/", "jsons")):
             urls.append(urljoin(page_url, href))
 
-    seen: set[str] = set()
-    result: list[str] = []
+    result = []
     for url in urls:
         try:
-            normalized = _normalize_import_url(url)
+            _normalize_import_url(url)
         except ValueError:
             continue
-        if normalized not in seen:
-            seen.add(normalized)
-            result.append(url)
+        result.append(url)
     return result
 
 
-async def _fetch_yckceo_jsons(
-    ids: list[str],
-    page_url: str,
-) -> list[dict[str, Any]]:
-    parts = urlsplit(page_url)
-    base = f"{parts.scheme}://{parts.netloc}"
-    sources: list[dict[str, Any]] = []
-    for index in range(0, len(ids), 100):
-        chunk = ids[index : index + 100]
-        jsons_url = f"{base}/yuedu/shuyuan/jsons?id={'-'.join(chunk)}"
-        resp = await _fetch_response(jsons_url)
-        try:
-            parsed = json.loads(resp.text)
-        except json.JSONDecodeError as exc:
-            raise ValueError(
-                f"yckceo returned invalid JSON for {jsons_url}: {exc}"
-            ) from exc
-        sources.extend(_extract_sources(parsed))
-    return _dedupe_sources(sources)
+def _source_links(parsed: Any, page_url: str) -> list[str]:
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("sourceUrls"), list):
+        return []
+    return [
+        urljoin(page_url, child.strip())
+        for child in parsed["sourceUrls"]
+        if isinstance(child, str) and child.strip()
+    ]
 
 
-async def _load_sources_from_html(
-    text: str,
-    page_url: str,
-) -> list[dict[str, Any]]:
+def _load_sources_from_html(
+    text: str, page_url: str,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Extract inline rules or links for the caller's shared work list."""
     soup = BeautifulSoup(text, "lxml")
+    parts = urlsplit(page_url)
+    if _is_yckceo_host(parts.hostname) and parts.path.lower() == YCKCEO_LISTING_PATH:
+        # Each row can also link to a single JSON file. Prefer one batch
+        # per 100 IDs before inspecting any individual download links.
+        ids = _parse_yckceo_listing_ids(soup) or _parse_yckceo_content_ids(soup)
+        if ids:
+            return [], [
+                urljoin(page_url, "/yuedu/shuyuan/jsons?id=" + "-".join(ids[i:i + 100]))
+                for i in range(0, len(ids), 100)
+            ]
 
     # Detail pages embed the whole BookSource inside a <pre id="jsonpre">.
     for node in soup.select("#jsonpre, pre, textarea"):
-        inner = (node.get_text() or "").strip()
+        inner = (node.get_text() or "").strip().lstrip("\ufeff")
         if not inner:
             continue
         try:
             parsed = json.loads(inner)
         except json.JSONDecodeError:
             continue
+        links = _source_links(parsed, page_url)
+        if links:
+            return [], links
         sources = _extract_sources(parsed)
         if sources:
-            return sources
-
-    # Generic repositories usually expose a JSON URL or one-click import link.
-    import_urls = _collect_import_urls(soup, page_url)
-    if import_urls:
-        sources: list[dict[str, Any]] = []
-        for child_url in import_urls:
-            sources.extend(await _fetch_sources_from_url(child_url))
-        if sources:
-            return _dedupe_sources(sources)
-
-    parts = urlsplit(page_url)
-    if (
-        _is_yckceo_host(parts.hostname)
-        and parts.path.lower() == _YCKCEO_LISTING_PATH
-    ):
-        ids = _parse_yckceo_listing_ids(soup)
-        if not ids:
-            ids = _parse_yckceo_content_ids(soup)
-        if ids:
-            return await _fetch_yckceo_jsons(ids, page_url)
-
-    return []
+            return sources, []
+    return [], _collect_import_urls(soup, page_url)
 
 
-async def _load_sources_from_text(text: str) -> list[dict[str, Any]]:
-    stripped = text.strip()
-    if stripped.startswith(("http://", "https://", "yuedu://", "legado://")):
-        return await _fetch_sources_from_url(stripped)
+def _parse_import_document(
+    text: str, page_url: str = "",
+) -> tuple[list[dict[str, Any]], list[str]]:
+    stripped = text.strip().lstrip("\ufeff")
     try:
         parsed = json.loads(stripped)
     except json.JSONDecodeError:
         try:
             parsed = json.loads(html.unescape(stripped))
         except json.JSONDecodeError:
+            parts = urlsplit(page_url)
+            if _is_yckceo_host(parts.hostname) and parts.path == "/yuedu/shuyuan/jsons":
+                raise ValueError("书源仓库的批量接口未返回有效 JSON，请检查仓库访问状态。") from None
             if "<" not in stripped:
-                return []
-            return await _load_sources_from_html(stripped, "")
+                return [], []
+            return _load_sources_from_html(stripped, page_url)
+    links = _source_links(parsed, page_url)
+    return ([], links) if links else (_extract_sources(parsed), [])
 
-    if isinstance(parsed, dict) and isinstance(parsed.get("sourceUrls"), list):
-        sources: list[dict[str, Any]] = []
-        for child_url in parsed["sourceUrls"]:
-            if isinstance(child_url, str) and child_url.strip():
-                sources.extend(await _fetch_sources_from_url(child_url))
-        return _dedupe_sources(sources)
 
-    return _dedupe_sources(_extract_sources(parsed))
+async def _fetch_import_links(urls: list[str]) -> list[dict[str, Any]]:
+    """Walk nested repositories once in their original depth-first order."""
+    pending = list(reversed(urls))
+    seen: set[tuple[httpx.URL, bool]] = set()
+    sources = []
+    requests = 0
+    while pending:
+        url, no_ua = _import_target(pending.pop())
+        key = (httpx.URL(url), no_ua)
+        if key in seen:
+            continue
+        seen.add(key)
+        # Even URLs with a fresh query on every cycle must terminate.
+        requests += 1
+        if requests > _MAX_IMPORT_LINKS:
+            raise ValueError(f"导入链接超过 {_MAX_IMPORT_LINKS} 个，请检查循环引用或分批导入。")
+        response = await _fetch_response(url, headers={"User-Agent": "null"} if no_ua else None)
+        for hop in [*response.history, response]:
+            seen.add((hop.url.copy_with(fragment=None), no_ua))
+        items, children = _parse_import_document(response.text, str(response.url))
+        sources.extend(items)
+        pending.extend(reversed(children))
+    return _dedupe_sources(sources)
+
+
+async def _load_sources_from_text(text: str) -> list[dict[str, Any]]:
+    stripped = text.strip().lstrip("\ufeff").strip()
+    if stripped.lower().startswith(("http://", "https://", "yuedu://", "legado://")):
+        return await _fetch_sources_from_url(stripped)
+    sources, links = _parse_import_document(stripped)
+    return await _fetch_import_links(links) if links else sources
 
 
 async def _fetch_sources_from_url(url: str) -> list[dict[str, Any]]:
-    no_ua = _has_no_ua_flag(url)
-    normalized = _normalize_import_url(url)
-    resp = await _fetch_response(
-        normalized,
-        headers={"User-Agent": "null"} if no_ua else None,
-    )
-    try:
-        parsed = json.loads(resp.text)
-    except json.JSONDecodeError:
-        return await _load_sources_from_html(resp.text, str(resp.url))
-
-    if isinstance(parsed, dict) and isinstance(parsed.get("sourceUrls"), list):
-        sources: list[dict[str, Any]] = []
-        for child_url in parsed["sourceUrls"]:
-            if isinstance(child_url, str) and child_url.strip():
-                sources.extend(await _fetch_sources_from_url(child_url))
-        return _dedupe_sources(sources)
-
-    return _dedupe_sources(_extract_sources(parsed))
+    return await _fetch_import_links([url])
 
 
 class YueduImportRequest(BaseModel):
@@ -777,40 +726,40 @@ class YueduImportResult(BaseModel):
 
 async def _load_import_sources(payload: YueduImportRequest) -> list[dict[str, Any]]:
     """Load sources from json_text, falling back to url when the text is not source data."""
-    if payload.json_text:
-        try:
+    try:
+        if payload.json_text:
             sources = await _load_sources_from_text(payload.json_text)
-        except json.JSONDecodeError as e:
-            raise HTTPException(status_code=400, detail=f"Invalid JSON: {e}")
-        except httpx.HTTPError as e:
-            raise HTTPException(status_code=502, detail=f"Failed to fetch source URL: {e}")
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        if sources or not payload.url:
-            return sources
-        logger.warning(
-            "json_text produced no book sources ({} chars); falling back to url={}",
-            len(payload.json_text),
-            payload.url,
-        )
-        try:
+            if sources or not payload.url:
+                return sources
+            logger.warning("No sources in json_text, falling back to the supplied URL")
+        if payload.url:
             return await _fetch_sources_from_url(payload.url)
-        except httpx.HTTPError as e:
-            raise HTTPException(status_code=502, detail=f"Failed to fetch URL: {e}")
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        except json.JSONDecodeError as e:
-            raise HTTPException(status_code=400, detail=f"URL returned invalid JSON: {e}")
-    if payload.url:
-        try:
-            return await _fetch_sources_from_url(payload.url)
-        except httpx.HTTPError as e:
-            raise HTTPException(status_code=502, detail=f"Failed to fetch URL: {e}")
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        except json.JSONDecodeError as e:
-            raise HTTPException(status_code=400, detail=f"URL returned invalid JSON: {e}")
-    raise HTTPException(status_code=400, detail="Either url or json_text is required")
+    except ProxyConfigError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(502, f"书源仓库返回 HTTP {exc.response.status_code}，请检查链接或访问限制。") from exc
+    except httpx.TimeoutException as exc:
+        raise HTTPException(502, "请求书源仓库超时，请检查网络和代理设置。") from exc
+    except httpx.TooManyRedirects as exc:
+        raise HTTPException(502, "书源链接重定向次数过多，请检查仓库地址。") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"无法获取书源，请检查网络和代理设置（{type(exc).__name__}）。") from exc
+    except httpx.InvalidURL as exc:
+        raise HTTPException(400, "书源链接格式错误。") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    raise HTTPException(400, "请提供书源链接或书源 JSON。")
+
+
+def _source_batches(
+    sources: list[dict[str, Any]], owner_id: str | None,
+) -> Iterator[dict[str, dict[str, Any]]]:
+    """Bound SQL IN parameters and keep the repository order in the results."""
+    for offset in range(0, len(sources), 500):
+        yield {
+            _make_source_id(src.get("bookSourceName", "Unknown"), src["bookSourceUrl"], owner_id): src
+            for src in sources[offset:offset + 500]
+        }
 
 
 async def _submit_global_approvals(
@@ -823,57 +772,58 @@ async def _submit_global_approvals(
     """Create pending SourceChange rows for a non-admin global source submit."""
     results: list[dict[str, Any]] = []
     approval_ids: list[str] = []
-    for src in sources_json:
-        name = src.get("bookSourceName", "Unknown")
-        base_url = src.get("bookSourceUrl", "")
-        source_id = _make_source_id(name, base_url, None)
-        existing = await db.get(Source, source_id)
-        if existing:
-            results.append({"id": source_id, "name": name, "status": "skipped"})
-            continue
-        existing_change = await db.scalar(
-            select(SourceChange).where(
-                SourceChange.source_id == source_id,
-                SourceChange.status == "pending",
+    for batch in _source_batches(sources_json, None):
+        source_ids = list(batch)
+        existing = set(await db.scalars(select(Source.id).where(Source.id.in_(source_ids))))
+        pending = await db.execute(
+            select(SourceChange.source_id, SourceChange.id).where(
+                SourceChange.source_id.in_(source_ids), SourceChange.status == "pending",
             )
         )
-        if existing_change:
+        pending_by_source = dict(pending.all())
+        for source_id, src in batch.items():
+            name = src.get("bookSourceName", "Unknown")
+            base_url = src["bookSourceUrl"]
+            if source_id in existing:
+                results.append({"id": source_id, "name": name, "status": "skipped"})
+                continue
+            existing_change = pending_by_source.get(source_id)
+            if existing_change:
+                results.append({
+                    "id": source_id,
+                    "name": name,
+                    "status": "pending",
+                    "approval_id": existing_change,
+                })
+                approval_ids.append(existing_change)
+                continue
+            change = SourceChange(
+                id=str(uuid4()),
+                user_id=user.id,
+                action="create",
+                source_id=source_id,
+                source_data={
+                    "id": source_id,
+                    "name": name,
+                    "url": base_url,
+                    "plugin_name": "yuedu",
+                    "enabled": True,
+                    "is_r18": is_r18,
+                    "config": src,
+                    "owner_id": None,
+                    "submitter_id": user.id,
+                    "show_contributor": show_contributor,
+                },
+                status="pending",
+            )
+            db.add(change)
             results.append({
                 "id": source_id,
                 "name": name,
                 "status": "pending",
-                "approval_id": existing_change.id,
+                "approval_id": change.id,
             })
-            approval_ids.append(existing_change.id)
-            continue
-        change = SourceChange(
-            id=str(uuid4()),
-            user_id=user.id,
-            action="create",
-            source_id=source_id,
-            source_data={
-                "id": source_id,
-                "name": name,
-                "url": base_url,
-                "plugin_name": "yuedu",
-                "enabled": True,
-                "is_r18": is_r18,
-                "config": src,
-                "owner_id": None,
-                "submitter_id": user.id,
-                "show_contributor": show_contributor,
-            },
-            status="pending",
-        )
-        db.add(change)
-        await db.flush()
-        results.append({
-            "id": source_id,
-            "name": name,
-            "status": "pending",
-            "approval_id": change.id,
-        })
-        approval_ids.append(change.id)
+            approval_ids.append(change.id)
     await db.commit()
 
     return results, approval_ids
@@ -918,69 +868,68 @@ async def import_yuedu_sources(
     skipped = 0
     results: list[dict[str, Any]] = []
 
-    for src in sources_json:
-        name = src.get("bookSourceName", "Unknown")
-        base_url = src.get("bookSourceUrl", "")
-        source_id = _make_source_id(name, base_url, owner_id)
+    cookie = (payload.cookie or "").strip()
+    encrypted_cookie = encrypt_cookie(cookie) if cookie else None
+    imported_at = naive_now()
+    for batch in _source_batches(sources_json, owner_id):
+        source_ids = list(batch)
+        rows = await db.scalars(select(Source).where(Source.id.in_(source_ids)))
+        existing_sources = {row.id: row for row in rows}
+        cookies = {}
+        if encrypted_cookie:
+            stored = await db.scalars(select(Cookie).where(Cookie.source.in_(source_ids)))
+            cookies = {row.source: row for row in stored}
 
-        existing = await db.get(Source, source_id)
-        if existing:
-            remote_ts = _source_last_update(src)
-            local_ts = _source_last_update(existing.config)
-            if remote_ts > local_ts:
-                existing.name = name
-                existing.url = base_url
-                existing.config = src
-                existing.is_r18 = payload.is_r18
-                existing.owner_id = owner_id
-                if existing.submitter_id is None:
-                    existing.submitter_id = user.id
-                db.add(existing)
-                updated += 1
-                results.append({"id": source_id, "name": name, "status": "updated"})
-            else:
-                skipped += 1
-                results.append({"id": source_id, "name": name, "status": "skipped"})
-            continue
+        for source_id, src in batch.items():
+            name = src.get("bookSourceName", "Unknown")
+            base_url = src["bookSourceUrl"]
+            # A re-import may refresh just the Cookie, even for an unchanged
+            # rule. Commit both together so a failed write leaves neither half.
+            if encrypted_cookie:
+                if source_id in cookies:
+                    stored_cookie = cookies[source_id]
+                    stored_cookie.cookie_data = encrypted_cookie
+                    if stored_cookie.expired_at and stored_cookie.expired_at <= imported_at:
+                        stored_cookie.expired_at = None
+                else:
+                    db.add(Cookie(id=str(uuid4()), source=source_id, cookie_data=encrypted_cookie))
+            existing = existing_sources.get(source_id)
+            if existing:
+                remote_ts = _source_last_update(src)
+                local_ts = _source_last_update(existing.config)
+                if remote_ts > local_ts:
+                    existing.name = name
+                    existing.url = base_url
+                    existing.config = src
+                    existing.is_r18 = payload.is_r18
+                    existing.owner_id = owner_id
+                    if existing.submitter_id is None:
+                        existing.submitter_id = user.id
+                    db.add(existing)
+                    updated += 1
+                    results.append({"id": source_id, "name": name, "status": "updated"})
+                else:
+                    skipped += 1
+                    results.append({"id": source_id, "name": name, "status": "skipped"})
+                continue
 
-        source = Source(
-            id=source_id,
-            name=name,
-            url=base_url,
-            plugin_name="yuedu",
-            enabled=True,
-            is_r18=payload.is_r18,
-            config=src,
-            owner_id=owner_id,
-            submitter_id=user.id if scope == "global" else None,
-            show_contributor=payload.show_contributor if scope == "global" else True,
-        )
-        db.add(source)
-        imported += 1
-        results.append({"id": source_id, "name": name, "status": "imported", "bookshelf_url": None})
+            source = Source(
+                id=source_id,
+                name=name,
+                url=base_url,
+                plugin_name="yuedu",
+                enabled=True,
+                is_r18=payload.is_r18,
+                config=src,
+                owner_id=owner_id,
+                submitter_id=user.id if scope == "global" else None,
+                show_contributor=payload.show_contributor if scope == "global" else True,
+            )
+            db.add(source)
+            imported += 1
+            results.append({"id": source_id, "name": name, "status": "imported", "bookshelf_url": None})
 
     await db.commit()
-
-    # The plain import flow also exposes an optional Cookie field. Persist it
-    # after source creation/update so users do not need to run a crawl merely
-    # to save their login state. Existing entries are updated so a re-import
-    # can replace an expired cookie.
-    if payload.cookie and payload.cookie.strip():
-        encrypted_cookie = encrypt_cookie(payload.cookie.strip())
-        for item in results:
-            source_id = item["id"]
-            existing_cookie = await db.scalar(
-                select(Cookie).where(Cookie.source == source_id)
-            )
-            if existing_cookie is None:
-                db.add(Cookie(
-                    id=str(uuid4()),
-                    source=source_id,
-                    cookie_data=encrypted_cookie,
-                ))
-            else:
-                existing_cookie.cookie_data = encrypted_cookie
-        await db.commit()
 
     # Bookshelf URLs are detected lazily during sync, so import stays fast.
 
@@ -1029,8 +978,6 @@ async def import_yuedu_sources_as_tasks(
     db: AsyncSession = Depends(get_db),
 ):
     """Import sources and enqueue one crawl task per source for progress tracking."""
-    from uuid import uuid4
-
     import_result = await import_yuedu_sources(
         YueduImportRequest(
             url=payload.url,
@@ -1048,6 +995,7 @@ async def import_yuedu_sources_as_tasks(
 
     tasks: list[dict[str, Any]] = []
     if payload.discover:
+        queued = []
         for src_info in import_result.sources:
             task = CrawlTask(
                 id=str(uuid4()),
@@ -1060,7 +1008,9 @@ async def import_yuedu_sources_as_tasks(
                 user_id=user.id,
             )
             db.add(task)
-            await db.flush()
+            queued.append(task)
+        await db.flush()
+        for src_info, task in zip(import_result.sources, queued):
             tasks.append({
                 "id": task.id,
                 "task_id": task.id,

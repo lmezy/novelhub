@@ -3,6 +3,7 @@
 import asyncio
 import json
 import shutil
+import ssl
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import AsyncMock
@@ -21,7 +22,7 @@ from app.crawler.plugins.yuedu.js_runtime import JsRuntime
 from app.crawler.plugins.yuedu.login import YueduLoginParser
 from app.crawler.plugins.yuedu.transport import SourceHttpClient
 from app.main import app
-from app.services import proxy_config
+from app.services import proxy_config, source_repository
 from app.services.auth import require_admin
 from app.services.proxy_config import ProxyConfig, set_proxy_config
 
@@ -54,6 +55,10 @@ def listener():
                 self.wfile.write(name.encode())
 
             do_POST = do_GET
+
+            def do_CONNECT(self):
+                requests.append((self.path, self.headers, b""))
+                self.send_error(407, "Proxy Authentication Required")
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
@@ -182,6 +187,64 @@ async def test_no_direct_fallback_even_in_cooldown(listener, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["_get", "_post", "fetch_cover", "fetch_content_image"])
+async def test_queued_requests_pick_up_strict_proxy_after_wait(listener, monkeypatch, method):
+    url, direct = listener("direct" * 30)
+    proxy, forwarded = listener("proxy" * 30)
+    plugin = source(url)
+
+    async def wait():
+        set_proxy_config(ProxyConfig(enabled=True, http_proxy=proxy, allow_direct_fallback=False))
+
+    monkeypatch.setattr(plugin, "_sleep_rate_limit", wait)
+    assert await getattr(plugin, method)(url)
+    assert not direct
+    assert len(forwarded) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["_get", "_post", "fetch_cover", "fetch_content_image"])
+async def test_busy_pool_keeps_connections_and_route(listener, monkeypatch, method):
+    url, direct = listener("direct")
+    proxy, forwarded = listener("proxy" * 30)
+    set_proxy_config(ProxyConfig(enabled=True, http_proxy=proxy))
+    plugin = source(url)
+    pool = await plugin._get_http_client(proxy)
+    send = AsyncMock(side_effect=httpx.PoolTimeout("busy"))
+    monkeypatch.setattr(pool, "send", send)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    if method in ("_get", "_post"):
+        with pytest.raises(httpx.PoolTimeout):
+            await getattr(plugin, method)(url)
+    else:
+        assert await getattr(plugin, method)(url) is None
+    assert send.await_count == 3
+    assert await plugin._get_http_client(proxy) is pool
+    assert not plugin._retired_clients
+    assert not plugin._transport_in_cooldown(proxy)
+    assert not direct and not forwarded
+
+
+@pytest.mark.asyncio
+async def test_retry_uses_updated_proxy_without_leaking_to_direct(listener, monkeypatch):
+    url, direct = listener("direct")
+    old, _ = listener("old")
+    new, forwarded = listener("new")
+    set_proxy_config(ProxyConfig(enabled=True, http_proxy=old))
+    plugin = source(url)
+
+    async def switch(*args, **kwargs):
+        set_proxy_config(ProxyConfig(enabled=True, http_proxy=new, allow_direct_fallback=False))
+        raise httpx.ConnectTimeout("offline")
+
+    monkeypatch.setattr(await plugin._get_http_client(old), "send", switch)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    assert await plugin._get(url) == "new"
+    assert len(forwarded) == 1
+    assert not direct
+
+
+@pytest.mark.asyncio
 async def test_late_failure_does_not_retire_replacement_pool(listener):
     url, _ = listener("ok")
     plugin = source(url)
@@ -201,6 +264,45 @@ async def test_editing_the_proxy_keeps_only_recent_pools():
         await plugin._get_http_client(f"http://127.0.0.1:{port}")
         assert await plugin._get_http_client(None) is direct
     assert set(plugin._clients) == {None, "http://127.0.0.1:7013", "http://127.0.0.1:7014"}
+
+
+@pytest.mark.asyncio
+async def test_same_origin_redirect_preserves_login_and_respects_cookie_changes():
+    received = []
+
+    def respond(request):
+        received.append(request.headers.get("Cookie", ""))
+        if request.url.path == "/shelf":
+            return httpx.Response(302, headers=[
+                ("Location", "/shelf/"),
+                ("Set-Cookie", "theme=dark; Path=/"),
+                ("Set-Cookie", "old=; Max-Age=0; Path=/"),
+            ])
+        if request.url.path == "/shelf/":
+            return httpx.Response(302, headers={"Location": "/read"})
+        if request.url.path == "/read":
+            return httpx.Response(302, headers={"Location": "https://cdn.test/image"})
+        return httpx.Response(200)
+
+    async with SourceHttpClient(transport=httpx.MockTransport(respond), follow_redirects=True) as client:
+        await client.get("https://books.test/shelf", headers={"Cookie": "login=abc==; theme=light; old=1"})
+        await client.get("https://books.test/other")
+    for header in received[1:3]:
+        assert sorted(header.split("; ")) == ["login=abc==", "theme=dark"]
+    assert received[3:] == ["", ""]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("destination", ["https://books.test:8443", "http://books.test", "https://img.books.test"])
+async def test_imported_cookie_never_follows_a_change_of_origin(destination):
+    def respond(request):
+        if request.url.path == "/start":
+            return httpx.Response(302, headers={"Location": destination + "/end"})
+        return httpx.Response(200, text=request.headers.get("Cookie", ""))
+
+    async with SourceHttpClient(transport=httpx.MockTransport(respond), follow_redirects=True) as client:
+        response = await client.get("https://books.test/start", headers={"Cookie": "sid=owner"})
+    assert response.text == ""
 
 
 @pytest.mark.asyncio
@@ -228,6 +330,101 @@ def test_browser_uses_target_scheme_and_separates_proxy_auth():
         "server": "http://proxy.test:8080", "username": "a@b", "password": "p:q",
     }
     assert proxy_config.get_playwright_proxy("https://books.test/") == {"server": cfg.https_proxy}
+
+
+@pytest.mark.asyncio
+async def test_admin_probe_uses_only_submitted_proxy_and_does_not_save(client, listener, monkeypatch):
+    url, direct = listener("direct")
+    proxy, requests = listener("proxy")
+    monkeypatch.setattr(source_repository, "PROXY_TEST_URL", url + "/redirect")
+    path = "/api/admin/proxy/test"
+    payload = dict(enabled=True, http_proxy=proxy, allow_direct_fallback=True)
+    assert (await client.post(path, json=payload)).status_code in (401, 403)
+    assert not requests
+    monkeypatch.setitem(app.dependency_overrides, require_admin, lambda: object())
+    for invalid in ({}, {"enabled": True}, dict(payload, http_proxy="invalid")):
+        assert (await client.post(path, json=invalid)).status_code == 422
+    result = await client.post(path, json=payload)
+    assert result.status_code == 200
+    assert result.json()["status_code"] == 302
+    assert result.json()["elapsed_ms"] >= 0 and result.json()["error"] is None
+    assert [r[0] for r in requests] == [url + "/redirect"]
+    assert "Cookie" not in requests[0][1] and not direct
+    assert not proxy_config.get_proxy_config().enabled
+
+
+@pytest.mark.asyncio
+async def test_admin_probe_connect_failure_no_fallback_or_details(client, listener, monkeypatch):
+    monkeypatch.setitem(app.dependency_overrides, require_admin, lambda: object())
+    plain, unused = listener("http")
+    proxy, requests = listener("https")
+    target = plain.replace("http://", "https://")
+    monkeypatch.setattr(source_repository, "PROXY_TEST_URL", target)
+    proxy = proxy.replace("://", "://tester:private@")
+    response = await client.post("/api/admin/proxy/test", json={
+        "enabled": True, "https_proxy": proxy, "http_proxy": plain,
+        "allow_direct_fallback": True,
+    })
+    assert not unused
+    assert [r[0] for r in requests] == [urlsplit(target).netloc]
+    assert response.json()["error"] == "proxy"
+    assert response.json()["status_code"] is None
+    assert "private" not in response.text and "tester" not in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["timeout", "tls", "connect"])
+async def test_admin_probe_classifies_transport_errors_without_retry(monkeypatch, failure):
+    calls = []
+
+    async def fail(self, request):
+        calls.append(str(request.url))
+        if failure == "timeout":
+            raise httpx.ReadTimeout("late")
+        if failure == "tls":
+            raise httpx.ConnectError("bad certificate") from ssl.SSLCertVerificationError()
+        raise httpx.ConnectError("offline")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", fail)
+    result = await source_repository.check_repository_proxy(
+        ProxyConfig(enabled=True, https_proxy="http://proxy.test:7890"),
+    )
+    assert calls == ["https://www.yckceo.com/yuedu/shuyuan/index.html"]
+    assert result.error == failure and result.status_code is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc", [
+    httpx.PoolTimeout("busy"), httpx.TooManyRedirects("loop"), httpx.LocalProtocolError("invalid header"),
+])
+async def test_import_skips_direct_retry_on_local_pool_and_redirect_errors(listener, monkeypatch, exc):
+    url, _ = listener("direct")
+    proxy, _ = listener("proxy")
+    set_proxy_config(ProxyConfig(enabled=True, http_proxy=proxy))
+    send = AsyncMock(side_effect=exc)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    with pytest.raises(type(exc)):
+        await _fetch_response(url)
+    send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_import_rechecks_policy_before_direct_fallback(listener, monkeypatch):
+    url, direct = listener("direct")
+    proxy, _ = listener("proxy")
+    set_proxy_config(ProxyConfig(enabled=True, http_proxy=proxy))
+    send = httpx.AsyncHTTPTransport.handle_async_request
+
+    async def disable_fallback(self, request):
+        if not proxy_config.get_proxy_config().allow_direct_fallback:
+            return await send(self, request)
+        set_proxy_config(ProxyConfig(enabled=True, http_proxy=proxy, allow_direct_fallback=False))
+        raise httpx.ConnectTimeout("offline")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", disable_fallback)
+    with pytest.raises(httpx.ConnectTimeout):
+        await _fetch_response(url)
+    assert not direct
 
 
 @pytest.mark.asyncio
