@@ -10,7 +10,8 @@ title overflowing a filesystem component limit.
 """
 
 from app.crawler.base import RemoteChapter
-from app.services.book_title import is_identity_tag
+from app.services.book_metadata import METADATA_FIELD, clean_source_author, clean_source_tags, split_kind_text
+from app.services.book_title import normalize_title
 from app.crawler.plugins.yuedu.common import logger
 from app.crawler.plugins.yuedu.rule_engine import YueduRuleEngine
 from app.crawler.plugins.yuedu.selectors import GENERIC_BOOK_AUTHOR_SELECTORS
@@ -23,7 +24,7 @@ from app.crawler.plugins.yuedu.selectors import SERIES_INDEX_MAX_PARTS
 from app.crawler.plugins.yuedu.selectors import SERIES_INDEX_PART_TAIL_MAX
 from app.crawler.plugins.yuedu.selectors import SERIES_INDEX_PREFIX_MIN
 from app.crawler.plugins.yuedu.selectors import SERIES_INDEX_SKIP_TEXTS
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment
 from bs4 import Tag
 from typing import Any
 from urllib.parse import urljoin
@@ -39,6 +40,7 @@ class ParsingMixin:
         self,
         html: str,
         url: str,
+        info: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Parse a detail page using common novel-site patterns.
 
@@ -66,22 +68,6 @@ class ParsingMixin:
                 title = title_tag.get_text(" ", strip=True)
                 title = re.split(r"\s+[-_|]\s+", title, maxsplit=1)[0].strip()
         title = self._clean_book_title(title)
-
-        # Prefer an explicitly labelled author from the page metadata/body.
-        # Forum sources often use meta[name=author] for the post submitter,
-        # while the novel's real author is embedded in the subject/description.
-        author = self._extract_author_from_text(soup)
-        for selector in GENERIC_BOOK_AUTHOR_SELECTORS:
-            if author:
-                break
-            el = soup.select_one(selector)
-            if el is None:
-                continue
-            value = el.get("content") if el.name == "meta" else el.get_text(" ", strip=True)
-            if value:
-                author = str(value).strip()
-                break
-        author = self._clean_author(author)
 
         description = ""
         for selector in GENERIC_BOOK_DESC_SELECTORS:
@@ -121,91 +107,6 @@ class ParsingMixin:
             if marker in page_text:
                 status = "completed" if marker in ("已完结", "完结") else "ongoing"
                 break
-
-        tags: list[str] = []
-        seen_tags: set[str] = set()
-        page_site_markers = list(self._site_markers())
-        site_name_meta = soup.select_one("meta[property='og:site_name']")
-        if site_name_meta and site_name_meta.get("content"):
-            page_site_markers.append(str(site_name_meta.get("content")).strip())
-        document_title = soup.find("title")
-        if document_title:
-            title_text = document_title.get_text(" ", strip=True)
-            if " - " in title_text:
-                page_site_markers.extend(
-                    part.strip()
-                    for part in re.split(r"\s+", title_text.rsplit(" - ", 1)[-1])
-                    if len(part.strip()) >= 2
-                )
-        normalized_site_markers = {
-            re.sub(r"[^\w\u3400-\u9fff]+", "", marker).lower()
-            for marker in page_site_markers
-            if marker
-        }
-
-        def _add_tag(value: str, element: Any = None) -> None:
-            value = value.strip().strip("#").strip()
-            if not value or len(value) > 20 or value.lower() in (
-                "tags", "tag", "标签", "分类", "类别", "类型", "最新章节",
-            ):
-                return
-            # A category link inside the site chrome (nav/header/footer/menu)
-            # is navigation, not a tag for this book.  要撸小说 repeats its whole
-            # 书库/完本/玄幻/都市/… menu on every book page, which used to turn
-            # every book's tags into the site's navigation list.
-            if element is not None and self._inside_navigation(element):
-                return
-            normalized = re.sub(r"[^\w\u3400-\u9fff]+", "", value).lower()
-            if normalized in normalized_site_markers:
-                return
-            if value not in seen_tags:
-                seen_tags.add(value)
-                tags.append(value)
-
-        meta_keywords = soup.find(
-            "meta",
-            attrs={"name": re.compile(r"^keywords$", re.I)},
-        )
-        if meta_keywords and meta_keywords.get("content"):
-            content = str(meta_keywords["content"]).replace("，", ",")
-            for part in content.split(","):
-                _add_tag(part)
-
-        for selector in (
-            ".tags a",
-            ".tag a",
-            "[class*='tag'] a",
-            "[class*='kind'] a",
-            "[class*='category'] a",
-        ):
-            for link in soup.select(selector):
-                _add_tag(link.get_text(" ", strip=True), link)
-
-        # Legado forum sources commonly expose tags as plain text rather than
-        # links, for example: `标签：#奇幻 #后宫 #异世界`.
-        for match in re.finditer(
-            r"(?:标签|標籤|关键词|關鍵詞)\s*[:：]\s*([^\n\r]{1,240})",
-            soup.get_text("\n", strip=True),
-            re.IGNORECASE,
-        ):
-            raw_tags = match.group(1)
-            for part in re.split(r"[#＃,，、;；|\s]+", raw_tags):
-                _add_tag(part)
-
-        for link in soup.select("a[href]"):
-            href = (link.get("href") or "").strip()
-            if not href or href.startswith("javascript:"):
-                continue
-            abs_href = self._make_absolute(href, url)
-            path = urlparse(abs_href).path.lower()
-            if any(
-                segment in path
-                for segment in (
-                    "/tag/", "/tags/", "/booktag/", "/booktags/",
-                    "/category/", "/categories/", "/fenlei/", "/sort/",
-                )
-            ):
-                _add_tag(link.get_text(" ", strip=True), link)
 
         chapter_links: list[Tag] = []
         for selector in GENERIC_CHAPTER_SELECTORS:
@@ -250,13 +151,13 @@ class ParsingMixin:
                 chapter_number=chapter_number,
             ))
 
+        metadata = self._book_metadata(soup, info or {}, title)
         return {
             "title": title,
-            "author": author,
+            **metadata,
             "description": description,
             "cover": cover,
             "status": status,
-            "tags": self._clean_tags(tags, title, author),
             "chapters": chapters,
         }
 
@@ -444,179 +345,189 @@ class ParsingMixin:
             if match:
                 return match.group(1).strip()
         return ""
-    @staticmethod
-    def _extract_labelled_author(soup: BeautifulSoup) -> str:
-        """Extract an author that the page explicitly identifies as the work's author."""
-        for meta in soup.select(
-            "meta[property='og:novel:author'], "
-            "meta[name='og:novel:author'], "
-            "meta[property='article:author']"
-        ):
-            content = (meta.get("content") or "").strip()
-            if content:
-                return content.split(",")[0].strip()
 
+    @staticmethod
+    def _remove_metadata_noise(soup: BeautifulSoup) -> set[str]:
+        """Scope the metadata scan after the original tree has supplied the TOC.
+
+        Broad CSS rules also return text from these blocks. Record it so that
+        a rule cannot reintroduce the menu after the fallback has excluded it.
+        """
+        ignored: set[str] = set()
+        for block in soup.select(
+            "nav, aside, footer, [role=navigation], .sidebar, .related, .related-books, "
+            ".related-posts, .recommend, .recommendations, .comments, #comments, .comment-list, "
+            ".tag-cloud, .tagcloud, .tag_cloud, .breadcrumb, .menu, .navigation"
+        ):
+            if block.parent:
+                ignored.update(block.stripped_strings)
+                block.decompose()
+
+        # A row of /sort/... or /category/... links may have no nav element.
+        # Group by the containing list, not by the whole document: a book's
+        # own category can legitimately occur again in that menu.
+        groups: dict[int, list[Tag]] = {}
+        for link in soup.find_all("a", href=re.compile(r"/(?:category|categories|fenlei|sort)/", re.I)):
+            parent = link.parent
+            if parent.name == "li":
+                parent = parent.parent
+            if parent.name not in ("html", "body"):
+                groups.setdefault(id(parent), []).append(link)
+        for links in groups.values():
+            if len(links) >= 3:
+                for link in links:
+                    ignored.update(link.stripped_strings)
+                    link.decompose()
+        if ignored:
+            ignored.difference_update(soup.stripped_strings)
+        return ignored
+
+    @staticmethod
+    def _structured_works(soup: BeautifulSoup, title: str):
         for script in soup.select("script[type='application/ld+json']"):
             try:
                 data = json.loads(script.get_text(strip=True))
-                author = data.get("author") if isinstance(data, dict) else None
-                if isinstance(author, dict):
-                    author = author.get("name")
-                if author:
-                    return str(author).strip()
-            except (json.JSONDecodeError, AttributeError, ValueError):
+            except (ValueError, TypeError):
                 continue
+            if isinstance(data, dict):
+                data = data.get("@graph", [data])
+            if not isinstance(data, list):
+                continue
+            for item in data:
+                if not isinstance(item, dict) or item.get("@type") not in ("Book", "Novel", "ComicStory"):
+                    continue
+                if title and item.get("name") and normalize_title(str(item["name"])) != normalize_title(title):
+                    continue
+                yield item
 
-        description_texts: list[str] = []
-        for meta in soup.select(
-            "meta[name='description'], "
-            "meta[property='og:description'], "
-            "meta[name='keywords'], "
-            "meta[property='og:title']"
-        ):
-            content = (meta.get("content") or "").strip()
-            if content:
-                description_texts.append(content)
-        for text in description_texts:
-            match = re.search(
-                r"由(?:作家|作者|著者)[:：]?\s*([^，。,.、|]{1,60}?)(?:创作|撰写|著|提供|，|。|,|\.|$)",
-                text,
-                re.IGNORECASE,
-            )
-            if match:
-                return match.group(1).strip()
-            match = re.search(
-                r"(?:作者|著者)[:：]\s*([^，。,.、|]{1,60})",
-                text,
-                re.IGNORECASE,
-            )
-            if match:
-                return match.group(1).strip()
-
-        for node in soup.find_all(string=True):
-            if node.parent is not None and node.parent.name in ("script", "style"):
+    def _labelled_fields(self, soup: BeautifulSoup) -> tuple[list[str], list[str]]:
+        """Read a byline or category row, including a value in the adjacent element."""
+        authors, tags = [], []
+        for node in soup.find_all(string=METADATA_FIELD):
+            parent = node.parent
+            if (isinstance(node, Comment) or parent.name in ("script", "style", "title")
+                    or self._inside_navigation(parent)):
                 continue
             text = str(node).strip()
-            if not text or len(text) > 80:
+            if len(text) > 240:
                 continue
-            match = re.search(
-                r"(?:作\s*者|作者|著者|author)\s*[:：]\s*([^\n<]{1,60})",
-                text,
-                re.IGNORECASE,
-            )
-            if match:
-                return match.group(1).strip()
-
-        return ""
-    @staticmethod
-    def _extract_author_from_text(soup: BeautifulSoup) -> str:
-        """Author extraction with generic document-author metadata as fallback."""
-        labelled = ParsingMixin._extract_labelled_author(soup)
-        if labelled:
-            return labelled
-        # On forum pages this usually names the submitter, so it must lose to
-        # any explicitly labelled author in the title, description, or body.
-        for meta in soup.select("meta[name='author']"):
-            content = (meta.get("content") or "").strip()
-            if content:
-                return content.split(",")[0].strip()
-        return ""
-
-    def _matches_author_link(self, soup: BeautifulSoup, author: str) -> bool:
-        """Prefer a rule reading the book's own author profile over SEO prose."""
-        rule = str((self.config.get("ruleBookInfo") or {}).get("author") or "")
-        if "/author/" not in rule:
-            return False
-        return any(
-            not self._inside_navigation(link) and not link.find_parent("aside")
-            and self._clean_author(link.get_text(" ", strip=True)) == author
-            for link in soup.select("a[href*='/author/']")
-        )
-
-    def _clean_author(self, author: str | None) -> str:
-        text = str(author or "").strip()
-        if not text:
-            return ""
-        candidates: list[str] = []
-        for line in text.splitlines():
-            line = line.strip()
-            if not line:
+            fields = list(METADATA_FIELD.finditer(text))
+            if not fields or not any(m.lastgroup for m in fields):
                 continue
-            line = re.sub(
-                r"^(?:作\s*者|作者|著者|author)\s*[:：]\s*",
-                "",
-                line,
-                flags=re.IGNORECASE,
-            ).strip()
-            line = re.sub(
-                r"(?:作\s*者|著者|author)\s*[:：]\s*.*$",
-                "",
-                line,
-                flags=re.IGNORECASE,
-            ).strip()
-            line = re.split(
-                r"(?:字\s*数|状\s*态|分\s*类|类\s*别|更\s*新|最新章节|简介)\s*[:：]?",
-                line,
-                maxsplit=1,
-            )[0].strip()
-            line = re.sub(r"\s+", " ", line).strip(" -_|")
-            for marker in self._site_markers():
-                line = re.sub(
-                    rf"\s*[-_|]?\s*{re.escape(marker)}.*$",
-                    "",
-                    line,
-                    flags=re.IGNORECASE,
-                ).strip()
-            if line and not self._looks_like_invalid_author(line):
-                candidates.append(line)
-        if not candidates:
-            return ""
-        return min(candidates, key=len)[:120]
-    @staticmethod
-    def _looks_like_invalid_author(author: str | None) -> bool:
-        text = str(author or "").strip()
-        if not text or text.lower() in ("unknown", "未知", "暂无", "无"):
-            return True
-        if len(text) < 2:
-            return True
-        if re.fullmatch(r"\d{2,}", text):
-            return True
-        if re.search(r"(?:字数|状态|分类|类别)", text):
-            return True
-        return False
-    @staticmethod
-    def _split_kind_text(raw_kind: Any) -> list[str]:
-        """Split a kind rule result into discrete tag candidates.
+            # Never join the entire page. An empty label could otherwise
+            # absorb the next chapter heading or an unrelated byline.
+            if not text[fields[-1].end():].strip():
+                sibling = next((s for s in node.next_siblings if isinstance(s, Tag) or str(s).strip()), None)
+                if sibling is None and parent.name in ("span", "b", "strong", "label", "em"):
+                    sibling = next((s for s in parent.next_siblings if isinstance(s, Tag) or str(s).strip()), None)
+                if isinstance(sibling, Tag):
+                    if sibling.name in ("a", "span", "b", "strong", "em", "h2", "i"):
+                        text += sibling.get_text(" ", strip=True)
+                elif sibling:
+                    text += str(sibling).strip()
+            if any(m.lastgroup == "author" for m in fields):
+                authors.append(text)
+            if any(m.lastgroup == "tag" for m in fields):
+                tags.append(text[fields[0].start():])
+        return authors, tags
 
-        Some sources return a whole info line such as
-        `分类：都市 作者：某某 字数：10万`, which must not become one giant
-        tag. Known metadata labels are turned into separators first.
-        """
-        if isinstance(raw_kind, (list, tuple)):
-            parts: list[str] = []
-            for value in raw_kind:
-                parts.extend(ParsingMixin._split_kind_text(value))
-            return parts
-        text = str(raw_kind or "")
-        text = re.sub(
-            r"(?:分\s*类|类\s*别|类\s*型|字\s*数|状\s*态|作\s*者|著\s*者|更新\s*时间|简\s*介|最新章节)\s*[:：]?",
-            "|",
-            text,
-            flags=re.IGNORECASE,
+    def _book_metadata(self, soup: BeautifulSoup, info: dict[str, Any], title: str) -> dict[str, Any]:
+        """Combine the source's rules with evidence belonging to this work."""
+        ignored = self._remove_metadata_noise(soup)
+        title = self._clean_book_title(str(info.get("name") or title))
+        markers = list(self._site_markers())
+        site = soup.select_one("meta[property='og:site_name'][content]")
+        if site and site["content"]:
+            markers.append(site["content"].strip())
+
+        def credit(value: Any) -> str:
+            return clean_source_author(value, title=title, markers=markers)
+
+        def meta_values(selector: str) -> list[str]:
+            return [str(el.get("content") or "") for el in soup.select(selector)]
+
+        work_authors = meta_values(
+            "meta[property='og:novel:author'], meta[name='og:novel:author'], meta[property='book:author']"
         )
-        parts = [
-            part.strip().strip("#").strip()
-            for part in re.split(r"[,，、;；\n|]+", text)
-            if part.strip().strip("#").strip()
+        works = list(self._structured_works(soup, title))
+        work_authors.extend(work.get("author") for work in works)
+        bylines, labelled_tags = self._labelled_fields(soup)
+        document_authors = meta_values("meta[name=author], meta[property='article:author']")
+        rule_author = info.get("author")
+        if ignored and isinstance(rule_author, str):
+            rule_author = [line for line in rule_author.splitlines() if line.strip() not in ignored]
+        rule_author = credit(rule_author)
+        explicit = meta_values(
+            "meta[property='og:novel:category'], meta[name='og:novel:category'], "
+            "meta[property='article:tag'], meta[property='book:tag']"
+        )
+        for work in works:
+            explicit.extend(split_kind_text(work.get("genre")))
+        explicit.extend(labelled_tags)
+
+        # A document byline can name the account posting the page. The work's
+        # own structured data and a dedicated rule outrank generic page text.
+        author = credit(work_authors)
+        if not author and rule_author and all(rule_author != credit(v) for v in document_authors):
+            author = rule_author
+        if not author:
+            author = credit(bylines)
+        if not author:
+            profiles = [
+                el.get_text(" ", strip=True) for el in soup.select(", ".join(GENERIC_BOOK_AUTHOR_SELECTORS))
+                if el.name != "meta" and not self._inside_navigation(el)
+            ]
+            author = credit(profiles)
+        if not author:
+            for text in meta_values(
+                "meta[name=description], meta[property='og:description'], meta[property='og:title'], meta[name=keywords]"
+            ):
+                match = re.search(
+                    r"由(?:作家|作者|著者)[:：]?\s*([^，。,.、|]{1,60}?)(?:创作|撰写|著|，|。|,|\.|$)"
+                    r"|(?:作者|著者)[:：]\s*([^，。,.、|]{1,60})", text,
+                )
+                if match:
+                    author = credit(match[1] or match[2])
+                    if author:
+                        break
+        author = author or rule_author or credit(document_authors)
+
+        for link in soup.select(
+            "[class*='tag'] a, [class*='kind'] a, [class*='category'] a, a[rel~=tag], "
+            ".tags span, .book-tags span, span.tag, span.category, span.genre, "
+            "a[href*='/tag/'], a[href*='/tags/'], a[href*='/booktag/'], a[href*='/booktags/'], "
+            "a[href*='/category/'], a[href*='/categories/'], a[href*='/fenlei/'], a[href*='/sort/']"
+        ):
+            value = link.get_text(" ", strip=True)
+            if self._inside_navigation(link):
+                ignored.add(value)
+            else:
+                explicit.append(value)
+        rule_tags = split_kind_text(info.get("kind"))
+        rule_tags = [v for v in rule_tags if v not in ignored]
+        # In a keywords list, a labelled byline occupies just one entry.
+        keywords = [
+            part for value in meta_values("meta[name='keywords' i]") for part in re.split(r"[,，;；]", value)
         ]
-        cleaned: list[str] = []
-        for part in parts:
-            if re.fullmatch(r"[\d.,]+\s*[万千]?(?:字|万|k|w)?", part, re.IGNORECASE):
-                continue
-            if part in ("未知", "暂无", "连载", "完结"):
-                continue
-            cleaned.append(part)
-        return cleaned
+        if soup.title:
+            suffix = soup.title.get_text(" ", strip=True).rsplit(" - ", 1)
+            if len(suffix) == 2:
+                ignored.update(suffix[1].split())
+        keyword_tags = [v for v in split_kind_text(keywords) if v not in ignored]
+        return {
+            "author": author,
+            "rule_author": rule_author,
+            "tags": clean_source_tags(
+                [*rule_tags, *explicit, *keyword_tags], title, author, markers=markers,
+                extra_noise=[rule_author, *document_authors],
+            ),
+        }
+
+    def _clean_author(self, author: Any) -> str:
+        return clean_source_author(author, markers=self._site_markers())
+
+    _split_kind_text = staticmethod(split_kind_text)
+
     @classmethod
     def _clean_listing_kind(cls, title: Any) -> str:
         """Drop explore/ranking titles that are not real book categories.
@@ -636,55 +547,10 @@ class ParsingMixin:
         author: str = "",
         extra_noise: list[str] | None = None,
     ) -> list[str]:
-        """Drop title/author/site noise that generic parsers add as tags."""
-        def _normalize(value: str) -> str:
-            return re.sub(
-                r"[\s《》「」『』〈〉（）【】\[\]\"'“”‘’]+",
-                "",
-                value,
-            ).lower()
+        return clean_source_tags(
+            tags, title, author, markers=self._site_markers(), extra_noise=extra_noise or (),
+        )
 
-        markers = self._site_markers()
-        noise = {
-            "tags", "tag", "标签", "分类", "类别", "类型",
-            "论坛", "论坛帖子", "帖子", "书源", "书籍",
-            "最新章节", "最新章节列表", "全文阅读", "免费阅读", "阅读更多",
-            "书友正在看", "大家都在看", "上一章", "下一章", "目录",
-            "返回目录", "首页", "开始阅读", "小说", "本站",
-            # Serialisation status / site chrome that some pages expose next to
-            # the real category.
-            "连载", "连载中", "完结", "已完结", "完本", "全本",
-            "免费小说", "在线阅读", "全文免费阅读", "手机阅读",
-        }
-        # Values that must never be tags even though they cannot be used as the
-        # book's author (a one-character pen name such as "竹", for example, is
-        # rejected by _looks_like_invalid_author but still shows up in the
-        # page's keyword list).
-        for value in extra_noise or []:
-            value = str(value or "").strip().lower()
-            if value:
-                noise.add(value)
-        result: list[str] = []
-        for tag in tags:
-            tag = str(tag or "").strip().strip("#").strip()
-            if not tag:
-                continue
-            normalized = _normalize(tag)
-            if not normalized:
-                continue
-            # Internal ids sometimes leak in as "tags" (e.g. a 19 digit book id).
-            if normalized.isdigit() and len(normalized) >= 4:
-                continue
-            if is_identity_tag(tag, title, author):
-                continue
-            if tag.lower() in noise:
-                continue
-            if any(marker and marker.lower() in tag.lower() for marker in markers):
-                continue
-            if len(tag) > 20:
-                continue
-            result.append(tag)
-        return list(dict.fromkeys(result))
     def _pick_cover_url(self, value: Any, base_url: str | None = None) -> str:
         """Pick the first usable cover URL from a rule result.
 

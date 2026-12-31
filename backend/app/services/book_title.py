@@ -96,5 +96,8 @@ def is_identity_tag(tag: str, title: str, author: str) -> bool:
     if name and name in label:
         rest = label.replace(name, "", 1).strip("()-_：:|/·")
         return rest in {"最新章节", "最新章節", "全文", "全文阅读", "全文閱讀",
-                        "免费阅读", "免費閱讀", "小说", "小說", "最新更新", writer}
+                        "免费阅读", "免費閱讀", "小说", "小說", "最新更新", writer,
+                        "在线阅读", "在線閱讀", "全文免费阅读", "全文免費閱讀",
+                        "全文在线阅读", "全文在線閱讀", "最新章节列表", "最新章節列表",
+                        "无弹窗", "無彈窗", "txt下载", "txt下載"}
     return bool(writer and label in {writer + "著", "作者" + writer})

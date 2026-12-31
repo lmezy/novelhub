@@ -50,6 +50,7 @@ from app.services.search import search_service
 from app.services.cookie_crypto import safe_decrypt_cookie
 from app.services.r18 import detect_r18
 from app.services.auto_categorize import classify_category_names
+from app.services.book_metadata import clean_source_author, clean_source_tags
 from app.services.book_title import is_identity_tag, normalized_title_sql
 from app.services.source_interval import apply_source_interval, source_sync_interval
 from app.services.book_kind import (
@@ -396,7 +397,15 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         title: str,
         author: str,
     ) -> list[str]:
-        """Drop title/author fragments that old imports stored as tags."""
+        """Clean stored source labels as strictly as newly discovered ones."""
+        return [
+            tag.lower() for tag in clean_source_tags(tags, title, author)
+            if tag.lower() not in ("all-ages", "r18")
+        ]
+
+    @staticmethod
+    def _local_tags(tags: list[str] | set[str], title: str, author: str) -> list[str]:
+        """Local metadata may intentionally contain long labels, dates or slashes."""
         cleaned = [str(tag or "").strip().strip("#＃").strip().lower() for tag in tags]
         return list(dict.fromkeys(tag for tag in cleaned if tag and not is_identity_tag(tag, title, author)))
 
@@ -538,6 +547,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         exclude_tags: list[str] | None = None,
         exclude_categories: list[str] | None = None,
         refetch_content: bool = False,
+        discovery_author: str | None = None,
     ) -> dict:
         source = await self.db.get(Source, source_id)
         if source is None or not source.enabled:
@@ -599,17 +609,24 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
 
         book_title = self._safe_title(remote_book)
         author_name = self._safe_author(remote_book.author)
+        if source.plugin_name == "yuedu":
+            author_name = clean_source_author(author_name, title=book_title) or "Unknown"
+        detail_has_author = author_name != "Unknown"
+        # Listing credits can fill a missing byline, but a post's account
+        # or a previous known author must never be replaced by that guess.
+        if (not detail_has_author and discovery_author and not getattr(remote_book, "submitter", None)
+                and not getattr(remote_book.chapters[0], "inline_content", None)):
+            author_name = clean_source_author(discovery_author, title=book_title) or "Unknown"
         is_r18 = (
             self._is_book_r18(source, remote_book)
             if is_r18_override is None
             else bool(is_r18_override)
         )
 
-        candidate_tags = self._clean_sync_tags(
-            [*remote_book.tags, *(discovery_tags or [])],
-            book_title,
-            author_name,
-        )
+        clean_tags = self._local_tags if source.plugin_name == "local_markdown" else self._clean_sync_tags
+        candidate_tags = clean_tags(remote_book.tags, book_title, author_name)
+        if not candidate_tags:
+            candidate_tags = clean_tags(discovery_tags or [], book_title, author_name)
         matched_tag = _matches_exclusion(candidate_tags, exclude_tags or [])
         candidate_categories = classify_category_names(
             candidate_tags,
@@ -635,35 +652,38 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                 "failed_chapters": [],
             }
 
-        author = await self._get_or_create_author(author_name)
-        author_id = author.id
         book, is_new = await self._get_or_create_book(
             source.id,
-            author_id,
+            author_name,
             remote_book,
             is_r18=is_r18,
             owner_id=source.owner_id,
         )
         previous_title = book.title
-        previous_author = author_name
+        previous_author = "" if is_new else (book.author_name or "")
         if not is_new:
-            if book.author_id and book.author_id != author_id:
-                previous_author = await self._book_author_name(book.author_id)
-                if author_name == "Unknown":
-                    # Keep a previous credit unless it can be identified as
-                    # the uploader or came from the legacy sidebar parser.
-                    submitter = getattr(remote_book, "submitter", None)
-                    legacy_sidebar = (
-                        isinstance(getattr(remote_book.chapters[0], "inline_content", None), str)
-                        and await self.db.scalar(select(Chapter.id).where(
-                            Chapter.book_id == book.id, Chapter.title.contains("\n"),
-                        ).limit(1))
-                    )
-                    if not legacy_sidebar and previous_author != submitter:
-                        author_name = previous_author
-                        author_id = book.author_id
+            if (not detail_has_author and previous_author
+                    and previous_author != getattr(remote_book, "submitter", None)):
+                # A legacy single-post title included the sidebar headings.
+                # The previous credit may belong to a neighbouring post too.
+                legacy_sidebar = (
+                    isinstance(getattr(remote_book.chapters[0], "inline_content", None), str)
+                    and await self.db.scalar(select(Chapter.id).where(
+                        Chapter.book_id == book.id, Chapter.title.contains("\n"),
+                    ).limit(1))
+                )
+                if not legacy_sidebar:
+                    retained = previous_author
+                    if source.plugin_name == "yuedu":
+                        retained = clean_source_author(previous_author, title=previous_title)
+                    author_name = retained or author_name
             book.title = book_title
-            book.author_id = author_id
+            if author_name != previous_author:
+                # Keep the joined author used by Book.author_name current in
+                # this session, including another sync of this same book.
+                book.author = await self._get_or_create_author(author_name)
+                book.author_id = book.author.id
+        author_id = book.author_id
         remote_cover_url = await self._persist_cover(book, plugin, remote_book)
 
         # Tags are re-derived on every sync: the source is the authority, so a
@@ -675,20 +695,20 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         classification_tag = "r18" if is_r18 else "all-ages"
         source_tags = candidate_tags
         if not is_new:
-            source_tags = self._clean_sync_tags(source_tags, previous_title, previous_author)
+            source_tags = clean_tags(source_tags, previous_title, previous_author)
         if not source_tags:
             stored_tags = {
                 str(tag).strip().lower()
                 for tag in await self._book_tag_names(book.id)
                 if tag and str(tag).strip().lower() not in ("all-ages", "r18")
             }
-            source_tags = self._clean_sync_tags(
+            source_tags = clean_tags(
                 stored_tags,
                 book_title,
                 author_name,
             )
             if not is_new:
-                source_tags = self._clean_sync_tags(source_tags, previous_title, previous_author)
+                source_tags = clean_tags(source_tags, previous_title, previous_author)
         await self._save_tags(
             book.id,
             sorted([*source_tags, classification_tag]),
@@ -1132,7 +1152,10 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
             await self._handle_global_r18_conflicts(book_id)
         if not is_new:
             try:
-                await asyncio.to_thread(search_service.reconcile_chapter_labels, book_id, index_tags, book_category_names)
+                await asyncio.to_thread(
+                    search_service.reconcile_chapter_labels, book_id, index_tags,
+                    book_category_names, book_author=book_author,
+                )
             except Exception as exc:
                 logger.warning("Could not refresh indexed chapter labels for {}: {}", book_id, describe_error(exc))
         logger.info(
@@ -1145,6 +1168,8 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
 
         return {
             "book_id": book_id,
+            "title": book_title,
+            "author": book_author,
             "created_chapters": created,
             "skipped_chapters": skipped,
             "failed_chapters": failed_chapters,
@@ -1264,7 +1289,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
     async def _get_or_create_book(
         self,
         source_id: str,
-        author_id: str,
+        author_name: str,
         remote_book,
         is_r18: bool = False,
         owner_id: str | None = None,
@@ -1288,10 +1313,14 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
             await self.db.flush()
             return book, False
 
+        # Resolve the author only once the final credit is known. On a
+        # resync the caller may retain the stored author instead of a listing.
+        author = await self._get_or_create_author(author_name)
         book = Book(
             id=str(uuid4()),
             source_id=source_id,
-            author_id=author_id,
+            author=author,
+            author_id=author.id,
             source_book_id=self._clamp(
                 str(remote_book.source_book_id or ""),
                 255,
@@ -2060,10 +2089,11 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                         source_id,
                         sb.url,
                         discovery_tags=sb.tags,
+                        discovery_author=sb.author,
                     )
                     details.append({
-                        "title": sb.title,
-                        "author": sb.author,
+                        "title": result.get("title") or sb.title,
+                        "author": result.get("author") or sb.author,
                         "url": sb.url,
                         "synced": True,
                         "book_id": result.get("book_id"),
@@ -2268,6 +2298,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                         progress_cb=_guarded_chapter_progress,
                         checkpoint_cb=checkpoint_cb,
                         discovery_tags=sb.tags,
+                        discovery_author=sb.author,
                         exclude_tags=exclude_tags,
                         exclude_categories=exclude_categories,
                     )
@@ -2398,8 +2429,8 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                             await progress_cb(pages_checked, books_found, books_synced, books_failed)
                         return
                     details.append({
-                        "title": sb_title,
-                        "author": sb_author,
+                        "title": outcome.get("title") or sb_title,
+                        "author": outcome.get("author") or sb_author,
                         "url": sb_url,
                         "synced": True,
                         "book_id": outcome.get("book_id"),
@@ -2473,6 +2504,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                                 progress_cb=chapter_progress_cb,
                                 checkpoint_cb=checkpoint_cb,
                                 discovery_tags=sb.tags,
+                                discovery_author=sb.author,
                                 exclude_tags=exclude_tags,
                                 exclude_categories=exclude_categories,
                             )

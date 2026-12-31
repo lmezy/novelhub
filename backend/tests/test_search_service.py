@@ -42,6 +42,21 @@ def test_reconcile_chapter_labels_only_updates_stale_documents():
     index.update_documents.assert_called_once_with([{"id": "old", "tags": ["都市"], "category_names": ["都市"]}])
 
 
+def test_reconcile_chapter_author_updates_only_stale_credits_and_their_grams():
+    from types import SimpleNamespace
+    service, _, index = _service_with_indexes()
+    index.get_documents.return_value.results = [
+        SimpleNamespace(id="old", tags=["推理"], category_names=["悬疑"], book_author="代发"),
+        SimpleNamespace(id="ok", tags=["推理"], category_names=["悬疑"], book_author="笔名"),
+    ]
+    with patch.object(service, "_ensure_index"):
+        service.reconcile_chapter_labels("book", ["推理"], ["悬疑"], book_author="笔名")
+    assert "book_author" in index.get_documents.call_args.args[0]["fields"]
+    index.update_documents.assert_called_once_with([
+        {"id": "old", "book_author": "笔名", "book_author_grams": field_grams("笔名")},
+    ])
+
+
 def test_ensure_index_updates_settings():
     service, client = _make_service()
     index = client.index.return_value

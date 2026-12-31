@@ -690,20 +690,19 @@ class ExploreMixin:
                 require_pattern=True,
             ):
                 continue
+            title = str(item.get("name") or item.get("title") or book_url).strip() or "Unknown"
+            author = self._clean_author(item.get("author")) or "Unknown"
+            tags = self._clean_tags(self._split_kind_text(item.get("kind")), title, author)
+            if not tags:
+                listing = self._clean_listing_kind(item.get("exploreKind"))
+                tags = self._clean_tags(self._split_kind_text(listing), title, author)
             books.append(RemoteShelfBook(
                 source_book_id=self._book_id_from_url(full_url),
-                title=str(item.get("name") or item.get("title") or book_url).strip() or "Unknown",
-                author=self._clean_author(str(item.get("author") or "").strip()) or "Unknown",
+                title=title,
+                author=author,
                 url=full_url,
                 latest_chapter_title=item.get("latestChapterTitle"),
-                tags=self._clean_tags(
-                    self._split_kind_text(item.get("kind"))
-                    + self._split_kind_text(
-                        self._clean_listing_kind(item.get("exploreKind"))
-                    ),
-                    str(item.get("name") or item.get("title") or ""),
-                    str(item.get("author") or ""),
-                ),
+                tags=tags,
             ))
         return books
     async def search_books(
@@ -792,13 +791,15 @@ class ExploreMixin:
             if key in seen:
                 continue
             seen.add(key)
+            author = self._clean_author(item.get("author")) or "Unknown"
+            tags = self._clean_tags(self._split_kind_text(item.get("kind")), name, author)
             results.append({
                 "name": name,
-                "author": self._clean_author(str(item.get("author") or "").strip()) or "Unknown",
+                "author": author,
                 "bookUrl": full_url,
                 "coverUrl": self._pick_cover_url(item.get("coverUrl"), link_base) or None,
                 "intro": str(item.get("intro") or "").strip() or None,
-                "kind": str(item.get("kind") or "").strip() or None,
+                "kind": ",".join(tags) or None,
                 "lastChapter": (
                     str(item.get("lastChapter") or item.get("latestChapterTitle") or "")
                     .strip() or None

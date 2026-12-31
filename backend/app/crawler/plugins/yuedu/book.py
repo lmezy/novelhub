@@ -233,10 +233,14 @@ class BookMixin:
                 # Keep the generic fallback below reachable: a list of
                 # self-referential entries is not a chapter list.
                 toc = []
+        generic = None
         if not toc and not android_toc_rule:
             # The configured ruleToc may be outdated. Fall back to the generic
             # chapter scanner on the real TOC page (book page or full list).
-            generic_toc = self._parse_book_generic(toc_html, toc_url)
+            if toc_url.rstrip("/") == identity_url.rstrip("/"):
+                generic = generic_toc = self._parse_book_generic(html, identity_url, info)
+            else:
+                generic_toc = self._parse_book_generic(toc_html, toc_url)
             toc = [
                 {
                     "chapterName": chapter.title,
@@ -249,13 +253,11 @@ class BookMixin:
             toc, toc_html, toc_url, str(info.get("name") or identity_url), progress_cb,
         )
 
-        generic = self._parse_book_generic(html, url)
+        if generic is None:
+            generic = self._parse_book_generic(html, identity_url, info)
         if not str(info.get("name") or "").strip():
             info["name"] = generic["title"]
-        raw_rule_author = str(info.get("author") or "").strip()
-        rule_author = self._clean_author(str(info.get("author") or "").strip())
-        generic_author = self._clean_author(str(generic.get("author") or "").strip())
-        soup = BeautifulSoup(html, "lxml")
+        rule_author = generic["rule_author"]
         article = None
         content_rules = self.config.get("ruleContent") or {}
         selector = article_selector(content_rules)
@@ -263,8 +265,8 @@ class BookMixin:
         # this page and its heading agrees with the selected article.
         if (len(toc) == 1 and (selector or "\n" in str(info.get("name") or ""))
                 and str(toc[0].get("chapterUrl") or "").rstrip("/") == identity_url.rstrip("/")):
+            soup = BeautifulSoup(html, "lxml")
             article = read_article(soup, str(info.get("name") or ""), url, selector)
-        labelled_author = "" if article else self._clean_author(self._extract_labelled_author(soup))
         submitter = None
         if article:
             info["name"] = article.title
@@ -275,41 +277,17 @@ class BookMixin:
                 if poster:
                     submitter = self._clean_author(poster["content"]) or None
             info["author"] = article.author or ("" if rule_author == submitter else rule_author)
-        elif (rule_author and labelled_author != rule_author and labelled_author.startswith(rule_author)
-                and self._matches_author_link(soup, rule_author)):
-            info["author"] = rule_author
-        elif labelled_author and not self._looks_like_invalid_author(labelled_author):
-            info["author"] = labelled_author
-        elif not rule_author or self._looks_like_invalid_author(rule_author):
-            info["author"] = generic_author or rule_author
         else:
-            info["author"] = rule_author
+            info["author"] = generic["author"]
         if not info.get("intro"):
             info["intro"] = generic["description"]
         if not info.get("status"):
             info["status"] = generic["status"]
         if not self._pick_cover_url(info.get("coverUrl"), url):
             info["coverUrl"] = self._pick_cover_url(generic.get("cover"), url)
-        generic_tags = generic.get("tags") or []
-        raw_kind = info.get("kind") or ""
         book_title = self._clean_book_title(str(info.get("name") or "").strip()) or "Unknown"
-        author = self._clean_author(str(info.get("author") or "").strip()) or "Unknown"
-        # The rule-defined ``ruleBookInfo.kind`` (the source's own category)
-        # and the page's own keywords/tag list are both kept: sources such as
-        # 爱丽丝书屋 declare only the broad category in ``kind`` while the page
-        # carries the real tags.  What must never be scraped is the site's
-        # navigation menu -- see ``_inside_navigation``.
-        kind_tags = self._split_kind_text(raw_kind)
-        tags = list(dict.fromkeys([
-            *kind_tags,
-            *generic_tags,
-        ]))
-        tags = self._clean_tags(
-            tags,
-            book_title,
-            author,
-            extra_noise=[raw_rule_author],
-        )
+        author = self._clean_author(info.get("author")) or "Unknown"
+        tags = self._clean_tags(generic["tags"], book_title, author, extra_noise=[rule_author])
         info["kind"] = ",".join(tags)
         info["name"] = book_title
         info["author"] = author

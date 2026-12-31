@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy.exc import MissingGreenlet, SQLAlchemyError
 
 from app.crawler.base import EmptyTocError, RemoteBook, RemoteChapter, RemoteShelfBook
-from app.models import Book, Chapter, Cookie, Source
+from app.models import Author, Book, Chapter, Cookie, Source
 from app.services.sync import SyncPaused, SyncService, load_source_cookie
 
 
@@ -1615,7 +1615,7 @@ async def test_whole_book_refresh_keeps_reader_ids_and_accounts_for_every_file(t
         patch("app.services.sync.get_plugin", return_value=plugin),
         patch("app.services.sync.search_service") as index,
         patch("app.services.auto_categorize.AutoCategorizationService.categorize_book", AsyncMock(return_value=[])),
-        patch.object(service, "_get_or_create_author", AsyncMock(return_value=SimpleNamespace(id="author"))),
+        patch.object(service, "_get_or_create_author", AsyncMock(return_value=Author(id="author", name="Author"))),
         patch.object(service, "_get_or_create_book", AsyncMock(return_value=(book, False))),
         patch.object(service, "_ensure_book_row", AsyncMock(return_value=True)),
         patch.object(service, "_save_tags", AsyncMock()),

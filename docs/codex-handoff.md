@@ -3161,3 +3161,9 @@ YueDu 的 `book.py` 移除了章节目录的 20 页截断。任务在翻目录�
 - 书源列表以前先显示完整手动表单，批量导入后只能直接选中第一项。`AdminPage.vue` 和 `SourcesPanel.vue` 将导入与刷新分开处理，可重试刷新，按本次导入、归属、启用状态或 Cookie 过期筛选。批量入口仅预选有同步权限且启用的新增和更新项，仍需手动启动。
 - `SyncPage.vue` 和书源管理共用名称、ID、域名搜索。全选、反选和取消勾选只作用于当前结果。「只看已选」可检查跨筛选保留的条目。页数留空或填负数以前会触发整站同步，现在只有明确填 0 才会整站同步。批量失败保留失败项，任务进度刷新中断可单独重试。
 - 仅需更新前端，无数据库迁移。在 `frontend` 运行 `npm run typecheck`、`npm run build` 和 `python tests/ux_regression.py`。浏览器测试使用本地模拟接口，覆盖三种阅读布局、长章后续分块、书源权限、导入后刷新失败、筛选范围及任务刷新恢复。
+
+## 书源同步时的作者、标签和分类
+
+- 旧解析会挑最短的作者，把作者字段值、站点分类菜单和推荐栏当标签。YueDu 的 `parsing.py`、`book.py`、`explore.py` 现在限定书页信息范围，按作品署名和字段边界取值。`services/book_metadata.py` 统一清理书源字段，`sync.py` 在详情缺少有效值时使用列表或旧记录。
+- `auto_categorize.py` 优先匹配标签中的题材，减少简介里的普通词和歧义词引起的误分。`search_index.py` 在重新同步时更新已有章节的作者和检索用的字符组合，保留章节正文。
+- 更新 backend、crawler 后按[全站同步](full-site-sync.md)重新同步目标书籍，无数据库迁移。在 `backend` 运行 `python -m pytest -q`。重点用例见 `test_source_metadata.py`、`test_auto_categorize.py`、`test_resync_quality.py` 和 `test_search_service.py`。

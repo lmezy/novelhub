@@ -23,6 +23,7 @@ from app.services.search_ngrams import (
     GRAM_FIELD_FOR_CHAPTER,
     book_gram_fields,
     chapter_gram_fields,
+    field_grams,
     gram_field_for,
     gram_filter,
 )
@@ -378,23 +379,34 @@ class SearchIndexMixin:
         for start in range(0, len(moved), self.KIND_BACKFILL_BATCH):
             self._update_existing_documents(index, moved[start:start + self.KIND_BACKFILL_BATCH])
 
-    def reconcile_chapter_labels(self, book_id: str, tags: list[str], categories: list[str]) -> None:
+    def reconcile_chapter_labels(
+        self, book_id: str, tags: list[str], categories: list[str], *, book_author: str | None = None,
+    ) -> None:
         """Correct metadata on already indexed chapters without re-indexing their bodies."""
         self._ensure_index(self.INDEX_CHAPTERS)
         index = self.client.index(self.INDEX_CHAPTERS)
         offset = 0
         tag_set, category_set = set(tags), set(categories)
+        author_fields = (
+            {"book_author": book_author, "book_author_grams": field_grams(book_author)}
+            if book_author is not None else {}
+        )
         while True:
             docs = index.get_documents({
                 "filter": f"book_id = {json.dumps(book_id)}",
-                "fields": ["id", "tags", "category_names"],
+                "fields": ["id", "tags", "category_names", "book_author"],
                 "offset": offset, "limit": self.KIND_BACKFILL_BATCH,
             }).results
-            changes = [
-                {"id": doc.id, "tags": tags, "category_names": categories}
-                for doc in docs if set(getattr(doc, "tags", []) or []) != tag_set
-                or set(getattr(doc, "category_names", []) or []) != category_set
-            ]
+            changes = []
+            for doc in docs:
+                update = {}
+                if (set(getattr(doc, "tags", []) or []) != tag_set
+                        or set(getattr(doc, "category_names", []) or []) != category_set):
+                    update.update(tags=tags, category_names=categories)
+                if author_fields and getattr(doc, "book_author", None) != book_author:
+                    update.update(author_fields)
+                if update:
+                    changes.append({"id": doc.id, **update})
             if changes:
                 index.update_documents(changes)
             if len(docs) < self.KIND_BACKFILL_BATCH:

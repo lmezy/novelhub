@@ -440,7 +440,7 @@ def test_parse_book_generic_fills_metadata_and_chapters():
     html = """
     <html><body>
       <h1>书名</h1>
-      <p class="author">作者</p>
+      <p class="author">作者甲</p>
       <p class="intro">简介内容</p>
       <div class="listmain">
         <a href="/novel/123/1.html">第一章</a>
@@ -455,7 +455,7 @@ def test_parse_book_generic_fills_metadata_and_chapters():
     )
 
     assert parsed["title"] == "书名"
-    assert parsed["author"] == "作者"
+    assert parsed["author"] == "作者甲"
     assert parsed["description"] == "简介内容"
     assert len(parsed["chapters"]) == 2
     assert parsed["chapters"][0].url == "https://example.com/novel/123/1.html"
@@ -3071,7 +3071,7 @@ def test_split_kind_text_splits_metadata_labels():
 
     assert plugin._split_kind_text(
         "分类：都市 作者：张三 字数：10万"
-    ) == ["都市", "张三"]
+    ) == ["都市"]
 
 
 def test_find_toc_url_detects_all_chapters_link():
@@ -4482,8 +4482,7 @@ async def test_fetch_book_noisy_kind_rule_still_uses_generic_tags():
 async def test_fetch_book_does_not_use_single_char_author_as_tag():
     """A one-character pen name is not a tag.
 
-    ``要撸小说`` exposes ``求生游戏…`` by author "竹"; the short name is
-    rejected as the author but still appears in the page's keyword list.
+    A valid one-character byline can also appear in the keyword list.
     """
     plugin = YueduPlugin({
         "bookSourceUrl": "https://www.yaoluku.com",
@@ -4512,6 +4511,7 @@ async def test_fetch_book_does_not_use_single_char_author_as_tag():
     with patch.object(plugin, "_get", AsyncMock(return_value=html)):
         book = await plugin.fetch_book("https://www.yaoluku.com/book/56508/")
 
+    assert book.author == "竹"
     assert book.tags == ["精品其他"]
 
 

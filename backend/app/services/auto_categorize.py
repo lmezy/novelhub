@@ -21,11 +21,11 @@ DEFAULT_CATEGORY_RULES: dict[str, list[str]] = {
     "都市": ["都市", "现代", "校园", "职场", "商战", "现实", "生活"],
     "言情": ["言情", "爱情", "恋爱", "婚恋", "甜宠", "纯爱", "耽美", "百合"],
     "科幻": ["科幻", "星际", "机甲", "未来", "末日", "进化", "变异"],
-    "历史": ["历史", "穿越", "古代", "架空", "宫廷", "战争", "三国"],
+    "历史": ["历史", "古代", "架空", "宫廷", "战争", "三国"],
     "悬疑": ["悬疑", "推理", "侦探", "恐怖", "灵异", "惊悚", "犯罪"],
     "武侠": ["武侠", "江湖", "门派", "武功", "仙侠", "修仙", "剑道"],
     "游戏": ["游戏", "网游", "电竞", "虚拟", "全息", "竞技"],
-    "轻小说": ["轻小说", "二次元", "动漫", "同人", "综漫", "穿越"],
+    "轻小说": ["轻小说", "二次元", "动漫", "同人", "综漫"],
     "漫画": ["漫画", "漫畫"],
     "写真": ["写真", "寫真", "套图", "套圖"],
     "图集": ["图集", "圖集", "图包", "圖包"],
@@ -54,13 +54,24 @@ R18_CATEGORY_NAMES = {
 
 PRIMARY_CATEGORY_NAMES = set(DEFAULT_CATEGORY_RULES) - R18_CATEGORY_NAMES - {"其他"}
 
-#: Categories that decide whether a book is a novel or a comic.  They must be
-#: earned by a real tag: ``classify_category_names`` also scores title and
-#: description matches, and a novel whose *title* merely mentions 漫画
-#: (《在漫畫店被輪姦》) or 写真 (《假戏真做的淫妻写真》) used to be filed as a
-#: comic -- and ``Book.kind`` follows that label, so the mistake propagated all
-#: the way to the reader.
+# Normalize only the characters used by the category vocabulary. The original
+# spelling stays on the book and in the tag list.
+_GENRE_CHARS = str.maketrans(
+    "異鬥氣煉現園職場戰實愛戀寵純際機來進變歷宮爭國懸偵靈驚俠門劍遊戲網電競虛擬輕說動綜畫寫圖領種險調訓誡絲淩亂倫親媽黃綠軌",
+    "异斗气炼现园职场战实爱恋宠纯际机来进变历宫争国悬侦灵惊侠门剑游戏网电竞虚拟轻说动综画写图领种险调训诫丝凌乱伦亲妈黄绿轨",
+)
 KIND_BEARING_CATEGORIES = {"漫画", "写真", "图集"}
+
+
+def _genre_text(value: str) -> str:
+    return str(value or "").strip().lower().translate(_GENRE_CHARS)
+
+
+# A single shared keyword such as 穿越 cannot distinguish history from light novels.
+_GENRE_KEYWORDS = {
+    name: {_genre_text(word) for word in words}
+    for name, words in DEFAULT_CATEGORY_RULES.items()
+}
 
 
 def classify_category_names(
@@ -70,60 +81,49 @@ def classify_category_names(
     description: str = "",
     is_r18: bool = False,
 ) -> list[str]:
-    """Choose one primary genre plus any explicit R18 facets.
-
-    Source tags are stronger evidence than prose. This avoids assigning many
-    unrelated genres because a common word happens to occur in a synopsis.
-
-    漫画 / 写真 / 图集 are stricter still: they need a matching *tag*.  The
-    title and description bonuses below are what filed prose novels under 漫画
-    because their title mentioned a manga shop, and ``Book.kind`` then followed
-    that category.
-    """
-    tag_values = [str(tag or "").strip().lower() for tag in tags if str(tag or "").strip()]
-    title_text = str(title or "").lower()
-    description_text = str(description or "").lower()
+    """Prefer genre labels. Use prose only to fill a missing primary genre."""
+    labels = {_genre_text(tag) for tag in tags if tag}
     scores: dict[str, int] = {}
-
-    for category, keywords in DEFAULT_CATEGORY_RULES.items():
+    facets = []
+    for category, needles in _GENRE_KEYWORDS.items():
         if category == "其他" or (category in R18_CATEGORY_NAMES and not is_r18):
             continue
-        score = 10 if category.lower() in tag_values else 0
-        tag_hits = 0
-        for keyword in keywords:
-            needle = keyword.lower()
-            for tag in tag_values:
-                if tag == needle:
-                    score += 8
-                    tag_hits += 1
-                elif needle in tag:
-                    score += 4
-                    tag_hits += 1
-            if needle and needle in title_text:
-                score += 2
-            if needle and needle in description_text:
-                score += 1
-        if category in KIND_BEARING_CATEGORIES and not tag_hits:
-            # Title/description alone would be a guess about the *medium*.
-            continue
+        # One label is one vote, even for aliases or overlapping keywords.
+        # In 现代言情 the genre name 言情 is stronger than the setting 现代.
+        score = 0
+        for label in labels:
+            if label in (category, category + "小说"):
+                score += 18
+            elif category in label:
+                score += 12
+            elif label.removesuffix("小说") in needles:
+                score += 8
+            elif any(needle in label for needle in needles):
+                score += 4
         if score:
-            scores[category] = score
+            if category in R18_CATEGORY_NAMES:
+                facets.append(category)
+            else:
+                scores[category] = score
 
-    primary = [name for name in PRIMARY_CATEGORY_NAMES if name in scores]
-    primary.sort(key=lambda name: (-scores[name], list(DEFAULT_CATEGORY_RULES).index(name)))
-    best_score = scores[primary[0]] if primary else 0
-    matched = [
-        name for name in primary
-        if scores[name] >= 8 and scores[name] >= best_score * 0.70
-    ][:2]
-    if not matched and primary:
-        matched = primary[:1]
-    matched.extend(
-        name
-        for name in DEFAULT_CATEGORY_RULES
-        if name in R18_CATEGORY_NAMES and name in scores
-    )
-    return matched or ["其他"]
+    # A passing mention of a relative or an action in a synopsis does not
+    # establish an adult facet. Medium labels also always require a tag.
+    if not scores:
+        prose = _genre_text(title) + " " + _genre_text(description)
+        for category, keywords in _GENRE_KEYWORDS.items():
+            if category not in PRIMARY_CATEGORY_NAMES or category in KIND_BEARING_CATEGORIES:
+                continue
+            hits = {k for k in keywords if k not in ("生活", "现实", "未来") and k in prose}
+            if len(hits) >= 2 or category + "小说" in prose or (category == "轻小说" and category in prose):
+                scores[category] = len(hits) + 1
+
+    # Preserve the rule order for ties. Only two comparably strong genres
+    # warrant a double assignment.
+    primary = sorted(scores, key=scores.get, reverse=True)
+    if primary:
+        threshold = max(8, scores[primary[0]] * 0.70)
+        primary = primary[:1] + [name for name in primary[1:2] if scores[name] >= threshold]
+    return primary + facets or ["其他"]
 
 
 class AutoCategorizationService:
