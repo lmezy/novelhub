@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from app.services.search import search_service
 from app.services.search_index import read_rebuild_progress
+from app.services.search_recent import BookRanking
 
 
 class SearchResult(BaseModel):
@@ -226,6 +227,7 @@ async def advanced_search(
     result = await run_in_threadpool(
         search_service.advanced_search,
         [condition.model_dump() for condition in payload.conditions],
+        live_books=True,
         match=payload.match,
         aggregate=payload.aggregate,
         scope=payload.scope,
@@ -240,6 +242,11 @@ async def advanced_search(
             user.id, user.role in ("admin", "super_admin")
         ),
     )
+    if isinstance(result, BookRanking):
+        result = await result.page(
+            db, user, search_service, kind=payload.kind, source_id=payload.source_id,
+            offset=payload.offset, limit=payload.limit,
+        )
     result["hits"] = await _filter_visible_hits(user, db, result["hits"])
     # The total is served to everyone.  It used to be blanked to ``len(hits)``
     # for non-admins, to avoid counting books their visibility rules hide -- but
@@ -254,7 +261,7 @@ async def advanced_search(
 @router.get("/index/stats")
 async def index_stats(user: User = Depends(get_current_user)):
     """Get Meilisearch index statistics."""
-    return search_service.get_index_stats()
+    return await run_in_threadpool(search_service.get_index_stats)
 
 
 @router.post("/index/rebuild")

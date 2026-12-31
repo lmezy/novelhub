@@ -3162,6 +3162,107 @@ async def test_discover_and_sync_all_page_batch_requeues():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [None, SyncPaused, asyncio.CancelledError])
+async def test_crawl_page_drains_committed_documents_on_exit(stop):
+    from app.services.search import SearchService
+
+    db = _mock_db()
+    db.get.return_value = _source()
+    engine = SearchService()
+    engine._ensured.update({"books", "chapters"})
+    engine.client = MagicMock()
+    engine.client.index.return_value.get_documents.return_value.results = []
+    plugin = AsyncMock()
+    plugin.discover_books.return_value = [
+        RemoteShelfBook(source_book_id=str(i), title=str(i), author="A", url=f"https://example.com/{i}")
+        for i in range(20)
+    ]
+    parent = SyncService(db)
+    batches = []
+    page_owner = asyncio.current_task()
+
+    async def save_one(worker, source_id, url, **kwargs):
+        key = url.rsplit("/", 1)[1]
+        batch = worker._index_batch
+        batches.append(batch)
+        doc = dict(id=key, title=key, author="A", source_id=source_id, is_r18=False,
+                   tags=["推理"], category_names=[], kind="novel")
+        await batch.book(doc)
+        await worker._flush_chapter_writes([dict(id=key, book_id=key, title="一", content="正文")])
+        await batch.reconcile(doc)
+        if key == "2":
+            if stop is asyncio.CancelledError:
+                page_owner.cancel()
+                await asyncio.Event().wait()
+            if stop:
+                raise stop()
+        return {"book_id": key, "created_chapters": 1, "skipped_chapters": 0}
+
+    with (
+        patch("app.services.sync.get_plugin", return_value=plugin),
+        patch("app.services.sync.SessionLocal", return_value=AsyncMock()),
+        patch("app.services.sync.search_service", engine),
+        patch.object(SyncService, "sync_book", save_one),
+        patch.object(engine, "_add_documents") as submit,
+    ):
+        if stop:
+            with pytest.raises(stop):
+                await parent.discover_and_sync_all("src1", max_pages=1, book_concurrency=1)
+        else:
+            result = await parent.discover_and_sync_all("src1", max_pages=1, book_concurrency=3)
+            assert result["books_synced"] == 20
+    assert parent._index_batch is None
+    assert len(set(batches)) == 1
+    assert submit.call_count == 2
+    assert [c.args[0] for c in submit.call_args_list] == ["books", "chapters"]
+    books, chapters = [c.args[1] for c in submit.call_args_list]
+    expected = {str(i) for i in range(3 if stop else 20)}
+    assert {doc["id"] for doc in books} == {doc["id"] for doc in chapters} == expected
+    assert all(doc["title_grams"] == ["一"] for doc in chapters)
+    engine.client.index.return_value.get_documents.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_catalog_batches_are_bounded_and_rollback_never_leaks_to_search():
+    from app.services.crawl_index import CrawlIndexBatch
+
+    search = MagicMock(CHAPTER_BUFFER_SIZE=3, BOOK_BUFFER_SIZE=100)
+    batch = CrawlIndexBatch(search)
+    db = _mock_db()
+    service = SyncService(db, index_batch=batch)
+    db.commit.side_effect = SQLAlchemyError("rollback")
+    with pytest.raises(SQLAlchemyError):
+        await service._flush_chapter_writes([{"id": "rolled-back"}])
+    db.commit.side_effect = None
+    await service._flush_chapter_writes([{"id": "0", "title": "旧"}])
+    await service._flush_chapter_writes([{"id": str(i), "title": "新"} for i in range(7)])
+    await batch.flush()
+    await batch.close()
+    blocks = [call.args[0] for call in search.index_chapters.call_args_list]
+    assert [len(block) for block in blocks] == [3, 3, 1]
+    assert [doc["id"] for block in blocks for doc in block] == [str(i) for i in range(7)]
+    assert blocks[0][0]["title"] == "新"
+
+
+@pytest.mark.asyncio
+async def test_crawl_timer_submits_even_without_another_book_and_retries(monkeypatch):
+    from app.services.crawl_index import CrawlIndexBatch
+
+    monkeypatch.setattr(CrawlIndexBatch, "FLUSH_INTERVAL", 0.01)
+    search = MagicMock(CHAPTER_BUFFER_SIZE=100, BOOK_BUFFER_SIZE=500)
+    search.index_books.side_effect = [OSError("busy"), None]
+    batch = CrawlIndexBatch(search)
+    try:
+        await batch.book({"id": "b"})
+        async with asyncio.timeout(3):
+            while search.index_books.call_count < 2:
+                await asyncio.sleep(0.01)
+    finally:
+        await batch.close()
+    assert [c.args[0] for c in search.index_books.call_args_list] == [[{"id": "b"}]] * 2
+
+
+@pytest.mark.asyncio
 async def test_queued_serial_book_has_a_separate_session_from_task_progress():
     db = _mock_db()
     db.get.return_value = _source()

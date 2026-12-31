@@ -454,7 +454,16 @@ async function revokeToken(id: string) {
   await loadTokens()
 }
 
-const indexStats = ref<any>(null)
+const searchIndexes = ["books", "chapters"] as const
+type IndexStats = Record<typeof searchIndexes[number], {
+  documents: number
+  is_indexing: boolean
+  last_update: string | null
+  pending_tasks?: number | null
+  oldest_enqueued_at?: string | null
+}>
+const indexStats = ref<IndexStats | null>(null)
+const indexStatsLoading = ref(false)
 const indexRebuilding = ref(false)
 const indexRebuildSubmitting = ref(false)
 const indexError = ref("")
@@ -467,12 +476,16 @@ const indexCancelling = ref(false)
 let indexPollTimer: number | null = null
 
 async function loadIndexStats() {
+  if (indexStatsLoading.value) return
+  indexStatsLoading.value = true
   indexError.value = ""
   try {
-    indexStats.value = await api.get<any>("/search/index/stats")
+    indexStats.value = await api.get<IndexStats>("/search/index/stats")
   } catch (e) {
     indexError.value = e instanceof Error ? e.message : i18n.t('admin_failed')
     indexStats.value = null
+  } finally {
+    indexStatsLoading.value = false
   }
 }
 
@@ -950,26 +963,29 @@ onUnmounted(() => {
 
       <section v-if="tab === 'index'" class="space-y-6">
         <div class="p-5 rounded-lg border border-border dark:border-gray-700 bg-surface dark:bg-gray-900">
-          <h2 class="text-sm font-semibold mb-2">{{ i18n.t('admin_index_title') }}</h2>
+          <div class="flex items-center justify-between gap-2 mb-2">
+            <h2 class="text-sm font-semibold">{{ i18n.t('admin_index_title') }}</h2>
+            <button class="text-xs text-accent hover:underline disabled:opacity-50" :disabled="indexStatsLoading" @click="loadIndexStats">
+              {{ i18n.t('admin_refresh') }}
+            </button>
+          </div>
           <p class="text-xs text-muted dark:text-gray-400 mb-4">{{ i18n.t('admin_index_hint') }}</p>
           <p v-if="indexError" class="text-sm text-red-600 mb-3">{{ indexError }}</p>
           <div v-if="indexStats" class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
-            <div class="p-4 rounded-lg border border-border dark:border-gray-700">
-              <p class="text-xs font-medium text-muted dark:text-gray-400 mb-1">{{ i18n.t('admin_index_books') }}</p>
-              <p class="text-lg font-semibold">{{ indexStats.books?.documents ?? '0' }}</p>
-              <p class="text-xs text-muted dark:text-gray-400 mt-1">
-                {{ indexStats.books?.is_indexing
-                  ? i18n.t('admin_index_indexing')
-                  : i18n.t('admin_index_last_update') + ': ' + (indexStats.books?.last_update ? new Date(indexStats.books.last_update).toLocaleString() : i18n.t('admin_index_unknown')) }}
+            <div v-for="name in searchIndexes" :key="name" class="p-4 rounded-lg border border-border dark:border-gray-700">
+              <p class="text-xs font-medium text-muted dark:text-gray-400 mb-1">
+                {{ i18n.t(name === 'books' ? 'admin_index_books' : 'admin_index_chapters') }}
+                <span v-if="indexStats[name].is_indexing" class="ml-2 text-accent">{{ i18n.t('admin_index_indexing') }}</span>
               </p>
-            </div>
-            <div class="p-4 rounded-lg border border-border dark:border-gray-700">
-              <p class="text-xs font-medium text-muted dark:text-gray-400 mb-1">{{ i18n.t('admin_index_chapters') }}</p>
-              <p class="text-lg font-semibold">{{ indexStats.chapters?.documents ?? '0' }}</p>
+              <p class="text-lg font-semibold">{{ indexStats[name].documents.toLocaleString() }}</p>
               <p class="text-xs text-muted dark:text-gray-400 mt-1">
-                {{ indexStats.chapters?.is_indexing
-                  ? i18n.t('admin_index_indexing')
-                  : i18n.t('admin_index_last_update') + ': ' + (indexStats.chapters?.last_update ? new Date(indexStats.chapters.last_update).toLocaleString() : i18n.t('admin_index_unknown')) }}
+                {{ i18n.t('admin_index_pending') }} {{ indexStats[name].pending_tasks?.toLocaleString() ?? i18n.t('admin_index_unknown') }}
+              </p>
+              <p v-if="indexStats[name].oldest_enqueued_at" class="text-xs text-muted dark:text-gray-400 mt-1">
+                {{ i18n.t('admin_index_oldest') }} {{ new Date(indexStats[name].oldest_enqueued_at!).toLocaleString() }}
+              </p>
+              <p class="text-xs text-muted dark:text-gray-400 mt-1">
+                {{ i18n.t('admin_index_last_update') }} {{ indexStats[name].last_update ? new Date(indexStats[name].last_update!).toLocaleString() : i18n.t('admin_index_unknown') }}
               </p>
             </div>
           </div>

@@ -3204,3 +3204,10 @@ YueDu 的 `book.py` 移除了章节目录的 20 页截断。任务在翻目录�
 - 旧版会用空输入测试 Cookie，把首页推荐当作个人书架，网络故障还可能触发自动登录。`cookies.py`、`bookshelf.py` 和 `cookie_health.py` 现在区分已保存的值、空书架、网络故障和明确拒绝登录的响应。具体用法见 [Cookie 指南](cookie-guide.md)。
 - `transport.py`、`images.py`、`render.py` 和 `jsoup_shim.js` 将自动附加的 Cookie 限于书源同源地址。书架链接、书籍地址也按同源过滤。依赖不同域名的书源需要检查其实际登录和书架地址。
 - 更新 backend、crawler 和 frontend，无数据库迁移。回归见 `tests/test_manual_login.py`、`tests/test_bookshelf_probe.py`、`tests/test_proxy_routing.py` 和前端 `tests/ux_regression.py`。
+
+## 新书入库后等待搜索索引
+
+- 2026-12-31 只读检查时，`engine_backlog()` 返回 16,184，统计范围包括所有索引的排队中和处理中任务。书籍队列中 12,890 个文档写入任务各提交 1 本书，另有 18 个设置任务。最早的书籍任务已等待近 25 小时。最近入库的 20 本书均未出现在书籍索引中。
+- 全站同步曾逐本提交书籍并清空章节缓冲。现在 `crawl_index.py` 按目录页合并并发写入，按 ID 去重，达到批量上限或每 30 秒提交，结束、暂停和取消时提交剩余数据。章节仍在数据库提交后才加入缓冲。单本同步和手动导入保持直接提交。索引设置相同时跳过重复写入。
+- 书库单条件书名、作者搜索在分页前合并引擎排名和数据库近期变动。范围依据书籍队列最早时间、缓存有效期和短暂缓冲确定，复用 `ix_books_updated_at`，保留分级、所有权、书源和小说漫画过滤。页面只在同一条浏览历史内恢复非空结果。正文、章节名、组合搜索、带标签过滤的查询和旧版 GET 搜索仍依赖引擎。
+- 更新 backend、crawler、frontend 即可，无数据库迁移。已有队列继续处理，无需全量重建。在「设置 → 搜索索引」刷新可查看各索引未完成任务数、最早入队时间和最近更新时间。回归见后端 `test_search_recent.py`、`test_sync_service.py` 和前端 `tests/ux_regression.py`。

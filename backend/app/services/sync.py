@@ -48,6 +48,7 @@ from app.services.storage import (
     BookRef, BookStorage, ChapterFileBatch, TruncatedChapterError, chapter_markdown, text_digest,
 )
 from app.services.search import search_service
+from app.services.crawl_index import CrawlIndexBatch
 from app.services.cookie_crypto import safe_decrypt_cookie
 from app.services.r18 import detect_r18
 from app.services.auto_categorize import classify_category_names
@@ -260,8 +261,12 @@ from app.services.sync_errors import SyncErrorMixin, is_transient_task_error
 
 
 class SyncService(SyncBookMetaMixin, SyncErrorMixin):
-    def __init__(self, db: AsyncSession, storage: BookStorage | None = None, *, synopses: SynopsisCatalog | None = None):
+    def __init__(
+        self, db: AsyncSession, storage: BookStorage | None = None, *,
+        synopses: SynopsisCatalog | None = None, index_batch: CrawlIndexBatch | None = None,
+    ):
         self.db = db
+        self._index_batch = index_batch
         self.storage = storage or BookStorage()
         self._synopses = synopses or SynopsisCatalog()
         #: Every book title in the library, loaded once per sync run; the
@@ -804,7 +809,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         # The Meilisearch client is synchronous; run it off the event loop so
         # a slow engine cannot stall every other sync in this process.
         if not book_hidden:
-            await asyncio.to_thread(search_service.index_book, {
+            book_doc = {
                 "id": book_id,
                 "title": book_title,
                 "author": author_name,
@@ -818,7 +823,11 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                 "tags": index_tags,
                 "category_names": book_category_names,
                 "kind": book_kind,
-            })
+            }
+            if self._index_batch is not None:
+                await self._index_batch.book(book_doc)
+            else:
+                await asyncio.to_thread(search_service.index_book, book_doc)
 
         image_book = SimpleNamespace(id=book_id, kind=book_kind)
         created = 0
@@ -1152,7 +1161,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                     raise
                 except Exception as exc:
                     await rollback_chapters(exc)
-            if not book_hidden:
+            if not book_hidden and self._index_batch is None:
                 await asyncio.to_thread(search_service.flush_chapters)
 
         if tail_chapter is not None:
@@ -1161,8 +1170,13 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         if final_kind != book_kind:
             await self.db.commit()
             if not book_hidden:
+                # Submit full documents before their partial kind correction.
+                if self._index_batch is not None:
+                    await self._index_batch.flush()
                 await refresh_search_kinds([book_id])
-        if not is_new and not book_hidden:
+        if not is_new and not book_hidden and self._index_batch is not None:
+            await self._index_batch.reconcile({**book_doc, "kind": final_kind})
+        elif not is_new and not book_hidden:
             try:
                 await asyncio.to_thread(
                     search_service.reconcile_chapter_labels, book_id, index_tags,
@@ -1236,6 +1250,9 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
             file_batch.finish(committed=True)
         docts = list(pending_index_docs)
         pending_index_docs.clear()
+        if self._index_batch is not None:
+            await self._index_batch.chapters(docts)
+            return
         for doc in docts:
             try:
                 await asyncio.to_thread(search_service.buffer_chapter, doc)
@@ -2333,7 +2350,9 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
 
             async def _sync_one(sb):
                 async with SessionLocal() as session:
-                    return await SyncService(session, synopses=self._synopses).sync_book(
+                    return await SyncService(
+                        session, synopses=self._synopses, index_batch=self._index_batch,
+                    ).sync_book(
                         source_id,
                         sb.url,
                         progress_cb=_guarded_chapter_progress,
@@ -2530,6 +2549,9 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                 if backoff is not None:
                     raise backoff
 
+            # A page owns its buffers. An unrelated single-book import must
+            # never flush these small writes in the middle of a crawl.
+            self._index_batch = CrawlIndexBatch(search_service)
             try:
                 for sb in new_books:
                     if before_step is not None:
@@ -2601,6 +2623,9 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                 if backoff_cb is not None and (isinstance(exc, SyncPaused) or is_transient_task_error(exc)):
                     backoff_cb(_page_checkpoint(), sorted(finished_urls))
                 raise
+            finally:
+                batch, self._index_batch = self._index_batch, None
+                await batch.close()
             recent_pages = [*recent_pages[-31:], fingerprint]
             if max_pages > 0 and page >= max_pages:
                 done = True

@@ -208,9 +208,10 @@ function readCachedPage(key: string): CachedPage | null {
   return readPageCache()[key] || null
 }
 
-function writeCachedPage(key: string, page: CachedPage) {
+function writeCachedPage(key: string, page: CachedPage | null) {
   const all = readPageCache()
-  all[key] = page
+  if (page) all[key] = page
+  else delete all[key]
   const keys = Object.keys(all)
   if (keys.length > SEARCH_PAGES_MAX) {
     for (const stale of keys.slice(0, keys.length - SEARCH_PAGES_MAX)) delete all[stale]
@@ -436,13 +437,16 @@ async function loadSearch(seq: number, fresh: boolean) {
   }
   submittedTerms.value = params.conditions.map(c => c.value)
   contentTerms.value = params.conditions.filter(c => c.field === "content").map(c => c.value)
-  const key = JSON.stringify(params)
+  // A new title/author query must see fresh imports. Keep a snapshot for
+  // Back/Forward in this history entry only, and never cache empty results.
+  const liveBooks = params.conditions.length === 1 && ["title", "author"].includes(params.conditions[0].field)
+  const key = JSON.stringify(liveBooks ? [entry, params] : params)
   const cached = !fresh && readCachedPage(key)
   const data = cached || await api.post<CachedPage>("/search/advanced", params)
   if (seq !== viewSeq) return
   results.value = data.hits
   searchTotal.value = data.total
-  if (!cached) writeCachedPage(key, { hits: data.hits, total: data.total })
+  if (!cached) writeCachedPage(key, liveBooks && !data.hits.length ? null : { hits: data.hits, total: data.total })
 }
 
 async function loadCurrentView(fresh = false) {

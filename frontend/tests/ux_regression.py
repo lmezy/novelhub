@@ -49,6 +49,7 @@ class Library:
         self.browse = []
         self.searches = []
         self.search_hits = None
+        self.index_stats = {}
         self.syncs = []
         self.events = [
             {"type": "start", "sources": 1},
@@ -97,6 +98,7 @@ class Library:
             "/progress/b": self.progress, "/progress": self.recent,
             "/bookshelf/favorites/b/groups": {"group_ids": ["g"]},
             "/sync/book": {"book_id": "b"},
+            "/search/index/stats": self.index_stats,
         }.get(path, [])
         if path == "/yuedu/preview":
             assert "cookie" not in req.post_data_json
@@ -334,6 +336,23 @@ async def search(browser):
         await expect(page.get_by_text("空山", exact=True)).to_be_visible()
         await expect(box).to_have_value("空")
         assert lib.requests.count("/sources/search/stream") == 1
+
+
+async def search_after_import(browser):
+    lib = Library()
+    async with open_page(browser, lib, "/books") as page:
+        box = page.locator("input[type=search]").first
+        await box.fill("空")
+        await box.press("Enter")
+        await expect(page.get_by_text("用「空」搜书源")).to_be_visible()
+        await box.fill("新")
+        await box.press("Enter")
+        await expect(page.get_by_role("heading", name="新结果", exact=True)).to_be_visible()
+        lib.search_hits = [dict(type="book", id="b", title="空山新雨", matched_fields=["title"])]
+        await box.fill("空")
+        await box.press("Enter")
+        await expect(page.get_by_role("heading", name="空山新雨", exact=True)).to_be_visible()
+        assert len(lib.searches) == 3
 
 
 async def passage_preview(browser):
@@ -907,6 +926,26 @@ async def saved_import_index_warning(browser):
         assert lib.requests.count("/books/manual") == 1
 
 
+async def index_queue(browser):
+    lib = Library()
+    lib.user = dict(USER, role="admin")
+    lib.index_stats = dict(
+        books=dict(documents=500, pending_tasks=123, is_indexing=False,
+                   oldest_enqueued_at="2026-12-30T12:09:36Z", last_update="2026-12-30T12:09:44Z"),
+        chapters=dict(documents=9820, pending_tasks=45, is_indexing=True,
+                      oldest_enqueued_at="2026-12-30T11:58:50Z", last_update=None),
+    )
+    async with open_page(browser, lib, "/settings?tab=index") as page:
+        await expect(page.get_by_text("未完成任务 123", exact=True)).to_be_visible()
+        await expect(page.get_by_text("未完成任务 45", exact=True)).to_be_visible()
+        await expect(page.get_by_text("最早入队")).to_have_count(2)
+        lib.index_stats["books"].update(pending_tasks=0, oldest_enqueued_at=None)
+        await page.get_by_role("button", name="刷新", exact=True).click()
+        await expect(page.get_by_text("未完成任务 0", exact=True)).to_be_visible()
+        await expect(page.get_by_text("最早入队")).to_have_count(1)
+        assert "/search/index/rebuild" not in lib.requests
+
+
 async def proxy_settings(browser):
     lib = Library()
     lib.user = dict(USER, role="admin")
@@ -969,12 +1008,12 @@ async def main():
         browser = await pw.chromium.launch()
         try:
             for test in (desktop_exit, reading, long_chapter, details, comic_page, session_recovery,
-                         search, passage_preview, find_in_chapter, find_in_late_chunk,
+                         search, search_after_import, passage_preview, find_in_chapter, find_in_late_chunk,
                          shelf_and_import, shelf_filters, library_browse, advanced_search,
                          source_results, directory_recovery, manage_sources, manual_login, preview_and_submit_import,
                          batch_import, sync_selection,
                          sync_poll_recovery, rating_approval, existing_source_scope, saved_import_index_warning,
-                         proxy_settings):
+                         index_queue, proxy_settings):
                 await test(browser)
                 print(f"PASS {test.__name__}")
         finally:

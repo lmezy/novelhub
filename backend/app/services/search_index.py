@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -51,6 +52,15 @@ REBUILD_PROGRESS_THROTTLE_SECONDS = 1.0
 # turns a healthy rebuild into a "stale" one (2026-10-20: 300 s of waiting vs a
 # 180 s window killed a live rebuild through its own monitor).
 REBUILD_STALE_SECONDS = 900
+
+
+def _engine_time(value) -> datetime | None:
+    """The SDK can turn a UTC timestamp into a naive datetime."""
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if not isinstance(value, datetime):
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
 class RebuildCancelled(RuntimeError):
@@ -153,8 +163,8 @@ def rebuild_in_progress() -> bool:
     return bool(read_rebuild_progress().get("running"))
 
 
-def book_index_document(book) -> dict:
-    """Build one document from a book with author, category and tag relations loaded."""
+def book_index_document(book, *, include_tags: bool = True) -> dict:
+    """Search pages load reader-visible tags separately. Index writes include all labels."""
     return {
         "id": book.id,
         "title": book.title,
@@ -166,7 +176,7 @@ def book_index_document(book) -> dict:
         "is_r18": book.is_r18,
         "owner_id": book.owner_id or None,
         "is_public": bool(book.is_public),
-        "tags": list(dict.fromkeys([*book.tag_names, *book.custom_tag_names])),
+        "tags": list(dict.fromkeys([*book.tag_names, *book.custom_tag_names])) if include_tags else [],
         "category_names": book.category_names,
         "kind": normalize_kind(book.kind),
     }
@@ -334,7 +344,16 @@ class SearchIndexMixin:
                         "Could not set the primary key of {}: {}", name, exc
                     )
         index = self.client.index(name)
-        index.update_filterable_attributes(self.filterable_attributes(name))
+        # Each API worker and crawler has its own _ensured set. An unchanged
+        # settings write still queues a task and splits batches of documents.
+        try:
+            current_settings = index.get_settings()
+        except Exception as exc:
+            logger.debug("Could not read settings for {}: {}", name, exc)
+            current_settings = {}
+        filterable = self.filterable_attributes(name)
+        if sorted(current_settings.get("filterableAttributes") or []) != sorted(filterable):
+            index.update_filterable_attributes(filterable)
         # A settings task re-creates a just-deleted index *without* a primary
         # key, so verify again after it (see _add_documents for the same trap).
         try:
@@ -347,14 +366,15 @@ class SearchIndexMixin:
                 )
         except Exception as exc:  # noqa: BLE001 - best effort
             logger.debug("Could not verify the primary key of {}: {}", name, exc)
-        if name == self.INDEX_BOOKS:
-            index.update_searchable_attributes(self.SEARCHABLE_BOOKS)
-        else:
-            index.update_searchable_attributes(self.SEARCHABLE_CHAPTERS)
-        try:
-            index.update_pagination_settings({"maxTotalHits": self.max_total_hits()})
-        except Exception:
-            pass
+        searchable = self.SEARCHABLE_BOOKS if name == self.INDEX_BOOKS else self.SEARCHABLE_CHAPTERS
+        if current_settings.get("searchableAttributes") != searchable:
+            index.update_searchable_attributes(searchable)
+        ceiling = self.max_total_hits()
+        if (current_settings.get("pagination") or {}).get("maxTotalHits") != ceiling:
+            try:
+                index.update_pagination_settings({"maxTotalHits": ceiling})
+            except Exception:
+                pass
         self._ensured.add(name)
 
     def ensure_indexes(self) -> None:
@@ -372,8 +392,7 @@ class SearchIndexMixin:
         doc["owner_id"] = doc.get("owner_id") or None
         doc["is_public"] = bool(doc.get("is_public", False))
 
-    def index_book(self, book: dict) -> None:
-        self._ensure_index(self.INDEX_BOOKS)
+    def _prepare_book(self, book: dict) -> dict:
         doc = dict(book)
         self._normalize_visibility(doc)
         # Every book document must carry ``kind``: it is what keeps a search
@@ -385,8 +404,16 @@ class SearchIndexMixin:
         # here, in the one funnel every write path goes through, so a book cannot
         # be indexed without them (``sync_book_grams`` backfills older ones).
         doc.update(book_gram_fields(doc))
-        self._add_documents(self.INDEX_BOOKS, [doc])
-        logger.debug("Indexed book {}", doc.get("id"))
+        return doc
+
+    def index_book(self, book: dict) -> None:
+        self.index_books([book])
+
+    def index_books(self, books: list[dict]) -> None:
+        if not books:
+            return
+        self._ensure_index(self.INDEX_BOOKS)
+        self._add_documents(self.INDEX_BOOKS, [self._prepare_book(book) for book in books])
 
     def index_chapter(self, chapter: dict) -> None:
         self.index_chapters([chapter])
@@ -480,6 +507,12 @@ class SearchIndexMixin:
             if len(docs) < self.KIND_BACKFILL_BATCH:
                 break
             offset += len(docs)
+
+    def reconcile_books(self, books: list[dict]) -> None:
+        """Compare the chapters of one crawl page in a single paged scan."""
+        self._reconcile_chapter_metadata({
+            book["id"]: _shared_chapter_fields(self._prepare_book(book)) for book in books
+        })
 
     def _index_book_metadata(self, documents: list[dict]) -> None:
         if not documents:
@@ -673,6 +706,24 @@ class SearchIndexMixin:
                 )
                 return
 
+    def index_queue(self, name: str) -> tuple[int | None, datetime | None]:
+        """Read one queue's count and oldest task in a single request."""
+        try:
+            response = self.client.get_tasks({
+                "indexUids": name, "statuses": "enqueued,processing",
+                "limit": 1, "reverse": "true",
+            })
+            total = int(response["total"] if isinstance(response, dict) else response.total)
+            if not total:
+                return 0, None
+            tasks = response["results"] if isinstance(response, dict) else response.results
+            task = tasks[0]
+            stamp = task["enqueuedAt"] if isinstance(task, dict) else task.enqueued_at
+            return total, _engine_time(stamp)
+        except Exception as exc:
+            logger.debug("Could not read the {} queue: {}", name, exc)
+            return None, None
+
     def get_index_stats(self) -> dict:
         """Return document counts for both indexes."""
         try:
@@ -687,10 +738,12 @@ class SearchIndexMixin:
                 result[idx_name] = {
                     "documents": stats.number_of_documents,
                     "is_indexing": stats.is_indexing,
-                    "last_update": getattr(stats, "updated_at", None),
+                    "last_update": _engine_time(getattr(idx, "updated_at", None)),
                 }
             except Exception:
                 result[idx_name] = {"documents": 0, "is_indexing": False, "last_update": None}
+            pending, oldest = self.index_queue(idx_name)
+            result[idx_name].update(pending_tasks=pending, oldest_enqueued_at=oldest)
         return result
 
     def engine_backlog(self) -> int | None:

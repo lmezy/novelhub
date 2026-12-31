@@ -38,6 +38,7 @@ from app.services.search_ngrams import (
 
 
 from app.services.search_index import SearchIndexMixin
+from app.services.search_recent import BookRanking
 
 
 class SearchService(SearchIndexMixin):
@@ -488,6 +489,8 @@ class SearchService(SearchIndexMixin):
         self._chapter_buffer_lock = Lock()
 
         self._ensured: set[str] = set()
+        self._book_probe_expires = 0.0
+        self._book_queue = (None, None)
 
         # Indexes whose gram fields are known to be present on **every** document,
 
@@ -3012,7 +3015,8 @@ class SearchService(SearchIndexMixin):
 
         limit: int,
 
-    ) -> dict | None:
+        live_books: bool = False,
+    ) -> dict | BookRanking | None:
 
         """Deep-pageable search for one condition, or ``None`` to use the window.
 
@@ -3124,6 +3128,16 @@ class SearchService(SearchIndexMixin):
 
         ))
 
+        live_books = live_books and scope == "books" and attr in ("title", "author")
+        if live_books:
+            if time.monotonic() >= self._book_probe_expires:
+                self._book_queue = self.index_queue(self.INDEX_BOOKS)
+                self._book_probe_expires = time.monotonic() + 15
+            queue = self._book_queue
+            pending, oldest = queue
+            # When the queue catches up, an older cached ranking may still
+            # lack the books that just left the DB supplement.
+            cache_key += f"|oldest={oldest}|idle={pending == 0}"
         ranked = self._page_cache_get(cache_key)
 
         if ranked is None:
@@ -3138,7 +3152,8 @@ class SearchService(SearchIndexMixin):
 
             self._page_cache_put(cache_key, ranked)
 
-
+        if live_books:
+            return BookRanking(ranked, cond, queue)
 
         page_rows = ranked[offset : offset + limit]
 
@@ -4013,7 +4028,8 @@ class SearchService(SearchIndexMixin):
 
         owner_clause: str | None = None,
 
-    ) -> dict:
+        live_books: bool = False,
+    ) -> dict | BookRanking:
 
         self._ensure_index(self.INDEX_BOOKS)
 
@@ -4224,6 +4240,7 @@ class SearchService(SearchIndexMixin):
 
                 limit=limit,
 
+                live_books=live_books and not tag,
             )
 
             if single is not None:
