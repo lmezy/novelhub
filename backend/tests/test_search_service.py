@@ -445,6 +445,7 @@ async def test_metadata_edits_batch_chapters_keep_custom_tags_and_skip_quarantin
     books.add_documents.assert_called_once()
     assert {doc["id"] for doc in books.add_documents.call_args.args[0]} == {"one", "two"}
     assert [c.args[0]["offset"] for c in chapters.get_documents.call_args_list] == [0, 2]
+    assert chapters.update_documents.call_count == 1
     changes = [doc for batch in chapters.update_documents.call_args_list for doc in batch.args[0]]
     assert [doc["id"] for doc in changes] == ["a", "c"]
     for doc in changes:
@@ -452,6 +453,46 @@ async def test_metadata_edits_batch_chapters_keep_custom_tags_and_skip_quarantin
         assert doc["is_public"] is False and doc["source_id"] == "s"
         assert doc["book_title_grams"] == field_grams("第一本")
         assert "content" not in doc
+
+
+@pytest.mark.asyncio
+async def test_crawl_skips_only_unchanged_books_confirmed_by_the_index():
+    from types import SimpleNamespace
+    from app.services.crawl_index import CrawlIndexBatch
+
+    service, books, _ = _service_with_indexes()
+    service._ensured.add("books")
+    unchanged, missing, stale, changed, new = [
+        dict(id=key, title="远山", author="竹", tags=["诗", "风景"], category_names=["诗集"])
+        for key in ("unchanged", "missing", "stale", "changed", "new")
+    ]
+    books.get_documents.return_value.results = [
+        SimpleNamespace(**service._prepare_book(unchanged)),
+        SimpleNamespace(**{**service._prepare_book(stale), "title_grams": []}),
+        # The index can look current while an intermediate edit is still queued.
+        SimpleNamespace(**service._prepare_book(changed)),
+    ]
+    batch = CrawlIndexBatch(service)
+    try:
+        for doc in [unchanged, missing, stale]:
+            await batch.book(doc, previous={**doc, "tags": ["风景", "诗"]})
+        await batch.book(changed, previous={**changed, "title": "旧书名"})
+        await batch.book(new)
+    finally:
+        await batch.close()
+    books.get_documents.assert_called_once()
+    books.add_documents.assert_called_once()
+    assert {d["id"] for d in books.add_documents.call_args.args[0]} == {"new", "changed", "missing", "stale"}
+
+    books.reset_mock()
+    books.get_documents.side_effect = OSError("not available")
+    batch = CrawlIndexBatch(service)
+    try:
+        await batch.book(unchanged, previous=unchanged)
+    finally:
+        await batch.close()
+    books.add_documents.assert_called_once()
+    assert books.add_documents.call_args.args[0] == [service._prepare_book(unchanged)]
 
 
 @pytest.mark.asyncio

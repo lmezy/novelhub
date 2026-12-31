@@ -310,6 +310,11 @@ async def run_crawl_task_async(task_id: str, *, book_concurrency: int | None = N
                 if page != progress_state.get("next_page"):
                     progress_state.pop("completed_page_urls", None)
                     progress_state.pop("retry_checkpoint", None)
+                # Count consecutive outages. Only a newly synced book with
+                # a saved URL advances the checkpoint, not another page load
+                # or an unsuccessful book.
+                if checkpoint is not None and synced > progress_state["books_synced"]:
+                    progress_state.pop("auto_retries", None)
                 progress_state.update({
                     "pages_checked": page,
                     "books_found": found,

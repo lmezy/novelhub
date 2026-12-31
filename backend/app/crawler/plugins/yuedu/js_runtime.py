@@ -115,6 +115,10 @@ class JsEvaluationError(RuntimeError):
     """The runtime completed an evaluation without a usable JS result."""
 
 
+class _JsRequestError(ConnectionError):
+    """A complete Node reply reported a failure reaching the source."""
+
+
 @dataclass(frozen=True)
 class _JsReply:
     value: Any = None
@@ -344,6 +348,10 @@ class JsRuntime:
                 self._proc.stdin.write((snippet + "\n__CODEX_EVAL_END__\n").encode("utf-8"))
                 await self._proc.stdin.drain()
                 return await self._read_result(raise_errors=raise_errors)
+        except _JsRequestError:
+            # The child and its protocol are healthy. Restarting here would
+            # discard the in-memory session of every source sharing this child.
+            raise
         except (asyncio.CancelledError, OSError, ValueError):
             # An interrupted frame may still arrive on stdout. Retire this
             # process before releasing the lock so no other eval can read it.
@@ -894,11 +902,11 @@ console.log('__CODEX_RESULT_END__');
             if "startBrowserAwait:" in error_text:
                 raise JsEvaluationError("源站要求浏览器人机验证")
             if http_failure.startswith("curl:"):
-                raise ConnectionError("发现规则请求源站失败（网络/代理错误）")
+                raise _JsRequestError("发现规则请求源站失败（网络/代理错误）")
             if http_failure.startswith("http:") and http_failure[5:].isdecimal():
                 status = int(http_failure[5:])
                 if status == 429 or status >= 500:
-                    raise ConnectionError(f"源站暂时无法访问（HTTP {status}）")
+                    raise _JsRequestError(f"源站暂时无法访问（HTTP {status}）")
                 raise JsEvaluationError(f"发现规则请求源站失败（HTTP {status}）")
             if had_error:
                 raise JsEvaluationError("Legado JS 发现规则执行出错")

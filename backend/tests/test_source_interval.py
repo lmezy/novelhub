@@ -8,6 +8,7 @@ sync gets captcha-blocked, so the admin UI can override the pace per source.
 import asyncio
 import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -60,6 +61,72 @@ def _patch_rate_limiter(monkeypatch, fake) -> None:
     """
     owner = sys.modules[YueduPlugin._sleep_rate_limit.__module__]
     monkeypatch.setattr(owner, "asyncio", fake)
+
+
+@pytest.mark.asyncio
+async def test_slow_source_does_not_hold_the_last_browser_while_waiting(monkeypatch):
+    slow = _plugin({"bookSourceUrl": "https://slow.test"})
+    fast = _plugin({"bookSourceUrl": "https://fast.test"})
+    slow.set_request_interval_seconds(60)
+    fast.set_request_interval_seconds(0)
+    await slow._sleep_rate_limit()
+    semaphore = asyncio.Semaphore(1)
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def delay(seconds):
+        waiting.set()
+        await release.wait()
+
+    fake = _SleepRecorder()
+    fake.sleep = delay
+    _patch_rate_limiter(monkeypatch, fake)
+    for plugin in (slow, fast):
+        monkeypatch.setattr(plugin, "_browser_semaphore", lambda: semaphore)
+        monkeypatch.setattr(plugin, "_fetch_with_playwright", AsyncMock(return_value="ok"))
+
+    task = asyncio.create_task(slow._get_with_web_js(slow.base_url, fallback_http=False))
+    try:
+        async with asyncio.timeout(2):
+            await waiting.wait()
+            assert not semaphore.locked()
+            assert await fast._get_with_web_js(fast.base_url) == "ok"
+    finally:
+        release.set()
+        await task
+    assert not semaphore.locked()
+
+
+@pytest.mark.asyncio
+async def test_browser_wait_counts_from_admission_and_rechecks_origin(monkeypatch):
+    from app.core.transient import UpstreamBackoff
+
+    plugin = _plugin()
+    plugin.set_request_interval_seconds(60)
+    clock = SimpleNamespace(now=100.0)
+    clock.monotonic = lambda: clock.now
+    owner = sys.modules[YueduPlugin._sleep_rate_limit.__module__]
+    monkeypatch.setattr(owner, "time", clock)
+    monkeypatch.setattr(YueduPlugin, "_origin_cooldowns", {})
+    semaphore = asyncio.Semaphore(1)
+    monkeypatch.setattr(plugin, "_browser_semaphore", lambda: semaphore)
+    fetch = AsyncMock(return_value="ok")
+    monkeypatch.setattr(plugin, "_fetch_with_playwright", fetch)
+    async with semaphore:
+        task = asyncio.create_task(plugin._get_with_web_js(plugin.base_url, fallback_http=False))
+        await asyncio.sleep(0)
+        clock.now += 90
+    assert await task == "ok"
+    assert plugin._rate_state[plugin.base_url]["interval_slot"] == clock.now
+
+    plugin.set_request_interval_seconds(0)
+    async with semaphore:
+        task = asyncio.create_task(plugin._get_with_web_js(plugin.base_url, fallback_http=False))
+        await asyncio.sleep(0)
+        plugin._origin_cooldowns[plugin.base_url] = (429, clock.now + 60)
+    with pytest.raises(UpstreamBackoff):
+        await task
+    assert not semaphore.locked()
+    fetch.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------

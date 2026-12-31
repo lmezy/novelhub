@@ -31,6 +31,7 @@ class Library:
         self.saves = []
         self.proxy = dict(enabled=False, http_proxy="", https_proxy="")
         self.proxy_checks = []
+        self.proxy_comparisons = []
         self.check_result = dict(status_code=200, elapsed_ms=125, error=None)
         self.errors = {}
         self.delay = {}
@@ -123,6 +124,7 @@ class Library:
             data = self.proxy
         elif path == "/admin/proxy/test":
             self.proxy_checks.append(req.post_data_json)
+            self.proxy_comparisons.append(args.get("compare") == ["true"])
             data = self.check_result
         elif path == "/progress" and req.method == "PUT":
             data = req.post_data_json
@@ -976,6 +978,7 @@ async def proxy_settings(browser):
         await expect(page.get_by_text("HTTP 200")).to_be_visible()
         await expect(page.get_by_text("125 ms", exact=False)).to_be_visible()
         assert len(lib.proxy_checks) == 1 and not lib.proxy["enabled"]
+        assert lib.proxy_comparisons == [False]
         assert lib.proxy_checks[0]["https_proxy"] == "http://127.0.0.1:7890"
         await address.fill("http://127.0.0.1:7891")
         await expect(page.get_by_text("HTTP 200")).to_have_count(0)
@@ -988,6 +991,19 @@ async def proxy_settings(browser):
         await expect(page.get_by_text("HTTP 403")).to_be_visible()
         await expect(page.get_by_text("已收到 HTTP 错误响应", exact=False)).to_be_visible()
         assert not lib.proxy["enabled"]
+        lib.check_result = dict(status_code=None, elapsed_ms=321, error="tls", tls_reason="self_signed",
+                                reference=dict(status_code=200, elapsed_ms=89, error=None))
+        compare = page.get_by_role("button", name="对照测试", exact=True)
+        await compare.click()
+        await expect(save).to_be_disabled()
+        await expect(page.get_by_text("HTTP 200")).to_be_visible()
+        await expect(page.get_by_text("自签名证书", exact=False)).to_be_visible()
+        await expect(page.get_by_text("对照站点可访问", exact=False)).to_be_visible()
+        assert lib.proxy_comparisons[-1] and not lib.proxy["enabled"]
+        await direct.check()
+        await expect(page.get_by_text("HTTP 200")).to_have_count(0)
+        await expect(page.get_by_text("自签名证书", exact=False)).to_have_count(0)
+        await direct.uncheck()
         lib.errors["/admin/proxy"] = 503
         await save.click()
         await expect(page.get_by_role("alert")).to_contain_text("暂时不可用")

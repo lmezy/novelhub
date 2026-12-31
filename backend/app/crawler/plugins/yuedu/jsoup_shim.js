@@ -775,9 +775,7 @@ __nhConnection.prototype.execute = function () {
     headers['Content-Type'] = 'application/x-www-form-urlencoded';
   }
   var timeout = Math.max(5, Math.ceil(this.timeoutMs / 1000));
-  var text = __nhCurlRaw(this.url, this.methodName, body || null, headers, timeout);
-  if (text === null) text = '';
-  return new __nhResponse(this.url, text, 200, {});
+  return __nhCurlResponse(this.url, this.methodName, body || null, headers, timeout);
 };
 
 var org = {
@@ -940,7 +938,7 @@ function __nhFinalHeaders(headers, url) {
 
 var __nhHttpFailure = '';
 
-function __nhCurlRaw(url, method, body, headers, timeoutSec) {
+function __nhCurlRaw(url, method, body, headers, timeoutSec, info) {
   var execFileSync = require('child_process').execFileSync;
   headers = __nhFinalHeaders(headers, url);
   var t = parseInt(timeoutSec, 10) || 30;
@@ -960,18 +958,27 @@ function __nhCurlRaw(url, method, body, headers, timeoutSec) {
       encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024, timeout: (t + 10) * 1000,
     });
     var status = Number(output.slice(-3));
+    if (info) info.status = status;
     if (status >= 400) __nhHttpFailure = 'http:' + status;
     return output.slice(0, -3);
   } catch (e) {
+    if (info) info.status = 0;
     __nhHttpFailure = 'curl:' + (e.status || 0);
     return null;
   }
 }
 
+// Keep status local to each response. java.ajax and Reload still return text.
+function __nhCurlResponse(url, method, body, headers, timeoutSec) {
+  var info = {};
+  var text = __nhCurlRaw(url, method, body, headers, timeoutSec, info);
+  return new __nhResponse(String(url), text, info.status, {});
+}
+
 function __nhResponse(url, text, status, headers) {
   this._url = url || '';
   this._text = text == null ? '' : text;
-  this._status = status || 200;
+  this._status = status == null ? 200 : status;
   this._headers = headers || {};
 }
 __nhResponse.prototype.body = function () { return this._text; };
@@ -985,6 +992,7 @@ __nhResponse.prototype.url = function () { return this._url; };
 __nhResponse.prototype.code = function () { return this._status; };
 __nhResponse.prototype.statusCode = function () { return this._status; };
 __nhResponse.prototype.isSuccess = function () { return this._status >= 200 && this._status < 300; };
+__nhResponse.prototype.isSuccessful = __nhResponse.prototype.isSuccess;
 __nhResponse.prototype.header = function (name) {
   if (!name) return null;
   var lower = String(name).toLowerCase();
@@ -2282,20 +2290,16 @@ function __nhFormatDate(ms, pattern, offsetMs) {
 }
 
 var java = {
-  // ---- HTTP: Legado java.get / java.post return a Response object ----
-  get: function (url, headers) {
-    return new __nhResponse(url, __nhCurlRaw(url, 'GET', null, headers), 200, {});
-  },
+  // java.get is overloaded with the rule-variable getter below.
   post: function (url, body, headers) {
-    return new __nhResponse(url, __nhCurlRaw(url, 'POST', body, headers), 200, {});
+    return __nhCurlResponse(url, 'POST', body, headers);
   },
   // ---- java.connect(url[, headerJson]): Legado performs the request and
   // returns a StrResponse, so ``java.connect(url).getBody()`` must give the
   // page source (Icu builds its whole explore category list that way).  The
   // source's own ``header`` rule is applied like Legado's AnalyzeUrl does.
   connect: function (url, header) {
-    var text = __nhCurlRaw(url, 'GET', null, header, 40);
-    return new __nhResponse(String(url), text == null ? '' : text, 200, {});
+    return __nhCurlResponse(url, 'GET', null, header, 40);
   },
   // ---- java.ajax: accepts "url,{json options}" (Legado) or an object ----
   ajax: function (opts) {
@@ -2352,7 +2356,7 @@ var java = {
     return stored === undefined || stored === null ? '' : stored;
   },
   httpGet: function (url, headers) {
-    return new __nhResponse(url, __nhCurlRaw(url, 'GET', null, headers), 200, {});
+    return __nhCurlResponse(url, 'GET', null, headers);
   },
   getCookie: function () { return __nhCookieHeader(); },
   setCookie: function (c) { if (c) __nhCookieJar.push(String(c)); return c; },

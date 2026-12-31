@@ -47,6 +47,34 @@ def _no_stored_cookie():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("webview", [False, True])
+async def test_browser_verification_is_not_retried_by_http_or_book_sync(webview):
+    from app.crawler.plugins.yuedu import YueduPlugin
+
+    db = _mock_db()
+    db.get.return_value = _source()
+    plugin = YueduPlugin({"bookSourceUrl": "https://example.test"})
+    plugin.set_request_interval_seconds(0)
+
+    async def load(url):
+        return await plugin._get_with_web_js(url, fallback_http=not webview)
+
+    blocked = plugin._blocked_page_error(plugin.base_url)
+    with (
+        patch("app.services.sync.get_plugin", return_value=plugin),
+        patch.object(plugin, "fetch_book", side_effect=load) as fetch,
+        patch.object(plugin, "_fetch_with_playwright", AsyncMock(side_effect=blocked)) as browser,
+        patch.object(plugin, "_get", AsyncMock(side_effect=blocked)) as plain,
+        patch("asyncio.sleep", AsyncMock()),
+        pytest.raises(RuntimeError, match="anti-bot/captcha"),
+    ):
+        await SyncService(db).sync_book("src1", plugin.base_url)
+    fetch.assert_awaited_once()
+    browser.assert_awaited_once()
+    plain.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_stored_cookie_is_read_on_its_own_session():
     """The Cookie must not be read on the caller's long crawl transaction.
 

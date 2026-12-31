@@ -182,6 +182,15 @@ def book_index_document(book, *, include_tags: bool = True) -> dict:
     }
 
 
+def same_book_document(current: dict, expected: dict) -> bool:
+    """Tag and category query order may vary even on an unchanged book."""
+    return current.keys() == expected.keys() and all(
+        set(current[key] or []) == set(value or []) if key in {"tags", "category_names"}
+        else current[key] == value
+        for key, value in expected.items()
+    )
+
+
 def _shared_chapter_fields(book: dict) -> dict:
     """Reuse one book's search metadata for every chapter without copying its synopsis."""
     return {
@@ -409,11 +418,29 @@ class SearchIndexMixin:
     def index_book(self, book: dict) -> None:
         self.index_books([book])
 
-    def index_books(self, books: list[dict]) -> None:
+    def index_books(self, books: list[dict], *, unchanged: set[str] | None = None) -> None:
         if not books:
             return
         self._ensure_index(self.INDEX_BOOKS)
-        self._add_documents(self.INDEX_BOOKS, [self._prepare_book(book) for book in books])
+        docs = [self._prepare_book(book) for book in books]
+        if unchanged:
+            # A crawl may also repair an interrupted write or a stale index.
+            # Verify the entire document, including the derived search fields,
+            # in one read per batch. Always submit new and edited books.
+            try:
+                result = self.client.index(self.INDEX_BOOKS).get_documents({
+                    "filter": f"id IN {json.dumps(sorted(unchanged))}", "limit": len(unchanged),
+                })
+                stored = [doc if isinstance(doc, dict) else vars(doc) for doc in result.results]
+                existing = {doc["id"]: doc for doc in stored if doc["id"] in unchanged}
+                docs = [
+                    doc for doc in docs
+                    if doc["id"] not in existing or not same_book_document(existing[doc["id"]], doc)
+                ]
+            except Exception as exc:
+                logger.debug("Could not compare indexed books, submitting the whole batch: {}", exc)
+        if docs:
+            self._add_documents(self.INDEX_BOOKS, docs)
 
     def index_chapter(self, chapter: dict) -> None:
         self.index_chapters([chapter])
@@ -478,13 +505,13 @@ class SearchIndexMixin:
         one = len(by_book) == 1
         condition = f"book_id = {json.dumps(first)}" if one else f"book_id IN {json.dumps(list(by_book))}"
         offset = 0
+        changes = []
         while True:
             docs = index.get_documents({
                 "filter": condition,
                 "fields": ["id", "book_id", *fields],
                 "offset": offset, "limit": self.KIND_BACKFILL_BATCH,
             }).results
-            changes = []
             for doc in docs:
                 expected = by_book.get(first if one else doc.book_id)
                 if not expected:
@@ -502,11 +529,14 @@ class SearchIndexMixin:
                             update[grams] = expected[grams]
                 if update:
                     changes.append({"id": doc.id, **update})
-            if changes:
-                index.update_documents(changes)
+                    if len(changes) >= self.KIND_BACKFILL_BATCH:
+                        index.update_documents(changes)
+                        changes = []
             if len(docs) < self.KIND_BACKFILL_BATCH:
                 break
             offset += len(docs)
+        if changes:
+            index.update_documents(changes)
 
     def reconcile_books(self, books: list[dict]) -> None:
         """Compare the chapters of one crawl page in a single paged scan."""

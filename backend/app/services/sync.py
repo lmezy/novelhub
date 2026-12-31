@@ -48,6 +48,7 @@ from app.services.storage import (
     BookRef, BookStorage, ChapterFileBatch, TruncatedChapterError, chapter_markdown, text_digest,
 )
 from app.services.search import search_service
+from app.services.search_index import book_index_document
 from app.services.crawl_index import CrawlIndexBatch
 from app.services.cookie_crypto import safe_decrypt_cookie
 from app.services.r18 import detect_r18
@@ -591,7 +592,9 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                 break
             except Exception as exc:
                 last_book_exc = exc
-                if isinstance(exc, core_transient.UpstreamStatusError) or not self._is_transient_book_fetch(exc):
+                if (isinstance(exc, core_transient.UpstreamStatusError)
+                        or self._is_upstream_blocked(exc)
+                        or not self._is_transient_book_fetch(exc)):
                     raise
                 if book_attempt < 2:
                     await asyncio.sleep(2.0 + book_attempt * 2.0)
@@ -658,12 +661,14 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                 "failed_chapters": [],
             }
 
+        previous_doc = {} if self._index_batch is not None else None
         book, is_new = await self._get_or_create_book(
             source.id,
             author_name,
             remote_book,
             is_r18=is_r18,
             owner_id=source.owner_id,
+            previous_doc=previous_doc,
         )
         previous_title = book.title
         previous_author = "" if is_new else (book.author_name or "")
@@ -825,7 +830,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                 "kind": book_kind,
             }
             if self._index_batch is not None:
-                await self._index_batch.book(book_doc)
+                await self._index_batch.book(book_doc, previous=previous_doc)
             else:
                 await asyncio.to_thread(search_service.index_book, book_doc)
 
@@ -1326,6 +1331,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         remote_book,
         is_r18: bool = False,
         owner_id: str | None = None,
+        previous_doc: dict | None = None,
     ) -> tuple[Book, bool]:
         book = await self.db.scalar(
             select(Book)
@@ -1336,6 +1342,10 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
             )
         )
         if book:
+            # The query above already loaded the author, tags and categories.
+            # Snapshot them before any edits, commits or relationship expiry.
+            if previous_doc is not None and not book.hidden:
+                previous_doc.update(book_index_document(book))
             # The caller also needs the earlier identity to clean legacy tags.
             if remote_book.description and remote_book.description.strip():
                 book.description = remote_book.description

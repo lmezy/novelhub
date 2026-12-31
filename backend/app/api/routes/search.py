@@ -7,7 +7,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.core.database import get_db
 from app.models import Book, BookCustomTag, BookTag, CustomTag, Tag, User
-from app.services.auth import get_current_user, get_current_user_or_token
+from app.services.auth import get_current_user_or_token, require_admin
 from app.services.visibility import apply_book_visibility, can_view_all_ages, can_view_r18, visible_tags
 from pydantic import BaseModel, Field
 
@@ -259,7 +259,7 @@ async def advanced_search(
 
 
 @router.get("/index/stats")
-async def index_stats(user: User = Depends(get_current_user)):
+async def index_stats(user: User = Depends(require_admin)):
     """Get Meilisearch index statistics."""
     return await run_in_threadpool(search_service.get_index_stats)
 
@@ -267,7 +267,7 @@ async def index_stats(user: User = Depends(get_current_user)):
 @router.post("/index/rebuild")
 async def rebuild_index(
     wait: bool = False,
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_admin),
 ):
     """Rebuild search indexes from database and storage records.
 
@@ -290,19 +290,19 @@ async def rebuild_index(
 
 
 @router.get("/index/rebuild/status")
-async def rebuild_status(user: User = Depends(get_current_user)):
+async def rebuild_status(user: User = Depends(require_admin)):
     """Progress of the current/last rebuild (bars, counters, ETA inputs)."""
     return read_rebuild_progress()
 
 
 @router.post("/index/rebuild/cancel")
-async def rebuild_cancel(user: User = Depends(get_current_user)):
+async def rebuild_cancel(user: User = Depends(require_admin)):
     """Ask a running rebuild to stop after the batch it is writing."""
     return search_service.cancel_rebuild()
 
 
 @router.post("/index/kinds")
-async def sync_index_kinds(user: User = Depends(get_current_user)):
+async def sync_index_kinds(user: User = Depends(require_admin)):
     """Copy ``books.kind`` into the books index (novel/comic search filter).
 
     Runs automatically on startup when the index still lacks the field; this
@@ -315,7 +315,7 @@ async def sync_index_kinds(user: User = Depends(get_current_user)):
 
 
 @router.post("/index/grams")
-async def sync_index_grams(user: User = Depends(get_current_user)):
+async def sync_index_grams(user: User = Depends(require_admin)):
     """Merge the derived gram fields into both indexes (metadata search depth).
 
     A metadata search can only see every match once *every* document carries

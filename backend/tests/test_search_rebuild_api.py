@@ -50,6 +50,30 @@ async def call(method, path, db, *, json=None):
         app.dependency_overrides.clear()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method,path", [
+    ("GET", "stats"), ("GET", "rebuild/status"), ("POST", "rebuild"),
+    ("POST", "rebuild?wait=true"), ("POST", "rebuild/cancel"),
+    ("POST", "kinds"), ("POST", "grams"),
+])
+async def test_search_index_maintenance_is_admin_only(method, path, client, monkeypatch):
+    reader = SimpleNamespace(id="reader", role="user")
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: reader)
+    with (
+        patch("app.api.routes.search.search_service") as search,
+        patch("app.api.routes.search.read_rebuild_progress", return_value={}),
+    ):
+        search.get_index_stats.return_value = {}
+        search.start_rebuild.return_value = {}
+        search.cancel_rebuild.return_value = {}
+        search.rebuild_index = AsyncMock(return_value={})
+        search.sync_book_kinds = AsyncMock(return_value={})
+        search.sync_book_grams = AsyncMock(return_value={})
+        response = await client.request(method, "/api/search/index/" + path)
+    assert response.status_code == 403
+    assert not search.mock_calls
+
+
 PROGRESS = {
     "running": True,
     "phase": "chapters",

@@ -20,6 +20,51 @@ GALLERY = "![第一页](https://example.test/a.jpg)\n![第二页](https://exampl
 
 
 @pytest.mark.asyncio
+async def test_repeated_catalog_sync_avoids_identical_search_writes(session_factory, tmp_path):
+    from app.services.crawl_index import CrawlIndexBatch
+    from app.services.search import SearchService
+
+    url = "https://example.test/book/1"
+    chapter = RemoteChapter(url + "/1", "第一章", url + "/1", 1)
+    detail = RemoteBook(url, "远山", "江南", None, None, [chapter], tags=["都市"])
+    plugin = SimpleNamespace(fetch_book=AsyncMock(return_value=detail), fetch_chapter_content=AsyncMock(return_value=PROSE))
+    search = SearchService()
+    search._ensured.update({"books", "chapters"})
+    books, chapters = MagicMock(), MagicMock()
+    search.client = MagicMock()
+    search.client.index.side_effect = {"books": books, "chapters": chapters}.__getitem__
+    chapters.get_documents.return_value.results = []
+    async with session_factory() as db:
+        db.add(Source(id="s", name="test", plugin_name="yuedu", enabled=True, owner_id="reader", url=url, config={}))
+        await db.commit()
+
+    async def sync_one():
+        batch = CrawlIndexBatch(search)
+        try:
+            async with session_factory() as db:
+                service = SyncService(db, BookStorage(str(tmp_path)), index_batch=batch)
+                return await service.sync_book("s", url)
+        finally:
+            await batch.close()
+
+    with (
+        patch("app.services.sync.get_plugin", return_value=plugin),
+        patch("app.services.sync.load_source_cookie", AsyncMock(return_value=None)),
+        patch("app.services.sync.search_service", search),
+    ):
+        assert (await sync_one())["created_chapters"] == 1
+        books.get_documents.return_value.results = [SimpleNamespace(**books.add_documents.call_args.args[0][0])]
+        assert (await sync_one())["skipped_chapters"] == 1
+        books.add_documents.assert_called_once()
+        chapters.add_documents.assert_called_once()
+        plugin.fetch_book.return_value = replace(detail, description=BLURB)
+        await sync_one()
+        assert books.add_documents.call_count == 2
+        assert books.add_documents.call_args.args[0][0]["description"] == BLURB
+        plugin.fetch_chapter_content.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_detail_credits_replace_listing_metadata_without_downloading_old_chapters(session_factory, tmp_path):
     storage = BookStorage(str(tmp_path))
     url = "https://example.test/books/9"

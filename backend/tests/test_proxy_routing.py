@@ -43,7 +43,7 @@ def listener():
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 requests.append((self.path, self.headers, body))
                 path = urlsplit(self.path).path
-                self.send_response(302 if path == "/redirect" else 200)
+                self.send_response({"/redirect": 302, "/unavailable": 502}.get(path, 200))
                 if path == "/redirect":
                     self.send_header("Location", "/landing")
                 if path in {"/login", "/redirect"}:
@@ -354,6 +354,60 @@ async def test_admin_probe_uses_only_submitted_proxy_and_does_not_save(client, l
 
 
 @pytest.mark.asyncio
+async def test_proxy_comparison_is_explicit_and_checks_the_same_route(client, listener, monkeypatch):
+    monkeypatch.setitem(app.dependency_overrides, require_admin, lambda: object())
+    proxy, forwarded = listener("proxy")
+    url, direct = listener("direct")
+    monkeypatch.setattr(source_repository, "PROXY_TEST_URL", url + "/unavailable")
+    monkeypatch.setattr(source_repository, "PROXY_REFERENCE_URL", url + "/redirect")
+    payload = dict(enabled=True, http_proxy=proxy)
+    path = "/api/admin/proxy/test"
+    single = (await client.post(path, json=payload)).json()
+    assert single["status_code"] == 502 and not single.get("reference")
+    assert len(forwarded) == 1
+    result = (await client.post(path + "?compare=true", json=payload)).json()
+    assert result["status_code"] == 502 and result["reference"]["status_code"] == 302
+    assert sorted(r[0] for r in forwarded[1:]) == [url + "/redirect", url + "/unavailable"]
+    assert not direct and not proxy_config.get_proxy_config().enabled
+
+
+@pytest.mark.asyncio
+async def test_proxy_comparison_distinguishes_repository_certificate_error(client, monkeypatch):
+    monkeypatch.setitem(app.dependency_overrides, require_admin, lambda: object())
+    requested = []
+    reference_started = asyncio.Event()
+    contexts = []
+    original_init = httpx.AsyncClient.__init__
+
+    def record_context(self, *args, **kwargs):
+        contexts.append(kwargs["verify"])
+        original_init(self, *args, **kwargs)
+
+    async def respond(self, request):
+        requested.append(str(request.url))
+        if request.url.host == "example.com":
+            reference_started.set()
+            return httpx.Response(200)
+        await asyncio.wait_for(reference_started.wait(), 1)
+        error = ssl.SSLCertVerificationError()
+        error.verify_message = "self-signed certificate"
+        raise httpx.ConnectError("private details") from error
+
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", record_context)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    response = await client.post("/api/admin/proxy/test?compare=true", json={
+        "enabled": True, "https_proxy": "http://user:secret@proxy.test:7890",
+    })
+    result = response.json()
+    assert len(contexts) == 2 and contexts[0] is contexts[1]
+    assert contexts[0].check_hostname and contexts[0].verify_mode == ssl.CERT_REQUIRED
+    assert sorted(requested) == ["https://example.com/", source_repository.PROXY_TEST_URL]
+    assert result["error"] == "tls" and result["tls_reason"] == "self_signed"
+    assert result["reference"]["status_code"] == 200 and not result["reference"]["error"]
+    assert "private" not in response.text and "secret" not in response.text
+
+
+@pytest.mark.asyncio
 async def test_admin_probe_connect_failure_no_fallback_or_details(client, listener, monkeypatch):
     monkeypatch.setitem(app.dependency_overrides, require_admin, lambda: object())
     plain, unused = listener("http")
@@ -523,6 +577,28 @@ async def test_session_cookie_is_not_sent_to_or_replaced_by_an_image_host(listen
     assert images[-1][1]["Cookie"] == "cdn=own"
     await plugin._get(url + "/next")
     assert site[-1][1]["Cookie"] == "language=cn; sid=owner"
+
+
+@pytest.mark.skipif(not (shutil.which("node") and shutil.which("curl")), reason="needs Node and curl")
+def test_js_response_status_survives_a_proxy_error_and_a_later_success(listener):
+    url, direct = listener("direct")
+    proxy, forwarded = listener("proxy")
+    set_proxy_config(ProxyConfig(enabled=True, http_proxy=proxy, allow_direct_fallback=False))
+    runtime = JsRuntime.get_instance()
+    assert runtime.start_sync()
+    proc = runtime._proc
+    with pytest.raises(ConnectionError, match="HTTP 502"):
+        runtime.eval_js_sync("java.ajax(result); ''", url + "/unavailable", raise_errors=True)
+    assert runtime._proc is proc
+    actual = runtime.eval_js_sync("""
+        var failed = java.connect(result + '/unavailable');
+        var post = java.post(result + '/unavailable', 'id=1', {});
+        var ok = java.get(result, {});
+        [failed.code(), failed.isSuccessful(), failed.body(), post.statusCode(),
+         post.isSuccess(), ok.code(), ok.isSuccessful(), ok.body()];
+    """, url, raise_errors=True)
+    assert actual == [502, False, "proxy", 502, False, 200, True, "proxy"]
+    assert len(forwarded) == 4 and not direct
 
 
 @pytest.mark.skipif(not (shutil.which("node") and shutil.which("curl")), reason="needs Node and curl")

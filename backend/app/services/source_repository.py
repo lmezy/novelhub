@@ -3,7 +3,8 @@
 import asyncio
 import ssl
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from functools import cache
 from typing import Literal
 
 import httpx
@@ -15,6 +16,7 @@ from app.services.proxy_config import ProxyConfig, ProxyConfigError, get_proxy_c
 
 YCKCEO_LISTING_PATH = "/yuedu/shuyuan/index.html"
 PROXY_TEST_URL = "https://www.yckceo.com" + YCKCEO_LISTING_PATH
+PROXY_REFERENCE_URL = "https://example.com/"
 
 
 @dataclass(frozen=True)
@@ -22,22 +24,51 @@ class ProxyCheck:
     elapsed_ms: int
     status_code: int | None = None
     error: Literal["timeout", "proxy", "tls", "connect", "request"] | None = None
+    tls_reason: Literal["self_signed", "expired", "hostname"] | None = None
 
 
-async def check_repository_proxy(config: ProxyConfig) -> ProxyCheck:
-    """Test the submitted route without saving, falling back or following redirects."""
+@dataclass(frozen=True)
+class ProxyTestResult(ProxyCheck):
+    reference: ProxyCheck | None = None
+
+
+@cache
+def _probe_ssl_context() -> ssl.SSLContext:
+    # Loading the CA bundle can block the event loop for seconds on Windows.
+    # Share trust settings only. Connections and cookies stay per probe.
+    return httpx.create_ssl_context(trust_env=False)
+
+
+async def check_repository_proxy(config: ProxyConfig, *, compare: bool = False) -> ProxyTestResult:
+    """Use the same submitted proxy for both fixed HTTPS targets. Never save it."""
     proxy = config.validated().proxy_for(PROXY_TEST_URL)
     if not proxy:
         raise ProxyConfigError("请先启用代理。")
+    try:
+        context = await asyncio.to_thread(_probe_ssl_context)
+    except (OSError, ValueError):
+        return ProxyTestResult(elapsed_ms=0, error="tls")
+    reference = None
+    if compare:
+        primary, reference = await asyncio.gather(
+            _probe(proxy, PROXY_TEST_URL, context), _probe(proxy, PROXY_REFERENCE_URL, context),
+        )
+    else:
+        primary = await _probe(proxy, PROXY_TEST_URL, context)
+    return ProxyTestResult(**asdict(primary), reference=reference)
 
+
+async def _probe(proxy: str, url: str, context: ssl.SSLContext) -> ProxyCheck:
+    """Check only the first response, with TLS verification and no fallback."""
     start = time.monotonic()
     status = None
     error = None
+    tls_reason = None
     try:
         async with asyncio.timeout(12):
-            async with httpx.AsyncClient(proxy=proxy, trust_env=False, timeout=10) as client:
+            async with httpx.AsyncClient(proxy=proxy, verify=context, trust_env=False, timeout=10) as client:
                 # Only read response headers. No imported rules or login state.
-                async with client.stream("GET", PROXY_TEST_URL) as response:
+                async with client.stream("GET", url) as response:
                     status = response.status_code
     except (TimeoutError, httpx.TimeoutException):
         error = "timeout"
@@ -46,12 +77,21 @@ async def check_repository_proxy(config: ProxyConfig) -> ProxyCheck:
     except httpx.ConnectError as exc:
         # HTTPX maps the certificate error through httpcore.
         cause = exc
-        while cause.__cause__ is not None:
+        while not isinstance(cause, ssl.SSLError) and cause.__cause__ is not None:
             cause = cause.__cause__
         error = "tls" if isinstance(cause, ssl.SSLError) else "connect"
+        if isinstance(cause, ssl.SSLCertVerificationError):
+            # Return only a category, never the raw proxy or certificate text.
+            message = (getattr(cause, "verify_message", "") or "").lower()
+            if "self-signed" in message or "self signed" in message:
+                tls_reason = "self_signed"
+            elif "expired" in message:
+                tls_reason = "expired"
+            elif "hostname mismatch" in message:
+                tls_reason = "hostname"
     except (httpx.HTTPError, httpx.InvalidURL, ValueError):
         error = "request"
-    return ProxyCheck(round((time.monotonic() - start) * 1000), status, error)
+    return ProxyCheck(round((time.monotonic() - start) * 1000), status, error, tls_reason)
 
 
 async def fetch_source_response(

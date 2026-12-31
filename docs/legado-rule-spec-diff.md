@@ -1503,6 +1503,10 @@ HTTP（2）：`getSource` `ajaxAll`
 
 ## C. Legado `java.*` / `org.jsoup` JS API 规范对照（只读）
 
+> **C-14、C-30 后续修正**　下文保留初次对照结果。`jsoup_shim.js` 的 `__nhCurlResponse` 已为
+> `java.connect/get/httpGet/post` 和 `Connection.execute()` 返回跟随跳转后的 HTTP 状态。传输失败返回 0，
+> `isSuccessful()` 仅在 2xx 时为真。此项未补齐中间跳转和响应头。回归见 `backend/tests/test_proxy_routing.py`。
+
 **参考实现（权威）**：`yuedu/`（GPL-3.0，只读、只用于理解语义，未复制任何代码到 NovelHub）
 **被对照实现**：`backend/app/crawler/plugins/yuedu/jsoup_shim.js`（Node 子进程内的 shim）、
 `backend/app/crawler/plugins/yuedu/js_runtime.py`、`rule_engine.py`

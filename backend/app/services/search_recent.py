@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
-from sqlalchemy import DateTime, func, literal, or_, select
+from sqlalchemy import DateTime, and_, func, literal, or_, select
 from sqlalchemy.orm import lazyload
 
 from app.models import Author, Book
@@ -16,6 +16,10 @@ if TYPE_CHECKING:
     from app.services.search import SearchService
 
 
+# Bound SQL parameters even for a single-character search with 100k hits.
+_RANK_CHECK_BATCH = 5000
+
+
 @dataclass
 class BookRanking:
     """An unsliced engine ranking. Only the API has the reader's DB session."""
@@ -24,23 +28,27 @@ class BookRanking:
     condition: dict
     queue: tuple[int | None, datetime | None]
 
-    def _merge(self, search: "SearchService", candidates) -> list[tuple[int, str, str]]:
+    def _merge(self, search: "SearchService", candidates: dict[str, str | None]) -> list[tuple[int, str, str]]:
         # Never mutate the shared page cache. Keep engine scores for matches
         # that have already made it through the queue.
-        existing = {row[1] for row in self.rows}
+        existing = {row[1]: row for row in self.rows if row[1] in candidates}
         additions = []
-        removed = set()
         term = self.condition["value"]
-        for book_id, text in candidates:
+        needle = term.lower()
+        for book_id, text in candidates.items():
             text = text or ""
-            tie = 1.0 if text.lower() == term.lower() else 0.0
+            lower = text.lower()
+            # A full substring always qualifies in both modes. Broad queries
+            # need no fuzzy rescoring for these already ranked books.
+            if book_id in existing and needle in lower:
+                continue
+            tie = 1.0 if lower == needle else 0.0
             score = search._condition_score(term, text, self.condition["mode"], tie)
-            if book_id in existing:
-                if not score:
-                    removed.add(book_id)
-            elif score:
+            if not score:
+                existing.pop(book_id, None)
+            elif book_id not in existing:
                 additions.append((score, book_id, ""))
-        rows = [row for row in self.rows if row[1] not in removed] if removed else self.rows
+        rows = list(existing.values())
         if not additions:
             return rows
         return sorted(rows + additions, key=lambda row: (-row[0], row[1]))
@@ -57,7 +65,12 @@ class BookRanking:
         # during the lifetime of an otherwise valid cached engine ranking.
         field = self.condition["field"]
         column = Author.name if field == "author" else Book.title
-        query = select(Book.id, column)
+        query = scoped(select(Book.id, column))
+        if field == "author":
+            query = query.outerjoin(Author, Author.id == Book.author_id)
+        term = self.condition["value"].lower()
+        fragment = term if self.condition["mode"] == "exact" else term[0]
+        supplement = func.lower(column).contains(fragment, autoescape=True)
         pending, oldest = self.queue
         # If the probe failed, check all matching books instead of guessing
         # how many days the queue spans.
@@ -66,20 +79,18 @@ class BookRanking:
             since = min(oldest or now, now) - timedelta(seconds=search.PAGE_CACHE_TTL_SECONDS + 60)
             # PostgreSQL compares timestamptz to the local Book.updated_at
             # using the DB session's zone. SQLite's CURRENT_TIMESTAMP is UTC.
-            query = query.where(Book.updated_at >= literal(since, type_=DateTime(timezone=True)))
-        if field == "author":
-            query = query.outerjoin(Author, Author.id == Book.author_id)
-        # Include recent edits to existing hits even if a rename removed the
-        # keyword. For broad queries scan the time range without a huge IN list.
-        term = self.condition["value"].lower()
-        if len(self.rows) <= 500:
-            fragment = term if self.condition["mode"] == "exact" else term[0]
-            matches = func.lower(column).contains(fragment, autoescape=True)
-            if self.rows:
-                matches = or_(matches, Book.id.in_([row[1] for row in self.rows]))
-            query = query.where(matches)
-        candidates = (await db.execute(scoped(query))).all()
-        ranked = await asyncio.to_thread(self._merge, search, candidates) if candidates else self.rows
+            supplement = and_(Book.updated_at >= literal(since, type_=DateTime(timezone=True)), supplement)
+
+        # Only new matches have a time cutoff. Verify every cached ID against
+        # the reader's current scope before counting or slicing. A hidden or
+        # deleted book returns no row, even when its index entry is still live.
+        keys = [row[1] for row in self.rows]
+        first = or_(supplement, Book.id.in_(keys[:_RANK_CHECK_BATCH])) if keys else supplement
+        candidates = dict((await db.execute(query.where(first))).all())
+        for start in range(_RANK_CHECK_BATCH, len(keys), _RANK_CHECK_BATCH):
+            batch = keys[start:start + _RANK_CHECK_BATCH]
+            candidates.update((await db.execute(query.where(Book.id.in_(batch)))).all())
+        ranked = await asyncio.to_thread(self._merge, search, candidates) if candidates else []
         ids = [row[1] for row in ranked[offset:offset + limit]]
         hits = []
         if ids:

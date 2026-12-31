@@ -16,6 +16,7 @@ timeout, closes the browser so the navigation can finish on its own.
 
 from app.core.transient import UpstreamBackoff, UpstreamStatusError
 from app.crawler.plugins.yuedu.common import logger
+from contextlib import AsyncExitStack
 from typing import Any
 import asyncio
 import os
@@ -92,8 +93,11 @@ class RenderMixin:
         last_error: Exception | None = None
         for attempt in range(attempts):
             try:
-                async with self._browser_semaphore():
-                    await self._wait_for_request(url)
+                async with AsyncExitStack() as stack:
+                    async def acquire_browser() -> None:
+                        await stack.enter_async_context(self._browser_semaphore())
+
+                    await self._wait_for_request(url, acquire=acquire_browser)
                     html = await self._fetch_with_playwright(
                         async_playwright,
                         url,
@@ -106,7 +110,11 @@ class RenderMixin:
             except Exception as exc:
                 last_error = exc
                 message = str(exc)
-                if "anti-bot/captcha" in message or "is not installed" in message:
+                # A confirmed verification page needs user action. Wrapping it
+                # in "Browser request failed" also triggers the book retry loop.
+                if "anti-bot/captcha" in message:
+                    raise
+                if "is not installed" in message:
                     logger.warning(
                         "Playwright webJs fetch failed for %s: %s%s",
                         url,

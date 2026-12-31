@@ -32,7 +32,7 @@ from app.services.ai_config import (
     set_ai_config,
 )
 from app.services.proxy_config import get_proxy_config, ProxyConfig, ProxyConfigError, set_proxy_config
-from app.services.source_repository import ProxyCheck, check_repository_proxy
+from app.services.source_repository import ProxyTestResult, check_repository_proxy
 from app.services.security import hash_password
 from app.services.settings import (
     get_auto_sync_settings,
@@ -295,9 +295,10 @@ async def admin_update_proxy(
 async def admin_test_proxy(
     payload: ProxyConfigRequest,
     current_user: User = Depends(require_admin),
-) -> ProxyCheck:
+    compare: bool = False,
+) -> ProxyTestResult:
     try:
-        return await check_repository_proxy(ProxyConfig(**payload.model_dump()))
+        return await check_repository_proxy(ProxyConfig(**payload.model_dump()), compare=compare)
     except ProxyConfigError as exc:
         raise HTTPException(422, str(exc)) from exc
 

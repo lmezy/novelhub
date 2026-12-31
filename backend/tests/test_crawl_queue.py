@@ -1391,6 +1391,44 @@ async def test_cooldown_requeues_at_server_deadline_with_page_checkpoint(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_cooldown_retry_budget_recovers_after_committed_book_only(monkeypatch):
+    import time
+    from app.core.transient import UpstreamBackoff
+    from app.services.crawl_runner import _RESULT_COUNTER_KEYS
+
+    task = _task(progress={"next_page": 2, "auto_retries": 2}, result={"books_synced": 10})
+    db = AsyncMock()
+    db.get.return_value = task
+    snapshot = dict.fromkeys(_RESULT_COUNTER_KEYS, 0)
+    snapshot.update(books_found=1, books_synced=1, next_page=2, pages_checked=2, details=[], recent_pages=[])
+    completed = ["https://books.test/1"]
+
+    async def deferred(self, source, **kwargs):
+        if not kwargs["completed_page_urls"]:
+            await kwargs["page_checkpoint_cb"](snapshot, completed)
+        else:
+            snapshot.update(books_found=1, books_synced=0, books_failed=1)
+            await kwargs["page_checkpoint_cb"](snapshot, completed)
+        kwargs["backoff_cb"](snapshot, completed)
+        raise UpstreamBackoff(502, "https://books.test", time.monotonic() + 300)
+
+    monkeypatch.setenv("SYNC_TASK_MAX_AUTO_RETRIES", "2")
+    with (
+        patch("app.services.crawl_runner.SessionLocal", return_value=_session_for(db)),
+        patch("app.services.sync.SyncService.discover_and_sync_all", deferred),
+    ):
+        first = await run_crawl_task_async("task-1")
+        assert first["status"] == "retrying" and first["retry_in_seconds"] == 300
+        assert task.progress["auto_retries"] == 1
+        second = await run_crawl_task_async("task-1")
+        assert second["status"] == "retrying" and task.progress["auto_retries"] == 2
+        with pytest.raises(UpstreamBackoff):
+            await run_crawl_task_async("task-1")
+    assert task.status == "failed"
+    assert task.result["books_synced"] == 11
+
+
+@pytest.mark.asyncio
 async def test_retry_reuses_saved_page_and_queued_priority_respects_cooldown():
     from datetime import timedelta
     from app.api.routes.crawl import move_task_front, retry_task

@@ -3211,3 +3211,10 @@ YueDu 的 `book.py` 移除了章节目录的 20 页截断。任务在翻目录�
 - 全站同步曾逐本提交书籍并清空章节缓冲。现在 `crawl_index.py` 按目录页合并并发写入，按 ID 去重，达到批量上限或每 30 秒提交，结束、暂停和取消时提交剩余数据。章节仍在数据库提交后才加入缓冲。单本同步和手动导入保持直接提交。索引设置相同时跳过重复写入。
 - 书库单条件书名、作者搜索在分页前合并引擎排名和数据库近期变动。范围依据书籍队列最早时间、缓存有效期和短暂缓冲确定，复用 `ix_books_updated_at`，保留分级、所有权、书源和小说漫画过滤。页面只在同一条浏览历史内恢复非空结果。正文、章节名、组合搜索、带标签过滤的查询和旧版 GET 搜索仍依赖引擎。
 - 更新 backend、crawler、frontend 即可，无数据库迁移。已有队列继续处理，无需全量重建。在「设置 → 搜索索引」刷新可查看各索引未完成任务数、最早入队时间和最近更新时间。回归见后端 `test_search_recent.py`、`test_sync_service.py` 和前端 `tests/ux_regression.py`。
+
+## 代理可用时的书源故障与重复同步
+
+- NAS 只读检查中，backend 和 crawler 经同一代理访问 `example.com` 都返回 200，访问书源仓库却失败，其中一次报告自签名证书。`ProxyPanel.vue` 和 `source_repository.py` 增加可选的「对照测试」，按站点报告状态和证书问题。测试只从 backend 发起，未改变书源导入、代理和直连策略。
+- `jsoup_shim.js` 以前把上游错误也报告为 200。现在返回实际最终状态，curl 传输失败时为 0。`js_runtime.py` 收到完整的请求失败响应后保留 Node 进程和会话。`transport.py` 和 `render.py` 在书源间隔结束后才申请共享浏览器名额，遇到明确验证页直接报告。`crawl_runner.py` 在成功同步书籍并保存断点后重置连续重试计数。
+- 全站同步以前会重复提交没有变化的书。`sync.py`、`crawl_index.py` 和 `search_index.py` 先比对修改前后的数据，再批量核对索引，跳过一致的文档并合并零散章节更新。`search_recent.py` 在分页前排除不可见或失效的书名、作者命中。`routes/search.py` 将索引维护接口限制为管理员使用。
+- 更新 backend、crawler 和 frontend，无数据库迁移。已有队列继续处理。回归覆盖 `test_proxy_routing.py`、`test_source_interval.py`、`test_crawl_queue.py`、`test_resync_quality.py`、`test_search_recent.py`、`test_search_rebuild_api.py` 和前端 `tests/ux_regression.py`。

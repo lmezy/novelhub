@@ -88,6 +88,45 @@ async def test_merge_before_paging_uses_queue_age_and_current_visibility(engine,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["title", "author"])
+async def test_stale_scope_and_deleted_hits_do_not_take_up_page_slots(field, engine, session_factory):
+    old = datetime.now() - timedelta(days=60)
+    ranked_ids = ["deleted", "private", "hidden", "restricted", "comic", "moved", "renamed", "ok"]
+    # Force more than one batch, including a batch with no eligible books.
+    cached = [(90000 - i, key, "") for i, key in enumerate(
+        [*(f"missing-{n}" for n in range(5200)), *ranked_ids]
+    )]
+    engine._scan_condition.return_value = cached
+    async with session_factory() as db:
+        db.add_all([Author(id="a", name="海风"), Author(id="b", name="旧友")])
+        for key, overrides in {
+            "private": {"owner_id": "someone"}, "hidden": {"hidden": True},
+            "restricted": {"is_r18": True}, "comic": {"kind": "comic"},
+            "moved": {"source_id": "other"}, "renamed": {"title": "旧友", "author_id": "b"},
+            "ok": {}, "fresh": {"updated_at": datetime.now()},
+        }.items():
+            attrs = dict(title="海风", author_id="a", source_id="src", updated_at=old)
+            db.add(Book(id=key, **{**attrs, **overrides}))
+        await db.commit()
+        opts = dict(field=field, kind="novel", source_id="src", limit=1)
+        pages = [await query(db, "海风", offset=i, **opts) for i in range(2)]
+        assert [page.total for page in pages] == [2, 2]
+        assert [page.hits[0]["id"] for page in pages] == ["ok", "fresh"]
+        assert len(cached) == 5208
+        assert engine._scan_condition.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_hidden_last_cached_hit_leaves_an_empty_result(engine, session_factory):
+    engine._scan_condition.return_value = [(1000100, "old", "")]
+    async with session_factory() as db:
+        db.add(Book(id="old", title="青山", hidden=True))
+        await db.commit()
+        page = await query(db, "青山", mode="exact")
+        assert page.total == 0 and not page.hits
+
+
+@pytest.mark.asyncio
 async def test_changed_book_loses_the_old_title_before_paging(engine, session_factory):
     engine._scan_condition.return_value = [(1000500, "edited", "")]
     async with session_factory() as db:

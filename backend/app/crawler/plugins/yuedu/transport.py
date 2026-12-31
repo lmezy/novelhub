@@ -643,8 +643,9 @@ class TransportMixin:
             return bool(getattr(settings, "SYNC_IGNORE_RATE_LIMIT", False))
         except Exception:
             return False
-    async def _sleep_rate_limit(self) -> None:
-        """Reserve a request slot based on the source concurrentRate.
+
+    def _rate_limit_spec(self) -> tuple[str, int, int] | None:
+        """Resolve the source's concurrentRate and any administrator override.
 
         A plain integer rate means one request per interval, while
         "count/window" allows count starts per window milliseconds.  Sources
@@ -657,24 +658,33 @@ class TransportMixin:
         only tolerates one request per minute gets the sync captcha-blocked.
         """
         if self._rate_limit_disabled():
-            return
+            return None
         configured = self._request_interval_seconds
         if configured is not None:
-            if configured <= 0:
-                # Explicitly unthrottled for this source.
-                return
-            spec = ("interval", 1, configured * 1000)
-        else:
-            spec = self._parse_concurrent_rate()
-            if spec is None:
-                try:
-                    from app.core.config import settings
-                    delay_ms = int(getattr(settings, "CRAWL_DELAY_MS", 0) or 0)
-                except Exception:
-                    delay_ms = 0
-                if delay_ms <= 0:
-                    return
-                spec = ("interval", 1, delay_ms)
+            return ("interval", 1, configured * 1000) if configured > 0 else None
+        spec = self._parse_concurrent_rate()
+        if spec is not None:
+            return spec
+        try:
+            from app.core.config import settings
+            delay_ms = int(getattr(settings, "CRAWL_DELAY_MS", 0) or 0)
+        except Exception:
+            delay_ms = 0
+        return ("interval", 1, delay_ms) if delay_ms > 0 else None
+
+    async def _sleep_rate_limit(
+        self, acquire: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        """Wait for the source first, then count the actual request start.
+
+        Keep the source lock through browser admission. Otherwise several
+        timed slots could accumulate behind a busy browser and start together.
+        """
+        spec = self._rate_limit_spec()
+        if spec is None:
+            if acquire is not None:
+                await acquire()
+            return
         mode, count, window_ms = spec
         key = self.base_url or "default"
         lock = self.__class__._rate_locks.get(key)
@@ -692,30 +702,19 @@ class TransportMixin:
         )
         async with lock:
             now = time.monotonic()
+            window_s = window_ms / 1000.0
             if mode == "interval":
-                wait_s = state["interval_slot"] + window_ms / 1000.0 - now
+                wait_s = state["interval_slot"] + window_s - now
                 # Add jitter so the request pattern is not a fixed cadence.
                 wait_s += random.uniform(0.2, 0.6)
                 if wait_s > 0:
                     await asyncio.sleep(wait_s)
-                    now = time.monotonic()
-                state["interval_slot"] = now
-            else:
-                window_s = window_ms / 1000.0
-                if state["window_start"] + window_s <= now:
-                    state["window_start"] = now
-                    state["window_used"] = 0
-                if state["window_used"] >= count:
-                    wait_s = state["window_start"] + window_s - now
-                    if wait_s > 0:
-                        await asyncio.sleep(wait_s)
-                        now = time.monotonic()
-                        state["window_start"] = now
-                        state["window_used"] = 0
-                state["window_used"] += 1
+            elif state["window_used"] >= count:
+                wait_s = state["window_start"] + window_s - now
+                if wait_s > 0:
+                    await asyncio.sleep(wait_s)
 
-            state["total_requests"] += 1
-            total = state["total_requests"]
+            total = state["total_requests"] + 1
             try:
                 from app.core.config import settings as crawl_settings
                 cooldown_every = int(
@@ -735,6 +734,17 @@ class TransportMixin:
                 await asyncio.sleep(
                     cooldown_seconds + random.uniform(0, 1)
                 )
+            if acquire is not None:
+                await acquire()
+            now = time.monotonic()
+            state["total_requests"] = total
+            if mode == "interval":
+                state["interval_slot"] = now
+            else:
+                if state["window_start"] + window_s <= now:
+                    state["window_start"] = now
+                    state["window_used"] = 0
+                state["window_used"] += 1
 
     @staticmethod
     def _retry_after_seconds(value: str) -> float | None:
@@ -768,10 +778,15 @@ class TransportMixin:
                 raise UpstreamBackoff(status, origin, deadline)
             del self._origin_cooldowns[origin]
 
-    async def _wait_for_request(self, url: str) -> None:
+    async def _wait_for_request(
+        self, url: str, *, acquire: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         origin = self._origin(url)
         self._check_cooldown(origin)
-        await self._sleep_rate_limit()
+        if acquire is None:
+            await self._sleep_rate_limit()
+        else:
+            await self._sleep_rate_limit(acquire)
         # Another in-flight request may have seen a 429 while we waited.
         self._check_cooldown(origin)
 
