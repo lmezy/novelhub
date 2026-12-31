@@ -5,7 +5,6 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db
 from app.crawler.registry import get_plugin
@@ -20,7 +19,7 @@ from app.schemas.source import (
 )
 from app.services.auth import get_current_user
 from app.services.book_cleanup import delete_books
-from app.services.book_kind import normalize_kind
+from app.services.book_rating import set_rating_tags
 from app.services.search import search_service
 from app.services.search_fanout import (
     can_search_source,
@@ -136,12 +135,15 @@ async def update_source(
         raise HTTPException(status_code=403, detail="Cannot edit this source")
 
     old_is_r18 = source.is_r18
+    old_owner = source.owner_id
     data = payload.model_dump(exclude_unset=True)
     # `scope` maps to ownership, not a source column. Apply it explicitly so
     # a scope change during edit updates owner_id in place instead of the
     # frontend falling back to a colliding POST ("Source already exists").
-    if "scope" in data:
-        scope = data.pop("scope") or "personal"
+    scope = data.pop("scope", None)
+    if scope is not None:
+        if scope not in ("personal", "global"):
+            raise HTTPException(status_code=400, detail="Invalid source scope")
         if scope == "global":
             if user.role not in ("admin", "super_admin"):
                 raise HTTPException(
@@ -149,7 +151,7 @@ async def update_source(
                     detail="Only admins can make a source global",
                 )
             source.owner_id = None
-        else:
+        elif old_owner is None:
             source.owner_id = user.id
         source.show_contributor = (
             getattr(source, "show_contributor", True)
@@ -161,43 +163,28 @@ async def update_source(
             continue
         setattr(source, key, value)
 
-    if data.get("is_r18") is not None and data["is_r18"] != old_is_r18:
-        await db.execute(
-            update(Book)
-            .where(Book.source_id == source_id)
-            .values(is_r18=data["is_r18"])
+    # A scope change must reach previously synced rows as well as future ones.
+    changes = {}
+    if old_owner != source.owner_id:
+        changes["owner_id"] = source.owner_id
+    if old_is_r18 != source.is_r18:
+        changes["is_r18"] = source.is_r18
+        if source.is_r18:
+            changes.update(is_public=False, all_ages_confirmed=False)
+
+    affected = []
+    if changes:
+        rows = await db.scalars(
+            update(Book).where(Book.source_id == source_id).values(**changes).returning(Book.id)
         )
+        affected = sorted(rows.all())
+        if "is_r18" in changes:
+            await set_rating_tags(db, affected, source.is_r18)
 
     await db.commit()
     await db.refresh(source)
-
-    if data.get("is_r18") is not None and data["is_r18"] != old_is_r18:
-        books = (
-            await db.scalars(
-                select(Book)
-                .options(selectinload(Book.tags), selectinload(Book.author))
-                .where(Book.source_id == source_id)
-            )
-        ).unique().all()
-        for book in books:
-            try:
-                search_service.index_book({
-                    "id": book.id,
-                    "title": book.title,
-                    "author": book.author_name or "",
-                    "description": book.description or "",
-                    "status": book.status or "",
-                    "source_id": book.source_id or "",
-                    "author_id": book.author_id or "",
-                    "is_r18": book.is_r18,
-                    "owner_id": book.owner_id or None,
-                    "is_public": bool(book.is_public),
-                    "tags": list(book.tag_names),
-                    "category_names": list(book.category_names),
-                    "kind": normalize_kind(getattr(book, "kind", None)),
-                })
-            except Exception:
-                continue
+    if affected:
+        await search_service.sync_book_metadata(db, affected)
 
     return source
 

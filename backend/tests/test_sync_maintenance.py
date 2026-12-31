@@ -129,6 +129,17 @@ async def test_cover_reuse_checks_url_identity_and_file_and_retains_last_good_co
 
 
 @pytest.mark.asyncio
+async def test_resync_to_restricted_ends_existing_all_ages_publication(session_factory):
+    async with session_factory() as db:
+        db.add(Book(id="b", source_id="s", source_book_id="1", title="远山", owner_id="u",
+                    all_ages_confirmed=True, is_public=True))
+        await db.commit()
+        detail = SimpleNamespace(source_book_id="1", description=None, status="completed")
+        book, created = await SyncService(db)._get_or_create_book("s", "林", detail, is_r18=True, owner_id="u")
+        assert not created and book.is_r18 and not book.all_ages_confirmed and not book.is_public
+
+
+@pytest.mark.asyncio
 async def test_review_does_not_reclassify_books_renamed_or_made_private(session_factory):
     async with session_factory() as db:
         admin = User(id="admin", username="admin", password_hash="fixture", role="admin")

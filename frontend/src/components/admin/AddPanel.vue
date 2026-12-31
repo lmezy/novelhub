@@ -254,6 +254,9 @@ const importStore = useAdminImportStore()
     <div v-if="importStore.manualResult" class="mt-3 p-3 rounded bg-green-50 dark:bg-green-950 text-sm">
       <p>{{ i18n.t('admin_book_id') }}: {{ importStore.manualResult.book_id }}</p>
       <p>{{ i18n.t('admin_created_chapters_label') }}: {{ importStore.manualResult.created_chapters }}</p>
+      <p v-if="importStore.manualResult.index_error" role="alert" class="text-amber-700 dark:text-amber-300">
+        {{ i18n.t('admin_manual_index_error') }}
+      </p>
       <p v-if="importStore.manualResult.is_r18" class="mt-1 px-1.5 py-0.5 inline-block rounded bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-300">R18</p>
       <p v-if="importStore.manualResult.category_names?.length" class="mt-1 text-muted dark:text-gray-400">
         {{ importStore.manualResult.category_names.join(' / ') }}

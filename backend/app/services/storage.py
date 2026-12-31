@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import hashlib
@@ -119,8 +120,9 @@ MAX_SEGMENT_BYTES = 240
 
 
 def safe_segment(value: str) -> str:
-    normalized = re.sub(r'[\\/:*?"<>|]+', "_", value).strip()
-    normalized = normalized or "unknown"
+    normalized = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", value).strip()
+    if not normalized or normalized in {".", ".."}:
+        normalized = "unknown"
     return _truncate_segment(normalized)
 
 
@@ -222,11 +224,13 @@ class BookStorage:
         base = self.root / safe_segment(author) / safe_segment(title)
         if ref is None:
             return base
-        metadata = self.read_metadata(base) if base.exists() else None
-        if metadata is None or ref.owns(metadata):
-            return base
-        segment = _truncate_segment(f"{safe_segment(title)}{ref.directory_suffix}")
-        return self.root / safe_segment(author) / segment
+        # Keep the historical paths first. Two UUIDs can share their first
+        # eight characters, so also check ownership of the suffixed directory.
+        for suffix in ("", ref.directory_suffix, f"~{safe_segment(ref.book_id)}"):
+            candidate = base.with_name(_truncate_segment(base.name + suffix))
+            if not (candidate / "metadata.json").exists() or ref.owns(self.read_metadata(candidate)):
+                return candidate
+        raise FileExistsError("Cannot claim a unique directory for this book")
 
     @staticmethod
     def read_metadata(directory: Path) -> dict | None:
@@ -342,18 +346,42 @@ class BookStorage:
                 old.unlink(missing_ok=True)
         return path.relative_to(self.root.parent).as_posix()
 
+    @contextmanager
+    def _metadata_lock(self):
+        """Serialize the ownership check and metadata rename across API and crawler processes."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        with (self.root / ".metadata.lock").open("a+b") as lock:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            yield
+
     def write_metadata(
         self,
         author: str,
         title: str,
         metadata: dict,
         ref: BookRef | None = None,
+        *,
+        batch: ChapterFileBatch | None = None,
     ) -> Path:
-        path = self.book_dir(author, title, ref)
-        path.mkdir(parents=True, exist_ok=True)
-        metadata_path = path / "metadata.json"
-        _atomic_write(metadata_path, json.dumps(metadata, ensure_ascii=False, indent=2).encode("utf-8"))
-        return metadata_path
+        data = json.dumps(metadata, ensure_ascii=False, indent=2).encode("utf-8")
+        with self._metadata_lock():
+            path = self.book_dir(author, title, ref)
+            path.mkdir(parents=True, exist_ok=True)
+            metadata_path = path / "metadata.json"
+            if self.read_metadata(path) == metadata:
+                return metadata_path
+            if batch is None:
+                _atomic_write(metadata_path, data)
+            else:
+                batch.write(metadata_path, data, "", str(metadata_path))
+            return metadata_path
 
     def write_chapter(
         self,

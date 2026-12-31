@@ -1,5 +1,7 @@
+import asyncio
 from uuid import uuid4
 
+from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -8,7 +10,7 @@ from app.repositories.tag import TagRepository
 from app.services.book_enrichment import enrich_book_metadata
 from app.services.book_kind import normalize_kind
 from app.services.search import search_service
-from app.services.storage import BookRef, BookStorage
+from app.services.storage import BookRef, BookStorage, ChapterFileBatch
 
 
 class ManualImportService:
@@ -78,106 +80,89 @@ class ManualImportService:
         self.db.add(book)
         await self.db.flush()
 
-        classification_tag = "r18" if is_r18 else "all-ages"
-        await self._save_tags(book.id, [*tags, classification_tag])
-        await self.db.commit()
+        book_id, author_id = book.id, book.author_id
+        kind = normalize_kind(book.kind)
+        tags = list(dict.fromkeys(t.strip() for t in tags if t.strip().lower() not in {"", "r18", "all-ages"}))
+        book_tags = list(dict.fromkeys(t.lower() for t in tags))
+        book_tags.append("r18" if is_r18 else "all-ages")
+        ref = BookRef(book_id=book_id)
+        files = ChapterFileBatch()
+        saved = []
+        try:
+            await self._save_tags(book_id, book_tags)
+            self.storage.write_metadata(
+                author_name, title,
+                {
+                    "book_id": book_id, "source_id": None, "source_book_id": None,
+                    "title": title, "author": author_name, "description": description,
+                    "status": status, "is_r18": is_r18, "tags": tags,
+                },
+                ref=ref, batch=files,
+            )
+            for number, (chapter_title, content) in enumerate(chapter_pairs, start=1):
+                chapter_id = str(uuid4())
+                chapter_title = chapter_title.strip() or f"第 {number} 章"
+                path, digest = self.storage.write_chapter(
+                    author_name, title, number, chapter_title, content,
+                    ref=ref, chapter_id=chapter_id, batch=files,
+                )
+                self.db.add(Chapter(
+                    id=chapter_id, book_id=book_id, chapter_number=number,
+                    source_chapter_id=f"manual-{number}", title=chapter_title,
+                    content_path=path, hash=digest,
+                ))
+                saved.append((chapter_id, chapter_title))
+                if number % 100 == 0:
+                    await self.db.flush()
+            await self.db.commit()
+        except BaseException:
+            try:
+                files.finish(committed=False)
+            finally:
+                await self.db.rollback()
+            raise
+        files.finish(committed=True)
+
+        # Categorization can commit or roll back internally. Use snapshots for
+        # everything after it, including when a rollback expires the ORM rows.
         try:
             from app.services.auto_categorize import AutoCategorizationService
-            matched = await AutoCategorizationService.categorize_book(self.db, book.id)
-        except Exception:
+            matched = await AutoCategorizationService.categorize_book(self.db, book_id)
+        except Exception as exc:
             await self.db.rollback()
+            logger.warning("Could not categorize imported book {}: {}", book_id, exc)
             matched = []
-        book_tags = [name.strip().lower() for name in tags if name.strip()]
-        if classification_tag not in book_tags:
-            book_tags.append(classification_tag)
-        book_category_names = list(matched) if isinstance(matched, list) else []
-
-        # An imported book owns its directory too: importing a second file with
-        # the same author and title must not overwrite the first one's chapters.
-        import_ref = BookRef(book_id=book.id)
-        self.storage.write_metadata(
-            author_name,
-            title,
-            {
-                "book_id": book.id,
-                "source_id": None,
-                "source_book_id": None,
-                "title": title,
-                "author": author_name,
-                "description": description,
-                "status": status,
-                "is_r18": is_r18,
-                "tags": tags,
-            },
-            ref=import_ref,
-        )
-        search_service.index_book({
-            "id": book.id,
-            "title": book.title,
-            "author": author_name,
-            "description": book.description or "",
-            "status": book.status or "",
-            "source_id": "",
-            "author_id": book.author_id or "",
-            "is_r18": book.is_r18,
-            "owner_id": book.owner_id or None,
-            "is_public": bool(book.is_public),
-            "tags": book_tags,
-            "category_names": book_category_names,
-            "kind": normalize_kind(getattr(book, "kind", None)),
-        })
-
-        created = 0
-        for index, chapter in enumerate(chapters, start=1):
-            chapter_title = (chapter.get("title") or "").strip() or f"第 {index} 章"
-            content = chapter.get("content") or ""
-            content_path, content_hash = self.storage.write_chapter(
-                author_name,
-                title,
-                index,
-                chapter_title,
-                content,
-                ref=import_ref,
-            )
-            chapter_row = Chapter(
-                id=str(uuid4()),
-                book_id=book.id,
-                chapter_number=index,
-                source_chapter_id=f"manual-{index}",
-                title=chapter_title,
-                content_path=content_path,
-                hash=content_hash,
-            )
-            self.db.add(chapter_row)
-            await self.db.flush()
-            search_service.index_chapter({
-                "id": chapter_row.id,
-                "book_id": book.id,
-                "title": chapter_title,
-                "chapter_number": index,
-                "content": content[: search_service.content_index_limit()],
-                "book_title": title,
-                "book_author": author_name,
-                "tags": book_tags,
-                "category_names": book_category_names,
-                "is_r18": book.is_r18,
-                "owner_id": book.owner_id or None,
-                "is_public": bool(book.is_public),
-                "kind": normalize_kind(getattr(book, "kind", None)),
-            })
-            created += 1
-
-        await self.db.commit()
-
-        return {
-            "book_id": book.id,
-            "created_chapters": created,
-            "title": book.title,
-            "author": author_name,
-            "is_r18": book.is_r18,
-            "tags": book_tags,
-            "category_names": book_category_names,
+        categories = list(matched) if isinstance(matched, list) else []
+        shared = {
+            "source_id": "", "is_r18": is_r18, "owner_id": None, "is_public": False,
+            "tags": book_tags, "category_names": categories, "kind": kind,
         }
+        result = {
+            "book_id": book_id, "created_chapters": len(saved), "title": title,
+            "author": author_name, "is_r18": is_r18, "tags": book_tags, "category_names": categories,
+        }
+        try:
+            await asyncio.to_thread(search_service.index_book, {
+                **shared, "id": book_id, "title": title, "author": author_name,
+                "description": description or "", "status": status, "author_id": author_id,
+            })
+            limit = search_service.content_index_limit()
+            for start in range(0, len(saved), 100):
+                batch = [
+                    {
+                        **shared, "id": chapter_id, "book_id": book_id,
+                        "title": chapter_title, "chapter_number": pos + 1,
+                        "content": chapter_pairs[pos][1][:limit],
+                        "book_title": title, "book_author": author_name,
+                    }
+                    for pos, (chapter_id, chapter_title) in enumerate(saved[start:start + 100], start)
+                ]
+                await asyncio.to_thread(search_service.index_chapters, batch)
+        except Exception as exc:
+            # Returning an import failure after committing invites a duplicate upload.
+            logger.warning("Book {} imported but not fully indexed: {}", book_id, exc)
+            result["index_error"] = True
+        return result
 
     async def _save_tags(self, book_id: str, tag_names: list[str]) -> None:
         repo = TagRepository(self.db)

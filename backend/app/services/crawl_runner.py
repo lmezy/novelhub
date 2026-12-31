@@ -39,15 +39,18 @@ _TASK_DETAILS_LIMIT = 200
 
 
 def _cap_task_details(details: list[dict], limit: int = _TASK_DETAILS_LIMIT) -> list[dict]:
-    if len(details) <= limit:
-        return details
-    failures = [d for d in details if d.get("error")]
-    successes = [d for d in details if not d.get("error")]
+    omitted = sum(int(d.get("omitted") or 0) for d in details if d.get("truncated"))
+    rows = [d for d in details if not d.get("truncated")]
+    if len(rows) <= limit and not omitted:
+        return rows
+    failures = [d for d in rows if d.get("error") or d.get("failed_chapters")]
+    successes = [d for d in rows if not d.get("error") and not d.get("failed_chapters")]
     keep_successes = max(0, limit - len(failures))
     capped = [*failures[:limit], *successes[-keep_successes:]] if keep_successes else failures[:limit]
+    omitted += len(rows) - len(capped)
     capped.append({
-        "title": f"…另有 {len(details) - len(capped)} 条成功记录已省略…",
-        "synced": True,
+        "title": f"…另有 {omitted} 条记录已省略…",
+        "omitted": omitted,
         "truncated": True,
     })
     return capped
@@ -257,6 +260,9 @@ async def run_crawl_task_async(task_id: str, *, book_concurrency: int | None = N
         previous_result = (
             dict(task_obj.result) if isinstance(task_obj.result, dict) else {}
         )
+        # A hard restart can leave a newer per-book checkpoint than the last
+        # completed batch. Its totals already include that batch.
+        previous_result.update(progress_state.pop("checkpoint_totals", {}))
         if not previous_result:
             # Tasks created before the counters moved into ``result`` only have
             # numbers in ``progress``; keep those instead of reporting zero.
@@ -276,6 +282,11 @@ async def run_crawl_task_async(task_id: str, *, book_concurrency: int | None = N
         checkpoint_throttle = CheckpointThrottle()
         db_lock = asyncio.Lock()
 
+        def _running_progress() -> dict:
+            combined = _carry_result_counters(previous_result, progress_state)
+            totals = {key: combined[key] for key in (*_RESULT_COUNTER_KEYS, "pages_checked")}
+            return {**progress_state, **totals, "checkpoint_totals": totals}
+
         async def _wait_if_paused() -> None:
             if not checkpoint_throttle.should_refresh():
                 return
@@ -291,6 +302,8 @@ async def run_crawl_task_async(task_id: str, *, book_concurrency: int | None = N
             found: int,
             synced: int,
             failed: int,
+            *,
+            checkpoint: dict | None = None,
         ) -> None:
             nonlocal progress_state
             async with db_lock:
@@ -304,10 +317,24 @@ async def run_crawl_task_async(task_id: str, *, book_concurrency: int | None = N
                     "books_failed": failed,
                     "next_page": page,
                 })
-                task_obj.progress = {
-                    **progress_state,
-                }
+                if checkpoint is not None:
+                    progress_state.update(checkpoint)
+                task_obj.progress = _running_progress()
                 await db.commit()
+
+        async def _record_book_checkpoint(snapshot: dict, completed_urls: list[str]) -> None:
+            # Use the existing progress commit. Keep the large details list out
+            # of the hot path, and persist URLs only for the page in progress.
+            await _update_progress(
+                snapshot["pages_checked"], snapshot["books_found"],
+                snapshot["books_synced"], snapshot["books_failed"],
+                checkpoint={
+                    **{key: snapshot[key] for key in _RESULT_COUNTER_KEYS},
+                    "completed_page_urls": completed_urls,
+                    "recent_pages": snapshot["recent_pages"],
+                    "retry_checkpoint": True,
+                },
+            )
 
         async def _update_chapter_progress(info: dict) -> None:
             nonlocal chapter_progress_updates, chapter_progress_committed_at
@@ -330,9 +357,7 @@ async def run_crawl_task_async(task_id: str, *, book_concurrency: int | None = N
                     "current_images_done": int(info.get("images_done", 0) or 0),
                     "current_images_total": int(info.get("images_total", 0) or 0),
                 })
-                task_obj.progress = {
-                    **progress_state,
-                }
+                task_obj.progress = _running_progress()
                 chapter_progress_updates += 1
                 now = time.monotonic()
                 # Waiting for the tenth report left the row untouched for the
@@ -358,6 +383,7 @@ async def run_crawl_task_async(task_id: str, *, book_concurrency: int | None = N
                 "pages_checked": snapshot["pages_checked"],
                 "completed_page_urls": completed_urls,
                 "retry_checkpoint": True,
+                "recent_pages": snapshot.get("recent_pages", []),
             })
             previous_result["details"] = _cap_task_details(
                 [*(previous_result.get("details") or []), *snapshot["details"]]
@@ -378,6 +404,8 @@ async def run_crawl_task_async(task_id: str, *, book_concurrency: int | None = N
                 start_page=start_page,
                 completed_page_urls=progress_state.get("completed_page_urls"),
                 backoff_cb=_save_backoff_checkpoint,
+                page_checkpoint_cb=_record_book_checkpoint,
+                recent_pages=progress_state.get("recent_pages"),
                 book_concurrency=book_concurrency,
                 page_batch_size=int(getattr(settings, "SYNC_PAGE_BATCH_SIZE", 0) or 0),
                 exclude_tags=list(getattr(task_obj, "exclude_tags", None) or []),
@@ -396,6 +424,7 @@ async def run_crawl_task_async(task_id: str, *, book_concurrency: int | None = N
             # Preserve every page result when a task is resumed in batches.
             previous = previous_result
             merged = dict(result)
+            merged.pop("recent_pages", None)
             for key in ("books_found", "books_synced", "books_failed", "books_filtered", "chapters_created", "chapters_skipped", "chapters_failed"):
                 merged[key] = int(previous.get(key, 0) or 0) + int(result.get(key, 0) or 0)
             merged["pages_checked"] = max(int(previous.get("pages_checked", 0) or 0), int(result.get("pages_checked", 0) or 0))
@@ -418,6 +447,7 @@ async def run_crawl_task_async(task_id: str, *, book_concurrency: int | None = N
                         "chapters_skipped": merged.get("chapters_skipped", 0),
                         "chapters_failed": merged.get("chapters_failed", 0),
                         "next_page": result.get("next_page", start_page),
+                        "recent_pages": result.get("recent_pages", []),
                     },
                     "finished_at": None,
                     "resume_at": naive_now() + timedelta(

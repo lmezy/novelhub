@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import re
 from collections import Counter
 from types import SimpleNamespace
@@ -1108,6 +1109,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                         pending_index_docs.append({
                             "id": chapter.id,
                             "book_id": book_id,
+                            "source_id": source_id_value,
                             "title": chapter.title or "",
                             "chapter_number": chapter.chapter_number,
                             "content": self._strip_content_images(content)[
@@ -1166,6 +1168,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                     search_service.reconcile_chapter_labels, book_id, index_tags,
                     book_category_names, book_author=book_author,
                     book_title=book_title, is_r18=book_is_r18,
+                    source_id=source_id_value, owner_id=source_owner_id, is_public=book_is_public,
                 )
             except Exception as exc:
                 logger.warning("Could not refresh indexed chapter labels for {}: {}", book_id, describe_error(exc))
@@ -1322,6 +1325,9 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
             if remote_book.status:
                 book.status = self._clamp(remote_book.status, 32)
             book.is_r18 = is_r18
+            if is_r18:
+                book.is_public = False
+                book.all_ages_confirmed = False
             book.owner_id = owner_id
             await self.db.flush()
             return book, False
@@ -1961,6 +1967,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
             await asyncio.to_thread(search_service.index_chapter, {
                 "id": chapter.id,
                 "book_id": book_id,
+                "source_id": book_source_id,
                 "title": chapter.title or "",
                 "chapter_number": chapter.chapter_number,
                 "content": self._strip_content_images(content)[
@@ -2160,6 +2167,8 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         book_concurrency: int | None = None,
         completed_page_urls: list[str] | None = None,
         backoff_cb: Callable[[dict, list[str]], None] | None = None,
+        page_checkpoint_cb: Callable[[dict, list[str]], Awaitable[None]] | None = None,
+        recent_pages: list[str] | None = None,
     ) -> dict:
         """Discover every book across catalog pages and optionally sync them."""
         source = await self.db.get(Source, source_id)
@@ -2177,6 +2186,11 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
             raise ValueError("当前书源不支持发现书籍，无法执行全站同步。")
 
         seen: set[str] = set()
+        recent_pages = list(recent_pages or [])[-32:]
+
+        def catalog_key(url: str) -> str:
+            return url.split("#", 1)[0].rstrip("/")
+
         details: list[dict] = []
         books_found = 0
         books_synced = 0
@@ -2218,19 +2232,8 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                 "details": details,
                 "next_page": next_page,
                 "done": done_state,
+                "recent_pages": list(recent_pages),
             }
-
-        async def _source_has_books() -> bool:
-            try:
-                return await self.db.scalar(
-                    select(Book.id).where(Book.source_id == source_id).limit(1)
-                ) is not None
-            except Exception as exc:  # pragma: no cover - defensive
-                logger.warning(
-                    "Could not check library for source {}: {}", source_id, exc,
-                )
-                await self.db.rollback()
-                return False
 
         # Queue progress/checkpoints use the task session, including callbacks
         # from concurrent chapter producers. Give queued books their own
@@ -2280,28 +2283,47 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
             pages_checked = page
 
             new_books = []
+            page_keys = set()
             for sb in page_books:
-                key = sb.url.split("#", 1)[0].rstrip("/")
-                if not key or key in seen or not self._is_http_url(key):
+                key = catalog_key(sb.url)
+                if not key or not self._is_http_url(key):
+                    continue
+                page_keys.add(key)
+                if key in seen:
                     continue
                 seen.add(key)
                 new_books.append(sb)
 
-            if not new_books:
+            # Some catalogs repeat their last page indefinitely. Persist only
+            # the last few page fingerprints across worker batches.
+            fingerprint = hashlib.sha256("\n".join(sorted(page_keys)).encode()).hexdigest()
+            if not new_books or fingerprint in recent_pages:
                 done = True
                 break
 
             # A rate-limited page is fetched again. Only revisit books without
             # a recorded outcome, even if the catalog order has changed.
-            already_recorded = set(completed_page_urls or ()) if page == start_page else set()
-            new_books = [sb for sb in new_books if sb.url not in already_recorded]
-            page_detail_start = len(details)
-            found_before_page = books_found
+            finished_urls = set(completed_page_urls or ()) if page == start_page else set()
+            recorded_keys = {catalog_key(url) for url in finished_urls}
+            new_books = [sb for sb in new_books if catalog_key(sb.url) not in recorded_keys]
 
             continuous_books = bool(
                 getattr(settings, "SYNC_BOOK_CONTINUOUS", False)
             )
             chapter_progress_lock = asyncio.Lock()
+
+            def _page_checkpoint() -> dict:
+                snapshot = _result_so_far(done_state=False, next_page=page)
+                # Other workers may have started more books without committing them yet.
+                snapshot["books_found"] = books_synced + books_failed + books_filtered
+                return snapshot
+
+            async def _report_outcome() -> None:
+                finished_urls.add(details[-1]["url"])
+                if page_checkpoint_cb is not None:
+                    await page_checkpoint_cb(_page_checkpoint(), sorted(finished_urls))
+                elif progress_cb is not None:
+                    await progress_cb(pages_checked, books_found, books_synced, books_failed)
 
             async def _guarded_chapter_progress(info: dict) -> None:
                 if chapter_progress_cb is None:
@@ -2347,7 +2369,8 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                         # a stale ``chapterList``).  It is deterministic -- a
                         # retry fetches the same page -- so it must not feed
                         # the consecutive-failure abort either.
-                        await self.db.rollback()
+                        if not queued:
+                            await self.db.rollback()
                         books_filtered += 1
                         consecutive_failures = 0
                         consecutive_transient_failures = 0
@@ -2367,10 +2390,12 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                             "filter_type": "目录",
                             "filter_value": message,
                         })
-                        if progress_cb is not None:
-                            await progress_cb(pages_checked, books_found, books_synced, books_failed)
+                        await _report_outcome()
                         return
-                    await self.db.rollback()
+                    # Queued books use separate sessions. Rolling back the task
+                    # session here can interrupt a sibling's progress commit.
+                    if not queued:
+                        await self.db.rollback()
                     books_failed += 1
                     if self._is_infrastructure_error(outcome):
                         # Our own stack failed (pool exhaustion, rolled-back
@@ -2444,8 +2469,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                             "filter_type": outcome.get("filter_type"),
                             "filter_value": outcome.get("filter_value"),
                         })
-                        if progress_cb is not None:
-                            await progress_cb(pages_checked, books_found, books_synced, books_failed)
+                        await _report_outcome()
                         return
                     details.append({
                         "title": outcome.get("title") or sb_title,
@@ -2464,8 +2488,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                     chapters_skipped += outcome.get("skipped_chapters", 0)
                     chapters_failed += len(outcome.get("failed_chapters", []))
 
-                if progress_cb is not None:
-                    await progress_cb(pages_checked, books_found, books_synced, books_failed)
+                await _report_outcome()
 
             active_tasks: dict[asyncio.Task, tuple] = {}
 
@@ -2486,17 +2509,24 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
 
             async def _record_finished(finished_tasks) -> None:
                 backoff = None
-                for finished in finished_tasks:
+                paused = None
+                # Record sibling successes before a pause or a retryable error
+                # interrupts the batch. asyncio.wait returns an unordered set.
+                for finished in sorted(finished_tasks, key=lambda t: t.cancelled() or t.exception() is not None):
                     sb_snapshot = active_tasks.pop(finished)
                     if finished.cancelled():
                         continue
                     exc = finished.exception()
                     outcome = exc if exc is not None else finished.result()
-                    if isinstance(outcome, core_transient.UpstreamBackoff):
+                    if isinstance(outcome, SyncPaused):
+                        paused = outcome
+                    elif isinstance(outcome, core_transient.UpstreamBackoff):
                         if backoff is None or outcome.deadline > backoff.deadline:
                             backoff = outcome
                     else:
                         await _record_outcome(sb_snapshot, outcome)
+                if paused is not None:
+                    raise paused
                 if backoff is not None:
                     raise backoff
 
@@ -2569,11 +2599,9 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                 if active_tasks:
                     await asyncio.gather(*active_tasks, return_exceptions=True)
                 if backoff_cb is not None and (isinstance(exc, SyncPaused) or is_transient_task_error(exc)):
-                    finished_urls = [item["url"] for item in details[page_detail_start:]]
-                    snapshot = _result_so_far(done_state=False, next_page=page)
-                    snapshot["books_found"] = found_before_page + len(finished_urls)
-                    backoff_cb(snapshot, sorted(already_recorded.union(finished_urls)))
+                    backoff_cb(_page_checkpoint(), sorted(finished_urls))
                 raise
+            recent_pages = [*recent_pages[-31:], fingerprint]
             if max_pages > 0 and page >= max_pages:
                 done = True
                 break
@@ -2634,17 +2662,4 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                 )
             raise ValueError("书源未返回可同步的书籍，请检查书源规则、Cookie 或站点验证状态。")
 
-        return {
-            "source_id": source_id,
-            "pages_checked": pages_checked,
-            "books_found": books_found,
-            "books_synced": books_synced,
-            "books_failed": books_failed,
-            "books_filtered": books_filtered,
-            "chapters_created": chapters_created,
-            "chapters_skipped": chapters_skipped,
-            "chapters_failed": chapters_failed,
-            "details": details,
-            "next_page": pages_checked + 1 if pages_checked else start_page,
-            "done": done,
-        }
+        return _result_so_far(done_state=done, next_page=pages_checked + 1 if pages_checked else start_page)

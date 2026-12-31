@@ -21,6 +21,7 @@ from app.services.book_kind import KINDS, classify_stored_book, normalize_kind, 
 from app.services import reclassify_progress
 from app.services.auth import get_current_user, get_current_user_or_token, require_admin
 from app.services.book_cleanup import delete_books
+from app.services.book_rating import set_rating_tags
 from app.services.book_title import normalize_title, normalized_title_sql
 from app.services.bookshelf import favorite_group_ids_by_book
 from app.services.custom_tags import list_book_custom_tags_map
@@ -669,6 +670,24 @@ async def set_book_cover(
     }
 
 
+async def _save_book_visibility(db: AsyncSession, book: Book, user: User) -> BookOut:
+    book_id = book.id
+    await set_rating_tags(db, [book_id], book.is_r18)
+    await db.commit()
+    await search_service.sync_book_metadata(db, [book_id])
+    # Tag rows were changed with bulk SQL. Reload before building the response.
+    book = await db.scalar(
+        select(Book).options(selectinload(Book.tags))
+        .where(Book.id == book_id).execution_options(populate_existing=True)
+    )
+    if book is None:
+        raise HTTPException(status_code=404, detail="Book not found")
+    favorite = await db.scalar(
+        select(BookFavorite).where(BookFavorite.user_id == user.id, BookFavorite.book_id == book_id)
+    )
+    return _serialize_book(book, user, favorite is not None)
+
+
 @router.post("/{book_id}/publish", response_model=BookOut)
 async def publish_book(
     book_id: str,
@@ -686,35 +705,9 @@ async def publish_book(
     if not payload.confirm_all_ages:
         raise HTTPException(status_code=400, detail="All-ages confirmation is required")
 
-    from app.repositories.tag import TagRepository
-
     book.is_public = True
     book.all_ages_confirmed = True
-    tag = await TagRepository(db).get_or_create("all-ages")
-    existing_tag = await db.scalar(
-        select(BookTag).where(
-            BookTag.book_id == book.id,
-            BookTag.tag_id == tag.id,
-        )
-    )
-    if existing_tag is None:
-        db.add(BookTag(book_id=book.id, tag_id=tag.id))
-    await db.commit()
-    book = await db.scalar(
-        select(Book)
-        .options(selectinload(Book.tags), selectinload(Book.categories))
-        .where(Book.id == book.id)
-    )
-    if book is None:
-        raise HTTPException(status_code=404, detail="Book not found")
-    search_service.update_book_tags(book.id, list(book.tag_names))
-    favorite = await db.scalar(
-        select(BookFavorite).where(
-            BookFavorite.user_id == user.id,
-            BookFavorite.book_id == book.id,
-        )
-    )
-    return _serialize_book(book, user, favorite is not None)
+    return await _save_book_visibility(db, book, user)
 
 
 @router.delete("/{book_id}/publish", response_model=BookOut)
@@ -729,33 +722,9 @@ async def unpublish_book(
     if user.role not in ("admin", "super_admin") and book.owner_id != user.id:
         raise HTTPException(status_code=403, detail="Cannot unpublish this book")
 
-    from app.repositories.tag import TagRepository
-
     book.is_public = False
     book.all_ages_confirmed = False
-    tag = await TagRepository(db).get_or_create("all-ages")
-    await db.execute(
-        delete(BookTag).where(
-            BookTag.book_id == book.id,
-            BookTag.tag_id == tag.id,
-        )
-    )
-    await db.commit()
-    book = await db.scalar(
-        select(Book)
-        .options(selectinload(Book.tags), selectinload(Book.categories))
-        .where(Book.id == book.id)
-    )
-    if book is None:
-        raise HTTPException(status_code=404, detail="Book not found")
-    search_service.update_book_tags(book.id, list(book.tag_names))
-    favorite = await db.scalar(
-        select(BookFavorite).where(
-            BookFavorite.user_id == user.id,
-            BookFavorite.book_id == book.id,
-        )
-    )
-    return _serialize_book(book, user, favorite is not None)
+    return await _save_book_visibility(db, book, user)
 
 
 @router.post("/{book_id}/to-r18", response_model=BookOut)
@@ -771,59 +740,10 @@ async def convert_book_to_r18(
     if user.role not in ("admin", "super_admin") and book.owner_id != user.id:
         raise HTTPException(status_code=403, detail="Cannot modify this book")
 
-    from app.repositories.tag import TagRepository
-
     book.is_r18 = True
     book.is_public = False
     book.all_ages_confirmed = False
-    tag_repo = TagRepository(db)
-    all_ages_tag = await tag_repo.get_or_create("all-ages")
-    await db.execute(
-        delete(BookTag).where(
-            BookTag.book_id == book.id,
-            BookTag.tag_id == all_ages_tag.id,
-        )
-    )
-    r18_tag = await tag_repo.get_or_create("r18")
-    existing_r18 = await db.scalar(
-        select(BookTag).where(
-            BookTag.book_id == book.id,
-            BookTag.tag_id == r18_tag.id,
-        )
-    )
-    if existing_r18 is None:
-        db.add(BookTag(book_id=book.id, tag_id=r18_tag.id))
-    await db.commit()
-
-    book = await db.scalar(
-        select(Book)
-        .options(selectinload(Book.tags), selectinload(Book.categories))
-        .where(Book.id == book.id)
-    )
-    if book is None:
-        raise HTTPException(status_code=404, detail="Book not found")
-    search_service.index_book({
-        "id": book.id,
-        "title": book.title,
-        "author": book.author_name or "",
-        "description": book.description or "",
-        "status": book.status or "",
-        "source_id": book.source_id or "",
-        "author_id": book.author_id or "",
-        "is_r18": book.is_r18,
-        "owner_id": book.owner_id or None,
-        "is_public": bool(book.is_public),
-        "tags": list(book.tag_names),
-        "category_names": list(book.category_names),
-        "kind": normalize_kind(getattr(book, "kind", None)),
-    })
-    favorite = await db.scalar(
-        select(BookFavorite).where(
-            BookFavorite.user_id == user.id,
-            BookFavorite.book_id == book.id,
-        )
-    )
-    return _serialize_book(book, user, favorite is not None)
+    return await _save_book_visibility(db, book, user)
 
 
 @router.delete("/{book_id}/tags", status_code=204, dependencies=[Depends(require_admin)])
@@ -856,17 +776,7 @@ async def remove_book_tag(
         await db.delete(tag)
     await db.commit()
 
-    remaining_names = [
-        name
-        for (name,) in (
-            await db.execute(
-                select(Tag.name)
-                .join(BookTag, BookTag.tag_id == Tag.id)
-                .where(BookTag.book_id == book_id)
-            )
-        ).all()
-    ]
-    search_service.update_book_tags(book_id, remaining_names)
+    await search_service.sync_book_metadata(db, [book_id])
 
 
 @router.post("/{book_id}/favorite")

@@ -711,7 +711,7 @@ watch(syncView, (view) => {
                 <summary class="cursor-pointer text-accent">{{ i18n.t('sync_book_details', { n: task.result.details.length }) }}</summary>
                 <div class="mt-2 space-y-1 pl-3 border-l border-border dark:border-gray-700">
                   <div v-for="detail in task.result.details" :key="detail.url || detail.title" class="flex flex-wrap gap-x-2 gap-y-1">
-                    <span :class="detail.filtered ? 'text-gray-500' : detail.synced === false || detail.failed_chapters?.length ? 'text-red-600 dark:text-red-400' : 'text-green-700 dark:text-green-400'">{{ i18n.t(detail.filtered ? 'sync_filtered' : detail.synced === false ? 'sync_failed' : detail.failed_chapters?.length ? 'sync_completed_with_errors' : 'sync_synced') }}</span>
+                    <span v-if="!detail.truncated" :class="detail.filtered ? 'text-gray-500' : detail.synced === false || detail.failed_chapters?.length ? 'text-red-600 dark:text-red-400' : 'text-green-700 dark:text-green-400'">{{ i18n.t(detail.filtered ? 'sync_filtered' : detail.synced === false ? 'sync_failed' : detail.failed_chapters?.length ? 'sync_completed_with_errors' : 'sync_synced') }}</span>
                     <span>{{ detail.title || detail.name || detail.url }}</span>
                     <span v-if="detail.error" class="text-red-600 dark:text-red-400">{{ detail.error }}</span>
                     <span v-if="detail.filtered" class="text-gray-500">{{ detail.filter_type }}: {{ detail.filter_value }}</span>

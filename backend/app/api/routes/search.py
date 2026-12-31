@@ -1,14 +1,14 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from typing import Literal
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import or_, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
 from app.core.database import get_db
-from app.models import Book, User
+from app.models import Book, BookCustomTag, BookTag, CustomTag, Tag, User
 from app.services.auth import get_current_user, get_current_user_or_token
-from app.services.visibility import can_view_all_ages, can_view_r18
+from app.services.visibility import apply_book_visibility, can_view_all_ages, can_view_r18, visible_tags
 from pydantic import BaseModel, Field
 
 from app.services.search import search_service
@@ -60,6 +60,7 @@ router = APIRouter(prefix="/search", tags=["search"])
 async def _load_book_meta(
     db: AsyncSession,
     book_ids: set[str],
+    user: User,
 ) -> dict[str, tuple[str | None, bool, str | None, str | None]]:
     """``book_id -> (owner_id, is_public, cover, display_cover)`` for one page.
 
@@ -71,20 +72,30 @@ async def _load_book_meta(
     """
     if not book_ids:
         return {}
-    try:
-        rows = await db.execute(
-            select(Book.id, Book.owner_id, Book.is_public, Book.cover, Book.display_cover)
-            .where(Book.id.in_(book_ids))
-        )
-    except Exception as exc:
-        # A cover is decoration: losing it must never turn a working search into
-        # a 500, so a database hiccup just serves the page without pictures.
-        logger.warning("Search cover lookup failed: {}", exc)
-        return {}
+    query = select(Book.id, Book.owner_id, Book.is_public, Book.cover, Book.display_cover)
+    rows = await db.execute(apply_book_visibility(query.where(Book.id.in_(book_ids)), user))
     return {
         str(book_id): (owner_id, bool(is_public), cover, display_cover)
         for book_id, owner_id, is_public, cover, display_cover in rows.all()
     }
+
+
+async def _page_tags(db: AsyncSession, book_ids: set[str], user: User) -> dict[str, list[str]]:
+    """Read the current page's labels, including only custom tags visible to this reader."""
+    if not book_ids:
+        return {}
+    rows = await db.execute(union_all(
+        select(BookTag.book_id, Tag.name).join(Tag).where(BookTag.book_id.in_(book_ids)),
+        select(BookCustomTag.book_id, CustomTag.name).join(CustomTag).where(
+            BookCustomTag.book_id.in_(book_ids),
+            or_(CustomTag.is_public.is_(True), CustomTag.owner_id == user.id),
+        ),
+    ))
+    labels: dict[str, set[str]] = {}
+    for book_id, name in rows.all():
+        if name:
+            labels.setdefault(book_id, set()).add(name)
+    return {key: visible_tags(user, sorted(names)) for key, names in labels.items()}
 
 
 def _cover_path(book_id: str, meta: tuple | None) -> str | None:
@@ -124,32 +135,22 @@ async def _filter_visible_hits(
     db: AsyncSession,
     hits: list[dict],
 ) -> list[dict]:
-    book_ids = {
-        str(hit.get("book_id") or hit.get("id") or "")
-        for hit in hits
-    }
-    book_ids.discard("")
-    meta_map = await _load_book_meta(db, book_ids)
-    visible = [
-        hit
-        for hit in hits
-        if user.role in ("admin", "super_admin")
-        or _is_visible_book(
-            meta_map.get(str(hit.get("book_id") or hit.get("id") or "")),
-            user.id,
-        )
-    ]
-    return [
-        _with_cover(hit, meta_map.get(str(hit.get("book_id") or hit.get("id") or "")))
-        for hit in visible
-    ]
-
-
-def _is_visible_book(meta: tuple | None, user_id: str) -> bool:
-    if meta is None:
-        return False
-    owner_id, is_public = meta[0], meta[1]
-    return owner_id is None or owner_id == user_id or is_public
+    keyed = [(str(hit.get("book_id") or hit.get("id") or ""), hit) for hit in hits]
+    try:
+        meta = await _load_book_meta(db, {key for key, _ in keyed if key}, user)
+        tags = await _page_tags(db, {key for key, hit in keyed if key in meta and "tags" in hit}, user)
+    except Exception as exc:
+        # An index may still hold an old rating, owner or deleted book.
+        logger.warning("Could not verify search visibility: {}", exc)
+        raise HTTPException(status_code=503, detail="暂时无法核对书籍可见范围，请稍后重试") from exc
+    visible = []
+    for key, hit in keyed:
+        if key not in meta:
+            continue
+        if "tags" in hit:
+            hit = {**hit, "tags": tags.get(key, [])}
+        visible.append(_with_cover(hit, meta[key]))
+    return visible
 
 
 @router.get("", response_model=SearchResult)

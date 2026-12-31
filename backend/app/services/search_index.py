@@ -172,6 +172,23 @@ def book_index_document(book) -> dict:
     }
 
 
+def _shared_chapter_fields(book: dict) -> dict:
+    """Reuse one book's search metadata for every chapter without copying its synopsis."""
+    return {
+        "book_title": book["title"],
+        "book_author": book["author"],
+        "book_title_grams": book["title_grams"],
+        "book_author_grams": book["author_grams"],
+        "source_id": book["source_id"],
+        "is_r18": book["is_r18"],
+        "owner_id": book["owner_id"],
+        "is_public": book["is_public"],
+        "tags": book["tags"],
+        "category_names": book["category_names"],
+        "kind": book["kind"],
+    }
+
+
 class SearchIndexMixin:
     """Index lifecycle, writes and maintenance for the search service."""
 
@@ -372,12 +389,18 @@ class SearchIndexMixin:
         logger.debug("Indexed book {}", doc.get("id"))
 
     def index_chapter(self, chapter: dict) -> None:
+        self.index_chapters([chapter])
+
+    def index_chapters(self, chapters: list[dict]) -> None:
+        """Submit one committed batch without sharing the crawler's queue."""
+        if not chapters:
+            return
         self._ensure_index(self.INDEX_CHAPTERS)
-        doc = dict(chapter)
-        self._normalize_visibility(doc)
-        doc.update(chapter_gram_fields(doc))
-        self._add_documents(self.INDEX_CHAPTERS, [doc])
-        logger.debug("Indexed chapter {}", doc.get("id"))
+        docs = [dict(chapter) for chapter in chapters]
+        for doc in docs:
+            self._normalize_visibility(doc)
+            doc.update(chapter_gram_fields(doc))
+        self._add_documents(self.INDEX_CHAPTERS, docs)
 
     def update_book_tags(self, book_id: str, tags: list[str]) -> None:
         """Merge new tags into an indexed book.
@@ -401,35 +424,55 @@ class SearchIndexMixin:
     def reconcile_chapter_labels(
         self, book_id: str, tags: list[str], categories: list[str], *, book_author: str | None = None,
         book_title: str | None = None, is_r18: bool | None = None,
+        source_id: str | None = None, owner_id: str | None = None, is_public: bool | None = None,
     ) -> None:
         """Correct metadata on already indexed chapters without re-indexing their bodies."""
+        fields = {"tags": tags, "category_names": categories}
+        for name, value in (("book_author", book_author), ("book_title", book_title)):
+            if value is not None:
+                fields[name] = value
+                fields[f"{name}_grams"] = field_grams(value)
+        if is_r18 is not None:
+            fields["is_r18"] = is_r18
+        if source_id is not None:
+            fields["source_id"] = source_id
+        if is_public is not None:
+            fields.update(owner_id=owner_id, is_public=is_public)
+        self._reconcile_chapter_metadata({book_id: fields})
+
+    def _reconcile_chapter_metadata(self, by_book: dict[str, dict]) -> None:
+        """Patch existing documents in pages, skipping unchanged fields and missing IDs."""
+        if not by_book:
+            return
         self._ensure_index(self.INDEX_CHAPTERS)
         index = self.client.index(self.INDEX_CHAPTERS)
+        first = next(iter(by_book))
+        fields = [name for name in by_book[first] if not name.endswith("_grams")]
+        one = len(by_book) == 1
+        condition = f"book_id = {json.dumps(first)}" if one else f"book_id IN {json.dumps(list(by_book))}"
         offset = 0
-        tag_set, category_set = set(tags), set(categories)
-        credits = {
-            field: (value, field_grams(value))
-            for field, value in (("book_author", book_author), ("book_title", book_title))
-            if value is not None
-        }
         while True:
             docs = index.get_documents({
-                "filter": f"book_id = {json.dumps(book_id)}",
-                "fields": ["id", "tags", "category_names", *credits, "is_r18"],
+                "filter": condition,
+                "fields": ["id", "book_id", *fields],
                 "offset": offset, "limit": self.KIND_BACKFILL_BATCH,
             }).results
             changes = []
             for doc in docs:
+                expected = by_book.get(first if one else doc.book_id)
+                if not expected:
+                    continue
                 update = {}
-                if (set(getattr(doc, "tags", []) or []) != tag_set
-                        or set(getattr(doc, "category_names", []) or []) != category_set):
-                    update.update(tags=tags, category_names=categories)
-                for field, (value, grams) in credits.items():
-                    if getattr(doc, field, None) != value:
-                        update[field] = value
-                        update[f"{field}_grams"] = grams
-                if is_r18 is not None and getattr(doc, "is_r18", None) != is_r18:
-                    update["is_r18"] = is_r18
+                if any(set(getattr(doc, key, []) or []) != set(expected[key]) for key in ("tags", "category_names")):
+                    update.update(tags=expected["tags"], category_names=expected["category_names"])
+                for name in fields:
+                    if name in ("tags", "category_names"):
+                        continue
+                    if getattr(doc, name, None) != expected[name]:
+                        update[name] = expected[name]
+                        grams = f"{name}_grams"
+                        if grams in expected:
+                            update[grams] = expected[grams]
                 if update:
                     changes.append({"id": doc.id, **update})
             if changes:
@@ -437,6 +480,35 @@ class SearchIndexMixin:
             if len(docs) < self.KIND_BACKFILL_BATCH:
                 break
             offset += len(docs)
+
+    def _index_book_metadata(self, documents: list[dict]) -> None:
+        if not documents:
+            return
+        self._ensure_index(self.INDEX_BOOKS)
+        for doc in documents:
+            doc.update(book_gram_fields(doc))
+        self._add_documents(self.INDEX_BOOKS, documents)
+        self._reconcile_chapter_metadata({doc["id"]: _shared_chapter_fields(doc) for doc in documents})
+
+    async def sync_book_metadata(self, db, book_ids: list[str]) -> None:
+        """Refresh edited books and existing chapters after the database commit."""
+        from sqlalchemy import select
+        from sqlalchemy.orm import selectinload
+        from app.models import Book
+
+        ids = list(dict.fromkeys(book_ids))
+        for start in range(0, len(ids), self.BOOK_BUFFER_SIZE):
+            batch = ids[start:start + self.BOOK_BUFFER_SIZE]
+            rows = await db.scalars(
+                select(Book).options(selectinload(Book.tags))
+                .where(Book.id.in_(batch), Book.hidden.is_(False))
+                .execution_options(populate_existing=True)
+            )
+            documents = [book_index_document(book) for book in rows]
+            try:
+                await asyncio.to_thread(self._index_book_metadata, documents)
+            except Exception as exc:
+                logger.warning("Could not refresh search metadata for {} books: {}", len(batch), exc)
 
     def update_chapter_tags(self, chapter_id: str, tags: list[str]) -> None:
         """Merge new tags into an indexed chapter (see ``update_book_tags``)."""
@@ -454,16 +526,20 @@ class SearchIndexMixin:
         # the stored document, so the gram fields have to be on the buffered copy
         # rather than merged in later.
         doc.update(chapter_gram_fields(doc))
-        self._chapter_buffer.append(doc)
-        if len(self._chapter_buffer) >= self.CHAPTER_BUFFER_SIZE:
+        with self._chapter_buffer_lock:
+            self._chapter_buffer.append(doc)
+            full = len(self._chapter_buffer) >= self.CHAPTER_BUFFER_SIZE
+        if full:
             self.flush_chapters()
 
     def flush_chapters(self) -> None:
         """Send queued chapter documents to Meilisearch in one batch."""
-        if not self._chapter_buffer:
-            return
-        docs = self._chapter_buffer
-        self._chapter_buffer = []
+        # Different book workers call both methods via asyncio.to_thread.
+        # Only swapping the list needs a lock. Network I/O happens outside it.
+        with self._chapter_buffer_lock:
+            if not self._chapter_buffer:
+                return
+            docs, self._chapter_buffer = self._chapter_buffer, []
         try:
             self._add_documents(self.INDEX_CHAPTERS, docs)
             logger.debug("Indexed {} chapters", len(docs))
@@ -800,19 +876,7 @@ class SearchIndexMixin:
                         doc = book_index_document(book)
                         doc.update(book_gram_fields(doc))
                         book_batch.append(doc)
-                        # Keep only shared chapter fields, never descriptions or ORM rows.
-                        book_meta[book.id] = {
-                            "book_title": doc["title"],
-                            "book_author": doc["author"],
-                            "book_title_grams": doc["title_grams"],
-                            "book_author_grams": doc["author_grams"],
-                            "is_r18": doc["is_r18"],
-                            "owner_id": doc["owner_id"],
-                            "is_public": doc["is_public"],
-                            "tags": doc["tags"],
-                            "category_names": doc["category_names"],
-                            "kind": doc["kind"],
-                        }
+                        book_meta[book.id] = _shared_chapter_fields(doc)
                     await asyncio.to_thread(self._add_documents, self.INDEX_BOOKS, book_batch)
                     result["books"] += len(book_batch)
                     publish(

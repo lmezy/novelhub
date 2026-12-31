@@ -397,13 +397,70 @@ def test_chapter_buffer_flushes_in_batches():
     assert index.add_documents.call_count == 2
 
 
+def test_concurrent_chapter_flushes_send_each_committed_document_once():
+    from concurrent.futures import ThreadPoolExecutor
+
+    service, _, chapters = _service_with_indexes()
+    service.CHAPTER_BUFFER_SIZE = 7
+    service._ensure_index = MagicMock()
+
+    def worker(number):
+        for pos in range(37):
+            service.buffer_chapter({"id": str(37 * number + pos)})
+        service.flush_chapters()
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(worker, range(12)))
+    service.flush_chapters()
+    submitted = [int(doc["id"]) for batch in chapters.add_documents.call_args_list for doc in batch.args[0]]
+    assert sorted(submitted) == list(range(12 * 37))
+
+
+@pytest.mark.asyncio
+async def test_metadata_edits_batch_chapters_keep_custom_tags_and_skip_quarantined_books(session_factory):
+    from types import SimpleNamespace
+    from app.models import Book, BookCustomTag, CustomTag
+
+    service, books, chapters = _service_with_indexes()
+    service.KIND_BACKFILL_BATCH = 2
+    chapters.get_documents.side_effect = [
+        SimpleNamespace(results=[
+            SimpleNamespace(id="a", book_id="one", owner_id="old", is_public=True, tags=["旧标签"]),
+            SimpleNamespace(id="b", book_id="two", is_public=False, is_r18=True, book_title="第二本",
+                            book_author="", tags=[], category_names=[], kind="novel", source_id="s"),
+        ]),
+        SimpleNamespace(results=[SimpleNamespace(id="c", book_id="one", tags=[])]),
+    ]
+    async with session_factory() as db:
+        db.add_all([
+            Book(id="one", title="第一本", owner_id="u", source_id="s"),
+            Book(id="two", title="第二本", is_r18=True, source_id="s"),
+            Book(id="hidden", title="未显示", hidden=True),
+            CustomTag(id="mine", owner_id="u", name="待读"),
+            BookCustomTag(book_id="one", custom_tag_id="mine", user_id="u"),
+        ])
+        await db.commit()
+        await service.sync_book_metadata(db, ["one", "two", "hidden"])
+
+    books.add_documents.assert_called_once()
+    assert {doc["id"] for doc in books.add_documents.call_args.args[0]} == {"one", "two"}
+    assert [c.args[0]["offset"] for c in chapters.get_documents.call_args_list] == [0, 2]
+    changes = [doc for batch in chapters.update_documents.call_args_list for doc in batch.args[0]]
+    assert [doc["id"] for doc in changes] == ["a", "c"]
+    for doc in changes:
+        assert doc["tags"] == ["待读"] and doc["owner_id"] == "u"
+        assert doc["is_public"] is False and doc["source_id"] == "s"
+        assert doc["book_title_grams"] == field_grams("第一本")
+        assert "content" not in doc
+
+
 @pytest.mark.asyncio
 async def test_rebuild_pages_only_visible_books_and_chapters(session_factory):
     from app.models import Author, Book, BookCustomTag, Chapter, CustomTag
 
     async with session_factory() as db:
         db.add(Author(id="a", name="江南"))
-        db.add_all([Book(id=str(i), title=f"星海{i}", author_id="a", hidden=i == 2,
+        db.add_all([Book(id=str(i), title=f"星海{i}", author_id="a", source_id="s", hidden=i == 2,
                          is_r18=True, owner_id="u") for i in range(4)])
         db.add(CustomTag(id="t", owner_id="u", name="待读"))
         db.add(BookCustomTag(book_id="0", custom_tag_id="t", user_id="u"))
@@ -429,6 +486,7 @@ async def test_rebuild_pages_only_visible_books_and_chapters(session_factory):
     docs = [doc for batch in client.index.return_value.add_documents.call_args_list for doc in batch.args[0]]
     assert [doc["id"] for doc in docs] == ["0", "1", "3", "c0", "c1", "c3", "c4", "c5", "c7"]
     assert all(doc["owner_id"] == "u" and doc["is_r18"] for doc in docs)
+    assert all(doc["source_id"] == "s" for doc in docs)
     assert docs[0]["title_grams"] == docs[3]["book_title_grams"] == field_grams("星海0")
     assert docs[0]["author_grams"] == docs[3]["book_author_grams"] == field_grams("江南")
     assert docs[0]["tags"] == docs[3]["tags"] == ["待读"]

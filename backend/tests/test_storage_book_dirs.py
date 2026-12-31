@@ -10,6 +10,7 @@ them -- so these tests pin the ownership rule that keeps them apart.
 """
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -107,6 +108,49 @@ def test_unclaimed_directory_is_claimed_even_without_metadata(tmp_path):
 def test_book_dir_without_ref_keeps_the_legacy_layout(tmp_path):
     storage = BookStorage(str(tmp_path))
     assert storage.book_dir("作者", "书名") == tmp_path / "作者" / "书名"
+
+
+def test_simultaneous_claims_and_shared_id_prefixes_keep_separate_directories(tmp_path):
+    from threading import Barrier
+    refs = [BookRef(f"12345678-{n}") for n in range(3)]
+    barrier = Barrier(len(refs))
+
+    def claim(ref):
+        storage = BookStorage(str(tmp_path))
+        barrier.wait(timeout=5)
+        return storage.write_metadata("林", "山海", {"book_id": ref.book_id}, ref)
+
+    with ThreadPoolExecutor(max_workers=len(refs)) as workers:
+        paths = list(workers.map(claim, refs))
+    assert len(set(paths)) == len(refs)
+    storage = BookStorage(str(tmp_path))
+    for ref, path in zip(refs, paths):
+        assert storage.book_dir("林", "山海", ref) == path.parent
+        assert storage.read_metadata(path.parent)["book_id"] == ref.book_id
+
+
+def test_corrupt_metadata_is_preserved_and_repeat_sync_does_not_rewrite(tmp_path):
+    storage = BookStorage(str(tmp_path))
+    occupied = tmp_path / "林" / "山海"
+    occupied.mkdir(parents=True)
+    original = occupied / "metadata.json"
+    original.write_bytes(b"{broken")
+    ref = BookRef("book")
+    metadata = {"book_id": ref.book_id, "title": "山海"}
+    path = storage.write_metadata("林", "山海", metadata, ref)
+    assert path != original and original.read_bytes() == b"{broken"
+    import os
+    os.utime(path, (1000000000, 1000000000))
+    timestamp = path.stat().st_mtime_ns
+    assert storage.write_metadata("林", "山海", metadata, ref) == path
+    assert path.stat().st_mtime_ns == timestamp
+
+
+def test_dot_segments_and_control_characters_stay_inside_book_root(tmp_path):
+    storage = BookStorage(str(tmp_path))
+    directory = storage.book_dir("..", ".").resolve()
+    assert directory.is_relative_to(tmp_path.resolve()) and directory != tmp_path.resolve()
+    assert "\x00" not in storage.book_dir("林", "山\x00海").name
 
 
 def test_toc_insertion_preserves_existing_file_on_commit_and_rollback(tmp_path):

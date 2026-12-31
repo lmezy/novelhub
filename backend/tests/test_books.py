@@ -4,17 +4,20 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 from types import SimpleNamespace
 
-from app.models import Book
+from app.models import Book, BookTag, Tag
 from app.api.routes.books import (
     BatchDeleteByCategoryRequest,
     BatchDeleteBySourceRequest,
     SetBookCoverRequest,
+    PublishBookRequest,
     _book_cover_value,
     _normalize_book_title,
     batch_delete_books_by_source,
     batch_delete_books_by_category,
     convert_book_to_r18,
     list_book_sources,
+    publish_book,
+    unpublish_book,
     remove_book_tag,
     set_book_cover,
 )
@@ -94,25 +97,18 @@ async def test_list_book_sources_calls_unique_before_all(current_kind, alternate
 
 
 @pytest.mark.asyncio
-async def test_remove_book_tag_deletes_association_and_reindexes():
-    db = AsyncMock()
-    book = SimpleNamespace(id="book-1")
-    tag = SimpleNamespace(id="tag-1", name="都市")
-    book_tag = SimpleNamespace(book_id="book-1", tag_id="tag-1")
-    db.get = AsyncMock(return_value=book)
-    db.scalar = AsyncMock(side_effect=[tag, book_tag, 0])
-    db.delete = AsyncMock()
-    db.commit = AsyncMock()
-    execute_result = MagicMock()
-    execute_result.all.return_value = [("穿越",)]
-    db.execute = AsyncMock(return_value=execute_result)
-
-    with patch("app.api.routes.books.search_service") as search:
-        await remove_book_tag("book-1", "都市", db)
-
-    db.delete.assert_any_call(book_tag)
-    db.delete.assert_any_call(tag)
-    search.update_book_tags.assert_called_once_with("book-1", ["穿越"])
+async def test_remove_book_tag_deletes_association_and_reindexes(session_factory):
+    async with session_factory() as db:
+        db.add(Book(id="book", title="山海"))
+        db.add_all([Tag(id="a", name="都市"), Tag(id="b", name="穿越")])
+        db.add_all([BookTag(book_id="book", tag_id=key) for key in ("a", "b")])
+        await db.commit()
+        with patch("app.api.routes.books.search_service.sync_book_metadata") as refresh:
+            await remove_book_tag("book", "都市", db)
+            refresh.assert_awaited_once_with(db, ["book"])
+    async with session_factory() as db:
+        assert await db.get(Tag, "a") is None
+        assert (await db.get(Book, "book")).tag_names == ["穿越"]
 
 
 @pytest.mark.asyncio
@@ -179,57 +175,23 @@ async def test_batch_delete_books_by_category_deletes_category_books():
 
 
 @pytest.mark.asyncio
-async def test_convert_book_to_r18_marks_unpublishes_and_retags():
-    db = AsyncMock()
-    book = SimpleNamespace(
-        id="book-1",
-        is_r18=False,
-        is_public=True,
-        all_ages_confirmed=True,
-        owner_id=None,
-        title="测试书",
-        author_name="作者",
-        description=None,
-        status=None,
-        source_id=None,
-        author_id=None,
-        source_book_id=None,
-        cover=None,
-        display_cover=None,
-        created_at=None,
-        updated_at=None,
-        tag_names=[],
-        category_names=[],
-        categories=[],
-    )
-    db.get = AsyncMock(return_value=book)
-    db.scalar = AsyncMock(side_effect=[None, book, None])
-    db.execute = AsyncMock()
-    db.add = MagicMock()
-    db.commit = AsyncMock()
-
-    tag_all = SimpleNamespace(id="tag-all")
-    tag_r18 = SimpleNamespace(id="tag-r18")
-    tag_repo = MagicMock()
-    tag_repo.get_or_create = AsyncMock(side_effect=[tag_all, tag_r18])
-
-    with (
-        patch("app.api.routes.books.ensure_book_visible", return_value=True),
-        patch("app.repositories.tag.TagRepository", return_value=tag_repo),
-        patch("app.api.routes.books.search_service") as search_mock,
-    ):
-        result = await convert_book_to_r18(
-            "book-1",
-            SimpleNamespace(id="u1", role="super_admin"),
-            db,
-        )
-
-    assert book.is_r18 is True
-    assert book.is_public is False
-    assert book.all_ages_confirmed is False
-    assert result.id == "book-1"
-    search_mock.index_book.assert_called_once()
-    assert search_mock.index_book.call_args.args[0]["is_r18"] is True
+async def test_convert_book_to_r18_marks_unpublishes_and_retags(session_factory):
+    user = SimpleNamespace(id="u", role="admin", r18_enabled=True, non_r18_enabled=True)
+    async with session_factory() as db:
+        db.add(Book(id="b", title="山海", owner_id="u"))
+        await db.commit()
+        with patch("app.api.routes.books.search_service.sync_book_metadata") as refresh:
+            publish = PublishBookRequest(confirm_all_ages=True)
+            shared = await publish_book("b", publish, user, db)
+            assert shared.is_public and shared.tag_names == ["all-ages"]
+            private = await unpublish_book("b", user, db)
+            assert not private.is_public and private.tag_names == ["all-ages"]
+            await publish_book("b", publish, user, db)
+            result = await convert_book_to_r18("b", user, db)
+            assert result.id == "b" and result.is_r18 and result.tag_names == ["r18"]
+            assert not result.is_public and not result.all_ages_confirmed
+            assert refresh.await_count == 4
+            refresh.assert_awaited_with(db, ["b"])
 
 
 def test_book_cover_value_prefers_display_cover():

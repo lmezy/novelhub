@@ -135,16 +135,15 @@ async def test_invisible_books_are_still_filtered_out():
         "offset": 0,
         "limit": 20,
     }
-    db = _db_with_books([
-        ("b1", None, True, "covers/b1.jpg", None),
-        ("b2", "someone-else", False, "covers/b2.jpg", None),
-    ])
+    # The SQL visibility predicate returns just the public book.
+    db = _db_with_books([("b1", None, True, "covers/b1.jpg", None)])
     with patch(
         "app.api.routes.search.search_service.advanced_search",
         return_value=fake,
     ):
         resp = await _post_search(db, role="user")
 
+    assert "books.owner_id" in str(db.execute.await_args.args[0]).split("WHERE")[1]
     body = resp.json()
     hits = body["hits"]
     assert [hit["id"] for hit in hits] == ["b1"]
@@ -156,8 +155,7 @@ async def test_invisible_books_are_still_filtered_out():
 
 
 @pytest.mark.asyncio
-async def test_a_failing_cover_lookup_still_serves_the_hits():
-    """Decoration must not be able to break the search itself."""
+async def test_failed_visibility_check_cannot_serve_unverified_hits():
     fake = _fake_result([{"id": "b1", "type": "book", "title": "西游记"}])
     db = AsyncMock()
     db.execute = AsyncMock(side_effect=RuntimeError("database is down"))
@@ -167,8 +165,39 @@ async def test_a_failing_cover_lookup_still_serves_the_hits():
     ):
         resp = await _post_search(db)
 
-    assert resp.status_code == 200
-    assert [hit["id"] for hit in resp.json()["hits"]] == ["b1"]
+    assert resp.status_code == 503
+    assert "西游记" not in resp.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["user", "super_admin"])
+async def test_stale_search_results_respect_current_book_and_tag_visibility(session_factory, role):
+    from app.models import Book, BookCustomTag, BookTag, CustomTag, Tag
+
+    async with session_factory() as db:
+        db.add_all([
+            Book(id="visible", title="远山", cover="covers/visible.jpg"),
+            Book(id="quarantined", title="隔离", hidden=True),
+            Book(id="restricted", title="重新分级", is_r18=True),
+            Book(id="private", title="私有书", owner_id="other"),
+            Tag(id="t", name="悬疑"), BookTag(book_id="visible", tag_id="t"),
+        ])
+        for name, owner, public in [("私有", "other", False), ("共享", "other", True), ("我的", "user-1", False)]:
+            db.add(CustomTag(id=name, name=name, owner_id=owner, is_public=public))
+            db.add(BookCustomTag(book_id="visible", custom_tag_id=name, user_id=owner))
+        await db.commit()
+        fake = _fake_result([
+            {"id": "visible", "tags": ["旧标签", "私有"]},
+            {"id": "gone"}, {"id": "quarantined"}, {"id": "private"},
+            {"id": "c1", "book_id": "restricted", "type": "chapter", "content": "不应出现的旧片段"},
+        ])
+        with patch("app.api.routes.search.search_service.advanced_search", return_value=fake):
+            resp = await _post_search(db, role=role)
+        assert resp.status_code == 200
+        hits = resp.json()["hits"]
+        assert [h["id"] for h in hits] == (["visible", "private"] if role == "super_admin" else ["visible"])
+        assert set(hits[0]["tags"]) == {"悬疑", "共享", "我的"}
+        assert hits[0]["cover"] == "/api/books/visible/cover"
 
 
 @pytest.mark.asyncio

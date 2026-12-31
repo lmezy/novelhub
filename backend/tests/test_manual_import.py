@@ -1,10 +1,71 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy import select
 
 from app.main import app
+from app.models import Book, Chapter
 from app.services.manual_import import ManualImportService
 from app.services.auth import require_admin
+from app.services.storage import BookStorage
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["disk", "database"])
+async def test_manual_import_failure_does_not_leave_empty_books_files_or_search_hits(session_factory, tmp_path, failure):
+    storage = BookStorage(str(tmp_path))
+    original = storage.write_chapter
+
+    def write(*args, **kwargs):
+        if failure == "disk" and args[2] == 2:
+            raise OSError("disk full")
+        return original(*args, **kwargs)
+
+    async with session_factory() as db:
+        if failure == "database":
+            db.commit = AsyncMock(side_effect=RuntimeError("commit failed"))
+        with (
+            patch.object(storage, "write_chapter", side_effect=write),
+            patch("app.services.manual_import.search_service") as search,
+            pytest.raises((OSError, RuntimeError)),
+        ):
+            await ManualImportService(db, storage).import_book(
+                "山海", "林", "简介", "ongoing", ["推理"],
+                [{"title": f"第{i}章", "content": "正文"} for i in (1, 2)],
+            )
+        search.index_book.assert_not_called()
+        search.index_chapters.assert_not_called()
+    async with session_factory() as db:
+        assert await db.scalar(select(Book.id)) is None
+        assert await db.scalar(select(Chapter.id)) is None
+    assert not list(tmp_path.rglob("*.md")) and not list(tmp_path.rglob("metadata.json"))
+
+
+@pytest.mark.asyncio
+async def test_import_indexes_committed_batches_even_if_classification_fails(session_factory, tmp_path):
+    storage = BookStorage(str(tmp_path))
+    async with session_factory() as db:
+        with (
+            patch("app.services.manual_import.search_service") as search,
+            patch("app.services.auto_categorize.AutoCategorizationService.categorize_book",
+                  AsyncMock(side_effect=RuntimeError("category unavailable"))),
+        ):
+            search.content_index_limit.return_value = 4
+            search.index_chapters.side_effect = [None, RuntimeError("index offline")]
+            result = await ManualImportService(db, storage).import_book(
+                "远山", "林", "山间的故事", "ongoing", ["推理", "推理"],
+                [{"title": f"第{i}章", "content": "这是一段正文"} for i in range(1, 102)],
+            )
+        assert result["created_chapters"] == 101 and result["index_error"] is True
+        assert [len(c.args[0]) for c in search.index_chapters.call_args_list] == [100, 1]
+        last = search.index_chapters.call_args.args[0][0]
+        assert last["chapter_number"] == 101 and last["content"] == "这是一段"
+    async with session_factory() as db:
+        book = await db.get(Book, result["book_id"])
+        assert set(book.tag_names) == {"推理", "all-ages"}
+        rows = (await db.scalars(select(Chapter).where(Chapter.book_id == book.id))).all()
+        assert len(rows) == 101
+        assert "这是一段正文" in storage.read_chapter(rows[0].content_path)
 
 
 @pytest.mark.asyncio
@@ -44,7 +105,7 @@ async def test_manual_import_creates_book_and_chapters():
     storage.write_metadata.assert_called_once()
     storage.write_chapter.assert_called_once()
     search_mock.index_book.assert_called_once()
-    search_mock.index_chapter.assert_called_once()
+    search_mock.index_chapters.assert_called_once()
     categorize_mock.assert_awaited_once()
 
 

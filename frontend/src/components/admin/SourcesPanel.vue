@@ -33,6 +33,9 @@ const filtered = computed(() => filterSources(sourcesStore.sources, query.value)
 }))
 const editor = ref<HTMLElement | null>(null)
 const editing = ref(!!sourcesStore.sourceEditingId)
+const originalSource = computed(() => sourcesStore.sources.find(s => s.id === sourcesStore.sourceEditingId))
+const scopeChanged = computed(() => originalSource.value &&
+  (originalSource.value.owner_id ? "personal" : "global") !== sourcesStore.sourceForm.scope)
 const saving = ref(false)
 const saved = ref("")
 
@@ -158,6 +161,11 @@ async function saveSourceCred(s: Source) {
         <input type="checkbox" v-model="sourcesStore.sourceForm.is_r18" class="rounded" />
         {{ i18n.t('admin_r18_label') }}
       </label>
+    </div>
+    <div v-if="originalSource && (scopeChanged || originalSource.is_r18 !== sourcesStore.sourceForm.is_r18)"
+      role="status" class="mb-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+      <p v-if="scopeChanged">{{ i18n.t(sourcesStore.sourceForm.scope === 'global' ? 'admin_scope_to_global' : 'admin_scope_to_personal') }}</p>
+      <p v-if="originalSource.is_r18 !== sourcesStore.sourceForm.is_r18">{{ i18n.t('admin_source_rating_change') }}</p>
     </div>
     <div class="flex flex-wrap items-center gap-4 mb-3">
       <label class="text-xs text-muted dark:text-gray-400">

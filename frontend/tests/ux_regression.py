@@ -79,6 +79,7 @@ class Library:
         data = {
             "/auth/me": self.user, "/auth/login": {"user": self.user, "access_token": "fixture"},
             "/source-changes": self.approvals,
+            "/books/manual": dict(book_id="saved", created_chapters=1, index_error=True),
             "/books/b": BOOK, "/books/b/chapters": CHAPTERS, "/books/b/sources": {"sources": []},
             "/sources": self.sources, "/books/favorites": self.favorites,
             "/cookies": self.cookies, "/yuedu/import": {"sources": self.import_rows, "status": "imported"},
@@ -763,6 +764,30 @@ async def rating_approval(browser):
         await expect(page.get_by_text("删除书源：old", exact=True)).to_be_visible()
 
 
+async def existing_source_scope(browser):
+    lib = Library()
+    lib.user = dict(USER, role="admin")
+    async with open_page(browser, lib, "/settings?tab=sources") as page:
+        await page.get_by_text("编辑", exact=True).click()
+        scope = page.get_by_label("保存范围")
+        await scope.select_option("global")
+        warning = page.get_by_text("也会进入全局书库", exact=False)
+        await expect(warning).to_be_visible()
+        await scope.select_option("personal")
+        await expect(warning).to_have_count(0)
+
+
+async def saved_import_index_warning(browser):
+    lib = Library()
+    lib.user = dict(USER, role="admin")
+    async with open_page(browser, lib, "/settings?tab=add") as page:
+        await page.get_by_placeholder("书名", exact=True).fill("远山")
+        await page.get_by_placeholder("## 第一章", exact=False).fill("## 第一章\n手动导入的正文")
+        await page.get_by_role("button", name="保存书籍").click()
+        await expect(page.get_by_role("alert")).to_contain_text("无需重复导入")
+        assert lib.requests.count("/books/manual") == 1
+
+
 async def main():
     assert (DIST / "index.html").exists(), "Run npm run build first"
     async with async_playwright() as pw:
@@ -772,7 +797,7 @@ async def main():
                          search, passage_preview, find_in_chapter, find_in_late_chunk,
                          shelf_and_import, shelf_filters, library_browse, advanced_search,
                          source_results, directory_recovery, manage_sources, batch_import, sync_selection,
-                         sync_poll_recovery, rating_approval):
+                         sync_poll_recovery, rating_approval, existing_source_scope, saved_import_index_warning):
                 await test(browser)
                 print(f"PASS {test.__name__}")
         finally:

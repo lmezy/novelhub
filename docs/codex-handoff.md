@@ -3174,3 +3174,11 @@ YueDu 的 `book.py` 移除了章节目录的 20 页截断。任务在翻目录�
 - `sync_book_meta.py` 和 `book_rating.py` 在提交搜索文档前处理同名全局书分级冲突。同步和审批按相同顺序锁定书籍，分级与保留标签一同提交。审批结果更新书籍和旧章节索引。后台审批页按动作区分冲突与删除申请。
 - `search_index.py` 按主键分页重建，索引批次之间释放数据库连接，复用书名与作者的检索字段。隔离书和没有所属书籍的章节不计入进度，重建与启动补写均跳过这些记录。
 - 更新 backend、crawler、frontend，无数据库迁移。详见[全站同步](full-site-sync.md)。回归用例在 `test_sync_maintenance.py`、`test_resync_quality.py` 和 `test_search_service.py`。前端构建后运行 `python tests/ux_regression.py` 检查审批页面。
+
+## 部署前检查与恢复验证
+
+- `crawl_runner.py` 和 `sync.py` 在逐本提交进度时保存当页网址、累计数和最近完成页的摘要。重启后任务能识别重排的目录和反复出现的末页。详见[爬取队列](crawl-queue.md)。
+- `search.py` 路由复用书库的可见范围查询，按用户读取页面标签。书源归属、公开状态、分级与自定义标签变化会批量更新索引中的书和章节，已隔离的书不会重新入索引。详见[全站同步](full-site-sync.md)。
+- `storage.py` 在锁内核对并写入目录归属。同名书遇到短标识冲突时再用完整标识。手动导入共用文件回滚逻辑，数据库提交成功后分批索引。前端在保存范围变化和导入后索引失败时提示影响。
+- 后端独立构建和仓库根目录构建使用不同的 `.dockerignore`。更新服务时可使用 `docker compose up -d --build backend crawler scheduler frontend`。本轮没有数据库迁移。已有部署先暂停正在写入的任务，待服务就绪后再继续。
+- 在 `backend` 执行 `python -m pytest -q` 和 `python -m alembic heads`。在 `frontend` 执行 `npm run typecheck`、`npm run build` 和 `python tests/ux_regression.py`。重点回归强制中断、重复页、同名目录、手动导入失败和旧索引可见范围。

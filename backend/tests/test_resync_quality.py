@@ -59,6 +59,9 @@ async def test_detail_credits_replace_listing_metadata_without_downloading_old_c
             assert set(args[1]) == {"懸疑", "推理", "all-ages", "待读"}
             assert args[2] == ["悬疑"] and kwargs["book_author"] == "竹"
             assert kwargs["book_title"] == "远山" and kwargs["is_r18"] is False
+            assert kwargs["source_id"] == "source" and kwargs["owner_id"] == "reader"
+            assert kwargs["is_public"] is False
+            assert search.buffer_chapter.call_args.args[0]["source_id"] == "source"
         plugin.fetch_book.return_value = listing
         async with session_factory() as db:
             # A later page missing metadata must not wipe the corrected fields.

@@ -10,8 +10,10 @@ from sqlalchemy.exc import MissingGreenlet
 from app.services.crawl_runner import (
     _ActiveTask,
     _abandoned_tasks,
+    _cap_task_details,
     _next_pending_tasks,
     _progress_marker,
+    _reset_stale_running_tasks,
     _release_abandoned,
     _task_slot_budget,
     _worker_loop,
@@ -19,7 +21,9 @@ from app.services.crawl_runner import (
     task_concurrency_limit,
 )
 from app.core.database import get_db
+from app.crawler.base import RemoteShelfBook
 from app.main import app
+from app.models import CrawlTask, Source
 from app.services.auth import get_current_user
 from app.services.sync import SyncPaused
 from app.core.config import db_pool_capacity, settings
@@ -183,6 +187,85 @@ async def test_resume_paused_task_requeues_it():
 
     assert resp.status_code == 200
     assert resp.json()["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_worker_restart_keeps_book_and_chapter_totals_across_reordered_page(session_factory):
+    async with session_factory() as db:
+        db.add(Source(id="s", name="源", plugin_name="yuedu", enabled=True))
+        db.add(CrawlTask(id="run", source="s", max_pages=3, status="pending",
+                         progress={"next_page": 3},
+                         result={"books_found": 5, "books_synced": 5, "chapters_created": 12}))
+        await db.commit()
+    first = RemoteShelfBook("a", "第一本", "风", "https://books.test/a/")
+    second = RemoteShelfBook("b", "第二本", "云", "https://books.test/b")
+    changed = RemoteShelfBook("a", "第一本", "风", "https://books.test/a#toc")
+    plugin = SimpleNamespace(discover_books=AsyncMock(side_effect=[[first, second], [second, changed]]))
+    started = asyncio.Event()
+    calls = []
+
+    async def sync_book(self, source_id, url, **kwargs):
+        calls.append(url)
+        if len(calls) == 2:
+            started.set()
+            await asyncio.Event().wait()
+        return {"book_id": url, "created_chapters": 3, "skipped_chapters": 1}
+
+    with (
+        patch("app.services.crawl_runner.SessionLocal", session_factory),
+        patch("app.services.sync.SessionLocal", session_factory),
+        patch("app.services.sync.load_source_cookie", AsyncMock(return_value=None)),
+        patch("app.services.sync.get_plugin", return_value=plugin),
+        patch("app.services.sync.SyncService.sync_book", sync_book),
+    ):
+        worker = asyncio.create_task(run_crawl_task_async("run", book_concurrency=1))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=3)
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+        await _reset_stale_running_tasks()
+        await run_crawl_task_async("run", book_concurrency=1)
+    async with session_factory() as db:
+        task = await db.get(CrawlTask, "run")
+        assert task.status == "completed"
+        assert calls == [first.url, second.url, second.url]
+        assert task.result["books_found"] == task.result["books_synced"] == 7
+        assert task.result["chapters_created"] == 18 and task.result["chapters_skipped"] == 2
+
+
+@pytest.mark.asyncio
+async def test_page_batch_stops_on_repeated_catalog_after_worker_yields(session_factory):
+    async with session_factory() as db:
+        db.add(Source(id="s", name="源", plugin_name="yuedu", enabled=True))
+        db.add(CrawlTask(id="run", source="s", max_pages=0, status="pending"))
+        await db.commit()
+    books = [RemoteShelfBook(key, key, "风", f"https://books.test/{key}") for key in ("a", "b")]
+    plugin = SimpleNamespace(discover_books=AsyncMock(side_effect=[books, books[::-1]]))
+    with (
+        patch.object(settings, "SYNC_PAGE_BATCH_SIZE", 1),
+        patch.object(settings, "SYNC_BATCH_INTERVAL_MS", 0),
+        patch("app.services.crawl_runner.SessionLocal", session_factory),
+        patch("app.services.sync.SessionLocal", session_factory),
+        patch("app.services.sync.load_source_cookie", AsyncMock(return_value=None)),
+        patch("app.services.sync.get_plugin", return_value=plugin),
+        patch("app.services.sync.SyncService.sync_book", AsyncMock(return_value={"book_id": "book"})) as fetch,
+    ):
+        first = await run_crawl_task_async("run", book_concurrency=1)
+        assert first["status"] == "queued"
+        await run_crawl_task_async("run", book_concurrency=1)
+    async with session_factory() as db:
+        task = await db.get(CrawlTask, "run")
+        assert task.status == "completed"
+        assert task.result["books_synced"] == fetch.await_count == 2
+
+
+def test_task_detail_limit_keeps_chapter_errors_and_one_accurate_summary():
+    failed = {"url": "a", "synced": True, "failed_chapters": [{"error": "timeout"}]}
+    first = _cap_task_details([failed, {"url": "b"}, {"url": "c"}], limit=2)
+    final = _cap_task_details([*first, {"url": "d"}, {"url": "e"}], limit=2)
+    assert final[:2] == [failed, {"url": "e"}]
+    assert len(final) == 3 and final[-1]["omitted"] == 3
 
 
 @pytest.mark.asyncio

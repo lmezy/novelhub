@@ -26,11 +26,28 @@ async def locked_global_ratings(db: AsyncSession, ids: list[str], title: str) ->
     return {book_id: rating for book_id, name, rating in rows.all() if normalize_title(name) == key}
 
 
-async def apply_global_ratings(db: AsyncSession, ratings: dict[str, bool]) -> set[str]:
-    """Change only the two reserved tags, in the caller's review transaction."""
-    affected = set()
+async def set_rating_tags(db: AsyncSession, ids: list[str], is_r18: bool) -> None:
+    """Keep exactly one classification tag, preserving genres and custom tags."""
+    if not ids:
+        return
     tags = TagRepository(db)
-    for value, label, opposite in ((False, "all-ages", "r18"), (True, "r18", "all-ages")):
+    label, opposite = ("r18", "all-ages") if is_r18 else ("all-ages", "r18")
+    tag = await tags.get_or_create(label)
+    for start in range(0, len(ids), 500):
+        batch = ids[start:start + 500]
+        await db.execute(
+            delete(BookTag).where(
+                BookTag.book_id.in_(batch),
+                BookTag.tag_id.in_(select(Tag.id).where(Tag.name == opposite)),
+            )
+        )
+        await tags.link_books([(key, tag.id) for key in batch])
+
+
+async def apply_global_ratings(db: AsyncSession, ratings: dict[str, bool]) -> set[str]:
+    """Apply review decisions in the same transaction as the reserved tags."""
+    affected = set()
+    for value in (False, True):
         ids = [key for key, rating in ratings.items() if rating == value]
         if not ids:
             continue
@@ -39,17 +56,8 @@ async def apply_global_ratings(db: AsyncSession, ratings: dict[str, bool]) -> se
             .values(is_r18=value).returning(Book.id)
         )
         book_ids = sorted(rows.all())
-        if not book_ids:
-            continue
         affected.update(book_ids)
-        await db.execute(
-            delete(BookTag).where(
-                BookTag.book_id.in_(book_ids),
-                BookTag.tag_id.in_(select(Tag.id).where(Tag.name == opposite)),
-            )
-        )
-        tag = await tags.get_or_create(label)
-        await tags.link_books([(key, tag.id) for key in book_ids])
+        await set_rating_tags(db, book_ids, value)
     return affected
 
 
@@ -69,6 +77,7 @@ async def refresh_rating_index(db: AsyncSession, book_ids: set[str]) -> None:
             await asyncio.to_thread(
                 search_service.reconcile_chapter_labels, book.id, doc["tags"], doc["category_names"],
                 book_author=doc["author"], book_title=doc["title"], is_r18=doc["is_r18"],
+                source_id=doc["source_id"], owner_id=doc["owner_id"], is_public=doc["is_public"],
             )
         except Exception as exc:
             logger.warning("Could not refresh indexed rating for book {}: {}", book.id, exc)

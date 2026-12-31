@@ -99,8 +99,7 @@ async def update_tag(
             .where(BookCustomTag.custom_tag_id == tag_id)
             .distinct()
         )
-        for (book_id,) in rows.all():
-            await refresh_book_search_tags(db, str(book_id))
+        await refresh_book_search_tags(db, [str(book_id) for (book_id,) in rows.all()])
         return result
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -122,8 +121,7 @@ async def remove_tag_definition(
         )
         affected_book_ids = [str(book_id) for (book_id,) in rows.all()]
         await delete_custom_tag(db, tag_id, user)
-        for book_id in affected_book_ids:
-            await refresh_book_search_tags(db, book_id)
+        await refresh_book_search_tags(db, affected_book_ids)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:

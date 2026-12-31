@@ -3,6 +3,7 @@ import json
 import re
 
 import time
+from threading import Lock
 
 
 
@@ -484,6 +485,7 @@ class SearchService(SearchIndexMixin):
         self.client = meilisearch.Client(settings.MEILI_HOST, settings.MEILI_KEY)
 
         self._chapter_buffer: list[dict] = []
+        self._chapter_buffer_lock = Lock()
 
         self._ensured: set[str] = set()
 

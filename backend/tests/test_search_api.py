@@ -2,14 +2,29 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
+from app.core.database import get_db
 from app.main import app
+from app.models import Book
 from app.services.auth import get_current_user_or_token
 
 
+@pytest_asyncio.fixture
+async def search_book(session_factory):
+    async with session_factory() as db:
+        db.add(Book(id="b1", title="西游记"))
+        await db.commit()
+        app.dependency_overrides[get_db] = lambda: db
+        try:
+            yield
+        finally:
+            app.dependency_overrides.pop(get_db, None)
+
+
 @pytest.mark.asyncio
-async def test_advanced_search_endpoint_returns_hits():
+async def test_advanced_search_endpoint_returns_hits(search_book):
     async def fake_user():
         return SimpleNamespace(id="user-1", role="super_admin")
 
@@ -46,7 +61,7 @@ async def test_advanced_search_endpoint_returns_hits():
 
 
 @pytest.mark.asyncio
-async def test_legacy_search_endpoint_still_returns_hits():
+async def test_legacy_search_endpoint_still_returns_hits(search_book):
     async def fake_user():
         return SimpleNamespace(id="user-1", role="super_admin")
 

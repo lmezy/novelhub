@@ -1,0 +1,15 @@
+# Compose builds the API with ./backend as its own context.
+.env
+.env.*
+**/.env
+**/.env.*
+storage
+logs
+tests
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.venv
+venv
