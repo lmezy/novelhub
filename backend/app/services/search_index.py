@@ -17,7 +17,7 @@ from loguru import logger
 
 from app.core.clock import naive_now
 from app.core.config import settings
-from app.services.book_kind import KIND_NOVEL, normalize_kind
+from app.services.book_kind import normalize_kind
 from app.services.search_ngrams import (
     GRAM_FIELD_FOR_BOOK,
     GRAM_FIELD_FOR_CHAPTER,
@@ -151,6 +151,25 @@ def rebuild_in_progress() -> bool:
     (2026-10-22).
     """
     return bool(read_rebuild_progress().get("running"))
+
+
+def book_index_document(book) -> dict:
+    """Build one document from a book with author, category and tag relations loaded."""
+    return {
+        "id": book.id,
+        "title": book.title,
+        "author": book.author_name or "",
+        "description": book.description or "",
+        "status": book.status or "",
+        "source_id": book.source_id or "",
+        "author_id": book.author_id or "",
+        "is_r18": book.is_r18,
+        "owner_id": book.owner_id or None,
+        "is_public": bool(book.is_public),
+        "tags": list(dict.fromkeys([*book.tag_names, *book.custom_tag_names])),
+        "category_names": book.category_names,
+        "kind": normalize_kind(book.kind),
+    }
 
 
 class SearchIndexMixin:
@@ -381,20 +400,22 @@ class SearchIndexMixin:
 
     def reconcile_chapter_labels(
         self, book_id: str, tags: list[str], categories: list[str], *, book_author: str | None = None,
+        book_title: str | None = None, is_r18: bool | None = None,
     ) -> None:
         """Correct metadata on already indexed chapters without re-indexing their bodies."""
         self._ensure_index(self.INDEX_CHAPTERS)
         index = self.client.index(self.INDEX_CHAPTERS)
         offset = 0
         tag_set, category_set = set(tags), set(categories)
-        author_fields = (
-            {"book_author": book_author, "book_author_grams": field_grams(book_author)}
-            if book_author is not None else {}
-        )
+        credits = {
+            field: (value, field_grams(value))
+            for field, value in (("book_author", book_author), ("book_title", book_title))
+            if value is not None
+        }
         while True:
             docs = index.get_documents({
                 "filter": f"book_id = {json.dumps(book_id)}",
-                "fields": ["id", "tags", "category_names", "book_author"],
+                "fields": ["id", "tags", "category_names", *credits, "is_r18"],
                 "offset": offset, "limit": self.KIND_BACKFILL_BATCH,
             }).results
             changes = []
@@ -403,8 +424,12 @@ class SearchIndexMixin:
                 if (set(getattr(doc, "tags", []) or []) != tag_set
                         or set(getattr(doc, "category_names", []) or []) != category_set):
                     update.update(tags=tags, category_names=categories)
-                if author_fields and getattr(doc, "book_author", None) != book_author:
-                    update.update(author_fields)
+                for field, (value, grams) in credits.items():
+                    if getattr(doc, field, None) != value:
+                        update[field] = value
+                        update[f"{field}_grams"] = grams
+                if is_r18 is not None and getattr(doc, "is_r18", None) != is_r18:
+                    update["is_r18"] = is_r18
                 if update:
                     changes.append({"id": doc.id, **update})
             if changes:
@@ -707,7 +732,8 @@ class SearchIndexMixin:
 
         async def _rebuild():
             from app.core.database import SessionLocal
-            from app.models import Book, BookCustomTag, Chapter, CustomTag
+            from app.models import Book, Chapter
+            from sqlalchemy.orm import load_only, selectinload
             from app.services.storage import BookStorage
             from sqlalchemy import func, select
 
@@ -736,10 +762,11 @@ class SearchIndexMixin:
 
                 # Totals first: the progress bar needs a denominator before the
                 # first batch, and counting is cheap compared to reading files.
-                books_total = int(await db.scalar(select(func.count(Book.id))) or 0)
-                chapters_total = int(
-                    await db.scalar(select(func.count(Chapter.id))) or 0
-                )
+                visible = Book.hidden.is_(False)
+                books_total = int(await db.scalar(select(func.count(Book.id)).where(visible)) or 0)
+                chapters_total = int(await db.scalar(
+                    select(func.count(Chapter.id)).join(Book, Book.id == Chapter.book_id).where(visible)
+                ) or 0)
                 publish(
                     force=True, phase="books",
                     books_total=books_total, books_done=0,
@@ -749,61 +776,51 @@ class SearchIndexMixin:
                     message=f"正在写入书籍 0 / {books_total}",
                 )
 
-                # Quarantined books are not searchable and their chapters are skipped.
-                books = (
-                    await db.scalars(select(Book).where(Book.hidden == False))  # noqa: E712
-                ).unique().all()
-                custom_rows = await db.execute(
-                    select(BookCustomTag.book_id, CustomTag.name)
-                    .join(CustomTag, BookCustomTag.custom_tag_id == CustomTag.id)
-                )
-                custom_tag_map: dict[str, list[str]] = {}
-                for book_id, name in custom_rows.all():
-                    custom_tag_map.setdefault(str(book_id), []).append(name)
+                async def pages(query, key, size):
+                    # Keyset pagination bounds ORM memory. Release the DB connection
+                    # before disk reads and backpressure waits on the search engine.
+                    last_id = None
+                    while True:
+                        check_stop()
+                        page = query if last_id is None else query.where(key > last_id)
+                        rows = (await db.scalars(page.order_by(key).limit(size))).unique().all()
+                        await db.commit()
+                        if not rows:
+                            return
+                        last_id = rows[-1].id
+                        yield rows
+                        if len(rows) < size:
+                            return
+
                 book_meta: dict[str, dict] = {}
-                book_batch: list[dict] = []
-                for book in books:
-                    check_stop()
-                    tags = list(
-                        dict.fromkeys(
-                            [*book.tag_names, *custom_tag_map.get(book.id, [])]
-                        )
-                    )
-                    doc = {
-                        "id": book.id,
-                        "title": book.title,
-                        "author": book.author_name or "",
-                        "description": book.description or "",
-                        "status": book.status or "",
-                        "source_id": book.source_id or "",
-                        "author_id": book.author_id or "",
-                        "is_r18": book.is_r18,
-                        "owner_id": book.owner_id or None,
-                        "is_public": bool(book.is_public),
-                        "tags": tags,
-                        "category_names": book.category_names,
-                        "kind": normalize_kind(book.kind),
-                    }
-                    book_meta[book.id] = doc
-                    book_batch.append(doc)
-                    if len(book_batch) >= self.BOOK_BUFFER_SIZE:
-                        self._add_documents(self.INDEX_BOOKS, book_batch)
-                        result["books"] += len(book_batch)
-                        book_batch = []
-                        await self.wait_for_engine(should_stop)
-                        publish(
-                            books_done=result["books"],
-                            documents_done=result["books"],
-                            message=f"正在写入书籍 {result['books']} / {books_total}",
-                        )
-                if book_batch:
-                    self._add_documents(self.INDEX_BOOKS, book_batch)
+                books = select(Book).options(selectinload(Book.tags)).where(visible)
+                async for rows in pages(books, Book.id, self.BOOK_BUFFER_SIZE):
+                    book_batch = []
+                    for book in rows:
+                        doc = book_index_document(book)
+                        doc.update(book_gram_fields(doc))
+                        book_batch.append(doc)
+                        # Keep only shared chapter fields, never descriptions or ORM rows.
+                        book_meta[book.id] = {
+                            "book_title": doc["title"],
+                            "book_author": doc["author"],
+                            "book_title_grams": doc["title_grams"],
+                            "book_author_grams": doc["author_grams"],
+                            "is_r18": doc["is_r18"],
+                            "owner_id": doc["owner_id"],
+                            "is_public": doc["is_public"],
+                            "tags": doc["tags"],
+                            "category_names": doc["category_names"],
+                            "kind": doc["kind"],
+                        }
+                    await asyncio.to_thread(self._add_documents, self.INDEX_BOOKS, book_batch)
                     result["books"] += len(book_batch)
                     publish(
-                        force=True, books_done=result["books"],
-                        documents_done=result["books"],
-                        message=f"书籍完成（{result['books']}），开始写章节…",
+                        books_done=result["books"], documents_done=result["books"],
+                        message=f"正在写入书籍 {result['books']} / {books_total}",
                     )
+                    if len(book_batch) == self.BOOK_BUFFER_SIZE:
+                        await self.wait_for_engine(should_stop)
 
                 publish(
                     force=True, phase="chapters",
@@ -811,61 +828,56 @@ class SearchIndexMixin:
                     documents_done=result["books"],
                     message=f"正在写入章节 0 / {chapters_total}",
                 )
-                chapters = (await db.scalars(select(Chapter))).unique().all()
-                batch: list[dict] = []
-                for chapter in chapters:
-                    if len(batch) == 0:
-                        # Checked once per batch, not per document: reading the
-                        # cancel flag on every chapter would be 718 000 file
-                        # reads.
-                        check_stop()
-                    meta = book_meta.get(chapter.book_id) or {}
-                    content = ""
-                    if chapter.content_path:
-                        try:
-                            content = storage.read_chapter(chapter.content_path)
-                        except Exception:
-                            content = ""
-                    batch.append({
-                        "id": chapter.id,
-                        "book_id": chapter.book_id,
-                        "title": chapter.title or "",
-                        "chapter_number": chapter.chapter_number or 0,
-                        "book_title": meta.get("title", ""),
-                        "book_author": meta.get("author", ""),
-                        "content": content[: self.content_index_limit()],
-                        "is_r18": bool(meta.get("is_r18", False)),
-                        "owner_id": meta.get("owner_id"),
-                        "is_public": bool(meta.get("is_public", False)),
-                        "tags": meta.get("tags") or [],
-                        "category_names": meta.get("category_names") or [],
-                        "kind": meta.get("kind") or KIND_NOVEL,
-                        **chapter_gram_fields({
+                content_limit = self.content_index_limit()
+
+                def submit_chapters(rows):
+                    batch = []
+                    for chapter in rows:
+                        meta = book_meta.get(chapter.book_id)
+                        if meta is None:
+                            # A book added after its page was read has no visibility snapshot.
+                            continue
+                        content = ""
+                        if chapter.content_path:
+                            try:
+                                content = storage.read_chapter(chapter.content_path)
+                            except Exception:
+                                content = ""
+                        batch.append({
+                            **meta,
+                            "id": chapter.id,
+                            "book_id": chapter.book_id,
                             "title": chapter.title or "",
-                            "book_title": meta.get("title", ""),
-                            "book_author": meta.get("author", ""),
-                        }),
-                    })
-                    if len(batch) >= self.CHAPTER_BUFFER_SIZE:
+                            "title_grams": field_grams(chapter.title or ""),
+                            "chapter_number": chapter.chapter_number or 0,
+                            "content": content[:content_limit],
+                        })
+                    if batch:
                         self._add_documents(self.INDEX_CHAPTERS, batch)
-                        result["chapters"] += len(batch)
-                        batch = []
-                        await self.wait_for_engine(should_stop)
+                    return len(batch)
+
+                chapters = (
+                    select(Chapter).join(Book, Book.id == Chapter.book_id).where(visible)
+                    .options(load_only(Chapter.id, Chapter.book_id, Chapter.title,
+                                       Chapter.chapter_number, Chapter.content_path))
+                )
+                async for rows in pages(chapters, Chapter.id, self.REBUILD_PAGE_SIZE):
+                    for start in range(0, len(rows), self.CHAPTER_BUFFER_SIZE):
+                        check_stop()
+                        chunk = rows[start:start + self.CHAPTER_BUFFER_SIZE]
+                        result["chapters"] += await asyncio.to_thread(submit_chapters, chunk)
                         publish(
                             chapters_done=result["chapters"],
                             documents_done=result["books"] + result["chapters"],
-                            message=(
-                                f"正在写入章节 {result['chapters']} / {chapters_total}"
-                            ),
+                            message=f"正在写入章节 {result['chapters']} / {chapters_total}",
                         )
-                if batch:
-                    self._add_documents(self.INDEX_CHAPTERS, batch)
-                    result["chapters"] += len(batch)
-                    publish(
-                        force=True, chapters_done=result["chapters"],
-                        documents_done=result["books"] + result["chapters"],
-                        message="章节写入完成，正在收尾…",
-                    )
+                        if len(chunk) == self.CHAPTER_BUFFER_SIZE:
+                            await self.wait_for_engine(should_stop)
+                publish(
+                    force=True, chapters_done=result["chapters"],
+                    documents_done=result["books"] + result["chapters"],
+                    message="章节写入完成，正在收尾…",
+                )
 
                 # The rebuild just wrote every document, gram fields included, so
                 # the metadata search may take the gram path immediately rather
@@ -981,6 +993,7 @@ class SearchIndexMixin:
     # ``CHAPTER_BUFFER_SIZE``); a book document is ~20x smaller, so one task can
     # carry many more of them.
     BOOK_BUFFER_SIZE = 500
+    REBUILD_PAGE_SIZE = 1000
     #: Tasks the engine may still have queued before a rebuild waits for it.
     #: Keep it far below what one batch can hold: Meilisearch merges consecutive
     #: tasks, and a merged batch of thousands of chapter documents is a single
@@ -1038,16 +1051,20 @@ class SearchIndexMixin:
         return ids
 
     async def _ids_present_in_db(self, db, index_name: str, ids: list[str]) -> set[str]:
-        """Which of ``ids`` still have a source row (the rest are stale documents)."""
+        """Return IDs still backed by a visible book."""
         from sqlalchemy import select
 
         from app.models import Book, Chapter
 
         model = Book if index_name == self.INDEX_BOOKS else Chapter
+        query = select(model.id)
+        if model is Chapter:
+            query = query.join(Book, Book.id == Chapter.book_id)
+        query = query.where(Book.hidden.is_(False))
         present: set[str] = set()
         for start in range(0, len(ids), self.KIND_BACKFILL_BATCH):
             chunk = ids[start : start + self.KIND_BACKFILL_BATCH]
-            rows = (await db.execute(select(model.id).where(model.id.in_(chunk)))).all()
+            rows = (await db.execute(query.where(model.id.in_(chunk)))).all()
             present.update(str(row[0]) for row in rows)
         return present
 
@@ -1077,7 +1094,7 @@ class SearchIndexMixin:
         else:
             self.delete_chapters_from_index(orphans)
         logger.warning(
-            "{}: dropped {} stale documents that no longer have a source row",
+            "{}: dropped {} stale documents without a visible book",
             index_name,
             len(orphans),
         )
@@ -1280,16 +1297,13 @@ class SearchIndexMixin:
                         chunk = sorted(present)[start : start + self.KIND_BACKFILL_BATCH]
                         if is_books:
                             docs = await _book_docs(
-                                select(Book.id, Book.kind).where(Book.id.in_(chunk))
+                                select(Book.id, Book.kind).where(Book.id.in_(chunk), Book.hidden.is_(False))
                             )
                         else:
-                            # ``outerjoin``: a chapter whose book row is missing
-                            # still gets a kind, otherwise it stays "missing"
-                            # forever just like an orphan.
                             docs = await _chapter_docs(
                                 select(Chapter.id, Book.kind)
-                                .outerjoin(Book, Book.id == Chapter.book_id)
-                                .where(Chapter.id.in_(chunk))
+                                .join(Book, Book.id == Chapter.book_id)
+                                .where(Chapter.id.in_(chunk), Book.hidden.is_(False))
                             )
                         if docs:
                             (books_index if is_books else chapters_index).update_documents(docs)
@@ -1333,7 +1347,7 @@ class SearchIndexMixin:
                     while True:
                         docs = await _book_docs(
                             select(Book.id, Book.kind)
-                            .where(Book.id > last_id)
+                            .where(Book.id > last_id, Book.hidden.is_(False))
                             .order_by(Book.id)
                             .limit(self.KIND_BACKFILL_BATCH)
                         )
@@ -1348,7 +1362,7 @@ class SearchIndexMixin:
                         docs = await _chapter_docs(
                             select(Chapter.id, Book.kind)
                             .join(Book, Book.id == Chapter.book_id)
-                            .where(Chapter.id > last_id)
+                            .where(Chapter.id > last_id, Book.hidden.is_(False))
                             .order_by(Chapter.id)
                             .limit(self.KIND_BACKFILL_BATCH)
                         )
@@ -1498,7 +1512,7 @@ class SearchIndexMixin:
                             # (2026-10-14).  Join the table instead.
                             select(Book.id, Book.title, Author.name)
                             .outerjoin(Author, Author.id == Book.author_id)
-                            .where(Book.id > last_id)
+                            .where(Book.id > last_id, Book.hidden.is_(False))
                             .order_by(Book.id)
                             .limit(self.GRAM_BACKFILL_BATCH)
                         )
@@ -1525,18 +1539,13 @@ class SearchIndexMixin:
                         break
                     rows = (
                         await db.execute(
-                            # ``outerjoin``, not ``join``: a chapter whose book row
-                            # is missing must still receive its own ``title_grams``,
-                            # otherwise it stays "missing" for the probe forever and
-                            # the gram path can never switch on.  Such a chapter
-                            # simply gets empty book-title grams.
                             select(
                                 Chapter.id, Chapter.title,
                                 Book.title, Author.name,
                             )
-                            .outerjoin(Book, Book.id == Chapter.book_id)
+                            .join(Book, Book.id == Chapter.book_id)
                             .outerjoin(Author, Author.id == Book.author_id)
-                            .where(Chapter.id > last_id)
+                            .where(Chapter.id > last_id, Book.hidden.is_(False))
                             .order_by(Chapter.id)
                             .limit(self.GRAM_BACKFILL_BATCH)
                         )

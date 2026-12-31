@@ -1,7 +1,7 @@
 import asyncio
 import json
 import time
-from unittest.mock import MagicMock, call, call, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import requests
@@ -54,6 +54,20 @@ def test_reconcile_chapter_author_updates_only_stale_credits_and_their_grams():
     assert "book_author" in index.get_documents.call_args.args[0]["fields"]
     index.update_documents.assert_called_once_with([
         {"id": "old", "book_author": "笔名", "book_author_grams": field_grams("笔名")},
+    ])
+
+
+def test_reconcile_chapter_title_and_rating_does_not_replace_content():
+    from types import SimpleNamespace
+    service, _, index = _service_with_indexes()
+    index.get_documents.return_value.results = [
+        SimpleNamespace(id="old", book_title="旧书名", is_r18=False),
+        SimpleNamespace(id="ok", book_title="新书名", is_r18=True),
+    ]
+    with patch.object(service, "_ensure_index"):
+        service.reconcile_chapter_labels("book", [], [], book_title="新书名", is_r18=True)
+    index.update_documents.assert_called_once_with([
+        {"id": "old", "book_title": "新书名", "book_title_grams": field_grams("新书名"), "is_r18": True},
     ])
 
 
@@ -384,6 +398,69 @@ def test_chapter_buffer_flushes_in_batches():
 
 
 @pytest.mark.asyncio
+async def test_rebuild_pages_only_visible_books_and_chapters(session_factory):
+    from app.models import Author, Book, BookCustomTag, Chapter, CustomTag
+
+    async with session_factory() as db:
+        db.add(Author(id="a", name="江南"))
+        db.add_all([Book(id=str(i), title=f"星海{i}", author_id="a", hidden=i == 2,
+                         is_r18=True, owner_id="u") for i in range(4)])
+        db.add(CustomTag(id="t", owner_id="u", name="待读"))
+        db.add(BookCustomTag(book_id="0", custom_tag_id="t", user_id="u"))
+        db.add_all([Chapter(id=f"c{i}", book_id=str(i % 4), title=f"第{i}章", content_path=str(i))
+                    for i in range(8)])
+        db.add(Chapter(id="orphan", content_path="orphan"))
+        await db.commit()
+
+    service, client = _make_service()
+    service.BOOK_BUFFER_SIZE = service.REBUILD_PAGE_SIZE = 2
+    service.CHAPTER_BUFFER_SIZE = 1
+    storage = MagicMock()
+    storage.read_chapter.return_value = "正文"
+    progress = []
+    with (
+        patch("app.core.database.SessionLocal", session_factory),
+        patch("app.services.storage.BookStorage", return_value=storage),
+        patch.object(service, "wait_for_engine"),
+    ):
+        assert await service.rebuild_index(progress=progress.append) == {"books": 3, "chapters": 6}
+    assert max(item.get("documents_total", 0) for item in progress) == 9
+    assert storage.read_chapter.call_args_list == [call(str(i)) for i in (0, 1, 3, 4, 5, 7)]
+    docs = [doc for batch in client.index.return_value.add_documents.call_args_list for doc in batch.args[0]]
+    assert [doc["id"] for doc in docs] == ["0", "1", "3", "c0", "c1", "c3", "c4", "c5", "c7"]
+    assert all(doc["owner_id"] == "u" and doc["is_r18"] for doc in docs)
+    assert docs[0]["title_grams"] == docs[3]["book_title_grams"] == field_grams("星海0")
+    assert docs[0]["author_grams"] == docs[3]["book_author_grams"] == field_grams("江南")
+    assert docs[0]["tags"] == docs[3]["tags"] == ["待读"]
+
+
+@pytest.mark.asyncio
+async def test_index_repairs_exclude_hidden_books_and_chapters_without_a_book(session_factory):
+    from app.models import Book, Chapter
+
+    service, _ = _make_service()
+    async with session_factory() as db:
+        db.add_all([Book(id="a", title="旧书", hidden=True), Book(id="b", title="新书")])
+        db.add_all([Chapter(id="1", book_id="a"), Chapter(id="2", book_id="b"), Chapter(id="3")])
+        await db.commit()
+        assert await service._ids_present_in_db(db, "books", ["a", "b"]) == {"b"}
+        assert await service._ids_present_in_db(db, "chapters", ["1", "2", "3"]) == {"2"}
+        connection = await db.connection()
+        await connection.run_sync(lambda conn: conn.connection.create_function("pg_try_advisory_lock", 1, lambda _: 1))
+
+    with (
+        patch("app.core.database.SessionLocal", session_factory),
+        patch("app.services.search_index.rebuild_in_progress", return_value=False),
+        patch.object(settings, "MEILI_GRAM_BACKFILL_CHAPTERS", True),
+        patch.object(service, "missing_document_ids", return_value=[]),
+        patch.object(service, "index_missing_grams", return_value=False),
+    ):
+        for repair in (service.sync_book_kinds, service.sync_book_grams):
+            result = await repair(force=True)
+            assert (result["books"], result["chapters"]) == (1, 1)
+
+
+@pytest.mark.asyncio
 async def test_rebuild_index_sends_books_in_one_batch_not_one_task_each():
     """One ``add_documents`` task per book took the engine hours.
 
@@ -410,6 +487,7 @@ async def test_rebuild_index_sends_books_in_one_batch_not_one_task_each():
             owner_id=None,
             is_public=True,
             tag_names=[],
+            custom_tag_names=[],
             category_names=[],
             kind="novel",
         )
@@ -454,9 +532,8 @@ async def test_rebuild_index_sends_books_in_one_batch_not_one_task_each():
             self._calls += 1
             return FakeResult(books if self._calls == 1 else chapters)
 
-        async def execute(self, _statement):
-            # The custom-tag join; no rows is fine here.
-            return FakeResult([])
+        async def commit(self):
+            pass
 
     storage = MagicMock()
     # Longer than the cap on purpose: the rebuild must truncate what it hands

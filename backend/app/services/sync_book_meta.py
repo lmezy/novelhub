@@ -4,15 +4,14 @@ Split out of ``sync.py``: title/author/tag/category lookups and the global
 R18-conflict bookkeeping that ``SyncService`` uses while syncing.
 """
 
-import asyncio
+from uuid import uuid4
 
 from sqlalchemy import select
-from sqlalchemy.orm import selectinload
-from sqlalchemy.orm import selectinload
+from sqlalchemy.exc import MissingGreenlet
+from sqlalchemy.orm import lazyload, load_only
 
 from loguru import logger
 
-from app.core.clock import naive_now
 from app.models import (
     Author,
     Book,
@@ -21,62 +20,31 @@ from app.models import (
     BookTag,
     Category,
     CustomTag,
+    Source,
     SourceChange,
     Tag,
+    User,
 )
-from app.services.book_kind import normalize_kind
-from app.services.book_title import normalized_title_sql
-from app.services.search import search_service
+from app.services.book_rating import apply_global_ratings, locked_global_ratings, refresh_rating_index
+from app.services.book_title import normalize_title, normalized_title_sql
 
 
 class SyncBookMetaMixin:
     async def _find_same_title_books(self, book: Book) -> list[Book]:
-        """Find other source books with the same normalized title.
-
-        The title comparison runs in the database: this helper is called at the
-        end of *every* global book sync, and doing the normalisation in Python
-        meant loading the whole ``books`` table (with its eager tag/category
-        loads) each time -- ~10 s per call on a 24k-book library, which also
-        showed up as the crawler pinning a CPU core.
-        """
-        normalized = self._normalize_title_for_match(book.title)
+        """Compare in SQL without loading chapters, authors or tag relationships."""
+        normalized = normalize_title(book.title)
         if not normalized:
             return []
         rows = await self.db.scalars(
             select(Book)
-            .options(selectinload(Book.tags))
+            .options(lazyload("*"), load_only(Book.id, Book.title, Book.is_r18))
             .where(
-                Book.id != book.id,
-                Book.source_id.is_not(None),
+                Book.id != book.id, Book.source_id.is_not(None),
+                Book.owner_id.is_(None), Book.hidden.is_(False),
                 normalized_title_sql(Book.title) == normalized,
             )
         )
-        return [
-            b
-            for b in rows.all()
-            if self._normalize_title_for_match(b.title) == normalized
-        ]
-
-    async def _find_same_title_books_by_id(self, book_id: str) -> list[Book]:
-        """Same-title lookup that survives an expired ``Book`` instance."""
-        trigger_title = await self._book_column(book_id, Book.title) or ""
-        normalized = self._normalize_title_for_match(trigger_title)
-        if not normalized:
-            return []
-        rows = await self.db.scalars(
-            select(Book)
-            .options(selectinload(Book.tags))
-            .where(
-                Book.id != book_id,
-                Book.source_id.is_not(None),
-                normalized_title_sql(Book.title) == normalized,
-            )
-        )
-        return [
-            b
-            for b in rows.all()
-            if self._normalize_title_for_match(b.title) == normalized
-        ]
+        return [b for b in rows.all() if normalize_title(b.title) == normalized]
 
     async def _book_column(self, book_id: str, column):
         """Read one ``books`` column without touching an ORM instance."""
@@ -84,109 +52,66 @@ class SyncBookMetaMixin:
             select(column).where(Book.id == book_id)
         )
 
-    async def _handle_global_r18_conflicts(self, book_id: str) -> None:
-        """Mark same-title global books as R18 and queue admin confirmation.
-
-        Takes the book id rather than the instance: every caller reaches here
-        after chapter ``rollback()`` calls that expired the ``Book`` object,
-        and even reading ``book.title`` synchronously could raise
-        ``MissingGreenlet``.
-        """
-        trigger_title = await self._book_column(book_id, Book.title) or ""
-        trigger_source_id_value = await self._book_column(book_id, Book.source_id)
-        same = await self._find_same_title_books_by_id(book_id)
-        ids = {b.id for b in same}
-        ids.add(book_id)
-        books = [
-            b
-            for b in (
-            (await self.db.scalars(
-                select(Book)
-                .options(selectinload(Book.tags), selectinload(Book.categories))
-                .where(Book.id.in_(ids))
-            )).all()
-            )
-            if b.owner_id is None
-        ]
-        has_r18 = any(b.is_r18 for b in books)
-        has_non_r18 = any(not b.is_r18 for b in books)
-        if not (has_r18 and has_non_r18):
+    async def _handle_global_r18_conflicts(self, book: Book, source: Source) -> None:
+        """Resolve a cross-source rating before publishing this book's metadata."""
+        peers = await self._find_same_title_books(book)
+        if not any(peer.is_r18 != book.is_r18 for peer in peers):
             return
 
-        original_r18 = {b.id: b.is_r18 for b in books}
-        changed = False
-        for b in books:
-            if not b.is_r18:
-                b.is_r18 = True
-                changed = True
-        if changed:
+        # Re-read the group under ordered row locks. Concurrent source workers
+        # must agree on the initial ratings and create only one review.
+        ids = [book.id, *(peer.id for peer in peers)]
+        title_key = normalize_title(book.title)
+        original = await locked_global_ratings(self.db, ids, book.title)
+        if book.id not in original or len(set(original.values())) < 2:
+            if book.id in original:
+                book.is_r18 = original[book.id]
             await self.db.commit()
-
-        pending = list(
-            (
-                await self.db.scalars(
-                    select(SourceChange).where(
-                        SourceChange.action == "confirm_r18",
-                    )
-                )
-            ).all()
-        )
-        for change in pending:
-            data = change.source_data or {}
-            if data.get("title") == trigger_title:
-                return
-            if set(data.get("book_ids") or []).intersection(ids):
-                return
-
-        submitter_id = None
-        trigger_source_id = trigger_source_id_value
-        if trigger_source_id:
-            source = await self.db.get(Source, trigger_source_id)
-            if source is not None:
-                submitter_id = source.submitter_id
-        if not submitter_id:
-            submitter_id = await self.db.scalar(
-                select(User.id)
-                .where(User.role.in_(("admin", "super_admin")))
-                .limit(1)
-            )
-        if not submitter_id:
             return
 
-        self.db.add(SourceChange(
-            id=str(uuid4()),
-            user_id=submitter_id,
-            action="confirm_r18",
-            source_id=trigger_source_id,
-            source_data={
-                "kind": "book_r18_conflict",
-                "title": trigger_title,
-                "book_ids": [b.id for b in books],
-                "original_r18": original_r18,
-            },
-            status="pending",
-        ))
-        await self.db.commit()
+        reviews = await self.db.scalars(
+            select(SourceChange).options(lazyload(SourceChange.user))
+            .where(
+                SourceChange.action == "confirm_r18",
+                normalized_title_sql(SourceChange.source_data["title"].as_string()) == title_key,
+            ).order_by(SourceChange.created_at.desc())
+        )
+        for review in reviews.all():
+            data = review.source_data or {}
+            previous_ids = set(data.get("book_ids") or [])
+            if review.status == "pending" and previous_ids.intersection(original):
+                # Never replace the original ratings with the temporary restriction.
+                before = {**original, **(data.get("original_r18") or {})}
+                review.source_data = {
+                    **data, "book_ids": sorted(previous_ids.union(original)), "original_r18": before,
+                }
+                break
+            if previous_ids == original.keys():
+                if review.status == "approved":
+                    break
+                if review.status == "rejected" and data.get("original_r18") == original:
+                    await self.db.commit()
+                    return
+        else:
+            submitter_id = source.submitter_id or await self.db.scalar(
+                select(User.id).where(User.role.in_(("admin", "super_admin"))).order_by(User.id).limit(1)
+            )
+            if submitter_id:
+                self.db.add(SourceChange(
+                    id=str(uuid4()), user_id=submitter_id, action="confirm_r18", source_id=source.id,
+                    source_data={
+                        "kind": "book_r18_conflict", "title": book.title,
+                        "book_ids": list(original), "original_r18": original,
+                    },
+                    status="pending",
+                ))
+            else:
+                logger.warning("No submitter or administrator for rating conflict on book {}", book.id)
 
-        for b in books:
-            try:
-                await asyncio.to_thread(search_service.index_book, {
-                    "id": b.id,
-                    "title": await self._book_column(b.id, Book.title) or "",
-                    "author": await self._book_author_name(b.author_id),
-                    "description": await self._book_column(b.id, Book.description) or "",
-                    "status": await self._book_column(b.id, Book.status) or "",
-                    "source_id": await self._book_column(b.id, Book.source_id) or "",
-                    "author_id": b.author_id or "",
-                    "is_r18": b.is_r18,
-                    "owner_id": None,
-                    "is_public": bool(b.is_public),
-                    "tags": await self._book_tag_names(b.id),
-                    "category_names": await self._book_category_names(b.id),
-                    "kind": normalize_kind(await self._book_column(b.id, Book.kind)),
-                })
-            except Exception:
-                continue
+        affected = await apply_global_ratings(self.db, dict.fromkeys(original, True))
+        await self.db.commit()
+        # The caller is about to publish this book and its new chapters.
+        await refresh_rating_index(self.db, affected - {book.id})
 
     async def _book_tag_names(self, book_id: str) -> list[str]:
         """Load tag names without triggering a sync lazy-load on ORM objects."""

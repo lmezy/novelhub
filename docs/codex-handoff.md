@@ -3167,3 +3167,10 @@ YueDu 的 `book.py` 移除了章节目录的 20 页截断。任务在翻目录�
 - 旧解析会挑最短的作者，把作者字段值、站点分类菜单和推荐栏当标签。YueDu 的 `parsing.py`、`book.py`、`explore.py` 现在限定书页信息范围，按作品署名和字段边界取值。`services/book_metadata.py` 统一清理书源字段，`sync.py` 在详情缺少有效值时使用列表或旧记录。
 - `auto_categorize.py` 优先匹配标签中的题材，减少简介里的普通词和歧义词引起的误分。`search_index.py` 在重新同步时更新已有章节的作者和检索用的字符组合，保留章节正文。
 - 更新 backend、crawler 后按[全站同步](full-site-sync.md)重新同步目标书籍，无数据库迁移。在 `backend` 运行 `python -m pytest -q`。重点用例见 `test_source_metadata.py`、`test_auto_categorize.py`、`test_resync_quality.py` 和 `test_search_service.py`。
+
+## 书架同步、同名书分级与索引重建
+
+- `sync.py` 修复单页发现错误分支和书架回滚后读取失效对象的问题。书源标签批量查找、按差异写入。封面复用同时核对书籍、地址和文件头。下载失败保留可用的旧图。
+- `sync_book_meta.py` 和 `book_rating.py` 在提交搜索文档前处理同名全局书分级冲突。同步和审批按相同顺序锁定书籍，分级与保留标签一同提交。审批结果更新书籍和旧章节索引。后台审批页按动作区分冲突与删除申请。
+- `search_index.py` 按主键分页重建，索引批次之间释放数据库连接，复用书名与作者的检索字段。隔离书和没有所属书籍的章节不计入进度，重建与启动补写均跳过这些记录。
+- 更新 backend、crawler、frontend，无数据库迁移。详见[全站同步](full-site-sync.md)。回归用例在 `test_sync_maintenance.py`、`test_resync_quality.py` 和 `test_search_service.py`。前端构建后运行 `python tests/ux_regression.py` 检查审批页面。

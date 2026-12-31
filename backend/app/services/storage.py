@@ -286,7 +286,7 @@ class BookStorage:
         return path
 
     @staticmethod
-    def _image_extension(data: bytes) -> str:
+    def _image_extension(data: bytes, *, fallback: str = "jpg") -> str:
         if data.startswith(b"\xff\xd8\xff"):
             return "jpg"
         if data.startswith(b"\x89PNG"):
@@ -297,13 +297,34 @@ class BookStorage:
             return "webp"
         if data.lstrip().startswith(b"<svg"):
             return "svg"
-        return "jpg"
+        return fallback
+
+    @classmethod
+    def _cover_extension(cls, data: bytes) -> str:
+        if data[4:12] in (b"ftypavif", b"ftypavis"):
+            return "avif"
+        return cls._image_extension(data, fallback="")
+
+    def has_source_cover(self, book_id: str, relative_path: str) -> bool:
+        """Only reuse the source file belonging to this book."""
+        stem = safe_segment(book_id)
+        for extension in ("jpg", "png", "gif", "webp", "svg", "avif"):
+            filename = f"{stem}.{extension}"
+            if relative_path == f"covers/{filename}":
+                try:
+                    with (self.cover_dir() / filename).open("rb") as image:
+                        return self._cover_extension(image.read(256)) == extension
+                except OSError:
+                    return False
+        return False
 
     def save_cover(self, book_id: str, data: bytes) -> str:
         """Save cover bytes and return a storage-relative path."""
+        extension = self._cover_extension(data)
+        if not extension:
+            raise ValueError("Invalid source cover response")
         directory = self.cover_dir()
         directory.mkdir(parents=True, exist_ok=True)
-        extension = self._image_extension(data)
         path = directory / f"{safe_segment(book_id)}.{extension}"
         _atomic_write(path, data)
         return path.relative_to(self.root.parent).as_posix()

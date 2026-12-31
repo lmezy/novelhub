@@ -4,15 +4,13 @@ from fastapi import APIRouter, Depends, HTTPException
 from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.core.clock import naive_now
 from app.core.database import get_db
-from app.models import Book, CrawlTask, Source, SourceChange, User
+from app.models import CrawlTask, Source, SourceChange, User
 from app.schemas.source_change import SourceChangeCreate, SourceChangeOut, SourceChangeReview
 from app.services.auth import get_current_user, require_admin
-from app.services.book_kind import normalize_kind
-from app.services.search import search_service
+from app.services.book_rating import apply_global_ratings, locked_global_ratings, refresh_rating_index
 from app.services.source_patch import apply_source_patch
 
 router = APIRouter(prefix="/source-changes", tags=["source-changes"])
@@ -133,6 +131,15 @@ async def review_change(
     change = await db.get(SourceChange, change_id)
     if change is None:
         raise HTTPException(status_code=404, detail="Change not found")
+    rating_books = {}
+    if change.action == "confirm_r18" and change.source_data:
+        # Match the sync worker's lock order. Another source may have joined the
+        # review, or a book may have changed title or become private.
+        data = change.source_data
+        rating_books = await locked_global_ratings(db, data.get("book_ids") or [], data.get("title") or "")
+        await db.refresh(change, attribute_names=["status", "source_data"], with_for_update=True)
+        if change.source_data != data:
+            raise HTTPException(status_code=409, detail="Rating conflict changed. Refresh before reviewing.")
     if change.status != "pending":
         raise HTTPException(status_code=400, detail="Change already reviewed")
 
@@ -157,73 +164,27 @@ async def review_change(
                 "Applied source update proposal {} to {}: {}",
                 change.id, change.source_id, applied,
             )
-        elif change.action == "confirm_r18" and change.source_data:
-            for book_id in change.source_data.get("book_ids") or []:
-                book = await db.scalar(
-                    select(Book)
-                    .options(selectinload(Book.tags), selectinload(Book.categories))
-                    .where(Book.id == book_id)
-                )
-                if book is not None:
-                    book.is_r18 = True
-                    try:
-                        search_service.index_book({
-                            "id": book.id,
-                            "title": book.title,
-                            "author": book.author_name or "",
-                            "description": book.description or "",
-                            "status": book.status or "",
-                            "source_id": book.source_id or "",
-                            "author_id": book.author_id or "",
-                            "is_r18": True,
-                            "owner_id": book.owner_id or None,
-                            "is_public": bool(book.is_public),
-                            "tags": list(book.tag_names),
-                            "category_names": list(book.category_names),
-                            "kind": normalize_kind(getattr(book, "kind", None)),
-                        })
-                    except Exception:
-                        continue
-
         change.status = "approved"
     elif payload.action == "reject":
-        if change.action == "confirm_r18" and change.source_data:
-            original = change.source_data.get("original_r18") or {}
-            for book_id, was_r18 in original.items():
-                book = await db.scalar(
-                    select(Book)
-                    .options(selectinload(Book.tags), selectinload(Book.categories))
-                    .where(Book.id == book_id)
-                )
-                if book is not None:
-                    book.is_r18 = bool(was_r18)
-                    try:
-                        search_service.index_book({
-                            "id": book.id,
-                            "title": book.title,
-                            "author": book.author_name or "",
-                            "description": book.description or "",
-                            "status": book.status or "",
-                            "source_id": book.source_id or "",
-                            "author_id": book.author_id or "",
-                            "is_r18": bool(was_r18),
-                            "owner_id": book.owner_id or None,
-                            "is_public": bool(book.is_public),
-                            "tags": list(book.tag_names),
-                            "category_names": list(book.category_names),
-                            "kind": normalize_kind(getattr(book, "kind", None)),
-                        })
-                    except Exception:
-                        continue
         change.status = "rejected"
     else:
         raise HTTPException(status_code=400, detail="Review action must be 'approve' or 'reject'")
+
+    affected = set()
+    if rating_books:
+        original = change.source_data.get("original_r18") or {}
+        ratings = (
+            dict.fromkeys(rating_books, True) if payload.action == "approve"
+            else {key: bool(original[key]) for key in rating_books if key in original}
+        )
+        affected = await apply_global_ratings(db, ratings)
 
     change.reviewer_id = reviewer.id
     change.review_note = payload.note
     change.reviewed_at = naive_now()
     await db.commit()
     await db.refresh(change)
+    await refresh_rating_index(db, affected)
     if payload.action == "approve" and change.action == "create" and change.source_data:
         await _enqueue_global_sync(db, change.source_data["id"], reviewer.id)
     return change

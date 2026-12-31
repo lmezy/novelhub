@@ -726,16 +726,15 @@ async def test_save_tags_deduplicates_duplicate_names():
     db.scalars = AsyncMock(return_value=[])
     service = SyncService(db)
 
-    tag_a = SimpleNamespace(id="t1")
-    tag_b = SimpleNamespace(id="t2")
     repo = MagicMock()
-    repo.get_or_create = AsyncMock(side_effect=[tag_a, tag_b])
+    repo.ids_for_names = AsyncMock(return_value={"r18": "t1", "xuanhuan": "t2"})
+    repo.link_books = AsyncMock()
 
     with patch("app.services.sync.TagRepository", return_value=repo):
         await service._save_tags("book1", ["r18", "R18", "xuanhuan", "r18"])
 
-    assert db.add.call_count == 2
-    assert repo.get_or_create.await_count == 2
+    repo.ids_for_names.assert_awaited_once_with({"r18", "xuanhuan"})
+    repo.link_books.assert_awaited_once_with([("book1", "t1"), ("book1", "t2")])
 
 
 def test_sync_thread_count_caps_at_legado_max():
@@ -923,7 +922,7 @@ async def test_sync_book_survives_expired_orm_after_rollback():
             "_get_or_create_book",
             AsyncMock(
                 return_value=(
-                    MagicMock(id="book-1", title="Book", is_r18=False),
+                    Book(id="book-1", title="Book", author_id="author-1", is_r18=False, hidden=False),
                     True,
                 )
             ),
@@ -1150,6 +1149,7 @@ async def test_sync_book_does_not_rewrite_other_source_tags():
         source_id="src1",
         source_book_id="https://example.com/book/1",
         title="Book",
+        is_r18=False,
     )
     other_source_book = Book(
         id="book-2",
@@ -1361,7 +1361,7 @@ async def test_sync_book_reports_chapter_progress():
         patch("app.services.sync.search_service"),
         patch("app.services.auto_categorize.AutoCategorizationService"),
         patch.object(service, "_get_or_create_author", AsyncMock(return_value=MagicMock(id="author-1"))),
-        patch.object(service, "_get_or_create_book", AsyncMock(return_value=(MagicMock(id="book-1", title="Book", is_r18=False), True))),
+        patch.object(service, "_get_or_create_book", AsyncMock(return_value=(Book(id="book-1", title="Book", author_id="author-1", is_r18=False, hidden=False), True))),
         patch.object(service, "_find_same_title_books", AsyncMock(return_value=[])),
         patch.object(service, "_book_tag_names", AsyncMock(return_value=[])),
         patch.object(service, "_save_tags", AsyncMock()),
@@ -1445,7 +1445,7 @@ async def test_sync_book_continues_after_database_error(monkeypatch):
         patch("app.services.sync.search_service"),
         patch("app.services.auto_categorize.AutoCategorizationService"),
         patch.object(service, "_get_or_create_author", AsyncMock(return_value=MagicMock(id="author-1"))),
-        patch.object(service, "_get_or_create_book", AsyncMock(return_value=(MagicMock(id="book-1", title="Book", is_r18=False), True))),
+        patch.object(service, "_get_or_create_book", AsyncMock(return_value=(Book(id="book-1", title="Book", author_id="author-1", is_r18=False, hidden=False), True))),
         patch.object(service, "_find_same_title_books", AsyncMock(return_value=[])),
         patch.object(service, "_book_tag_names", AsyncMock(return_value=[])),
         patch.object(service, "_save_tags", AsyncMock()),
@@ -1513,7 +1513,7 @@ async def test_sync_book_commits_chapter_rows_in_batches(monkeypatch):
         patch("app.services.sync.search_service"),
         patch("app.services.auto_categorize.AutoCategorizationService"),
         patch.object(service, "_get_or_create_author", AsyncMock(return_value=MagicMock(id="author-1"))),
-        patch.object(service, "_get_or_create_book", AsyncMock(return_value=(MagicMock(id="book-1", title="Book", is_r18=False), True))),
+        patch.object(service, "_get_or_create_book", AsyncMock(return_value=(Book(id="book-1", title="Book", author_id="author-1", is_r18=False, hidden=False), True))),
         patch.object(service, "_find_same_title_books", AsyncMock(return_value=[])),
         patch.object(service, "_book_tag_names", AsyncMock(return_value=[])),
         patch.object(service, "_save_tags", AsyncMock()),

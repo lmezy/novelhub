@@ -58,6 +58,7 @@ async def test_detail_credits_replace_listing_metadata_without_downloading_old_c
             args, kwargs = search.reconcile_chapter_labels.call_args
             assert set(args[1]) == {"懸疑", "推理", "all-ages", "待读"}
             assert args[2] == ["悬疑"] and kwargs["book_author"] == "竹"
+            assert kwargs["book_title"] == "远山" and kwargs["is_r18"] is False
         plugin.fetch_book.return_value = listing
         async with session_factory() as db:
             # A later page missing metadata must not wipe the corrected fields.
@@ -70,6 +71,37 @@ async def test_detail_credits_replace_listing_metadata_without_downloading_old_c
             assert book.custom_tag_names == ["待读"]
             assert await db.scalar(select(Author.id).where(Author.name == "另一人")) is None
         plugin.fetch_chapter_content.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_hidden_book_can_sync_new_chapters_without_reappearing_in_search(session_factory, tmp_path):
+    storage = BookStorage(str(tmp_path))
+    url = "https://example.test/books/7"
+    chapter = RemoteChapter(url + "/1", "第一章", url + "/1", 1)
+    detail = RemoteBook(url, "远山", "江南", None, None, [chapter], tags=["都市"])
+    plugin = SimpleNamespace(fetch_book=AsyncMock(return_value=detail), fetch_chapter_content=AsyncMock(return_value=PROSE))
+    async with session_factory() as db:
+        db.add(Source(id="source", name="test", plugin_name="yuedu", enabled=True,
+                      url=url, owner_id="reader", config={}))
+        db.add(Book(id="book", title="远山", source_id="source", source_book_id=url, owner_id="reader", hidden=True))
+        await db.commit()
+    with (
+        patch("app.services.sync.get_plugin", return_value=plugin),
+        patch("app.services.sync.load_source_cookie", AsyncMock(return_value=None)),
+        patch("app.services.sync.search_service") as search,
+        patch("app.services.sync.refresh_search_kinds", AsyncMock()) as refresh,
+    ):
+        async with session_factory() as db:
+            result = await SyncService(db, storage).sync_book("source", url)
+            assert result["created_chapters"] == 1
+        async with session_factory() as db:
+            assert (await db.get(Book, "book")).hidden
+            path = await db.scalar(select(Chapter.content_path).where(Chapter.book_id == "book"))
+            assert PROSE in storage.read_chapter(path)
+        search.index_book.assert_not_called()
+        search.buffer_chapter.assert_not_called()
+        search.reconcile_chapter_labels.assert_not_called()
+        refresh.assert_not_awaited()
 
 
 @pytest.mark.asyncio

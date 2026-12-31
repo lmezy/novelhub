@@ -684,7 +684,9 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                 book.author = await self._get_or_create_author(author_name)
                 book.author_id = book.author.id
         author_id = book.author_id
-        remote_cover_url = await self._persist_cover(book, plugin, remote_book)
+        remote_cover_url = await self._persist_cover(
+            book, plugin, remote_book, author=author_name, title=book_title, force=refetch_content,
+        )
 
         # Tags are re-derived on every sync: the source is the authority, so a
         # tag added by an earlier (buggy) extraction disappears on the next
@@ -722,6 +724,10 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         # Persist the book before chapter downloads so a later chapter failure
         # cannot leave chapters pointing at an uncommitted book row.
         await self.db.commit()
+
+        if source.owner_id is None and book.hidden is not True:
+            await self._handle_global_r18_conflicts(book, source)
+            is_r18 = book.is_r18
 
         # One book = one storage directory.  Two books that share an author and
         # a title (several sources can carry the same book) used to write the
@@ -769,7 +775,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         source_id_value = source.id
         source_owner_id = source.owner_id
         book_description_full = book.description
-        book_hidden = book.hidden
+        book_hidden = book.hidden is True
         book_values = {
             "source_id": source_id_value,
             "author_id": author_id,
@@ -779,6 +785,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
             "description": book_description_full,
             "status": book_status,
             "is_r18": book_is_r18,
+            "hidden": book_hidden,
             "owner_id": source_owner_id,
             "kind": book_kind,
         }
@@ -795,21 +802,22 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         book_is_public = bool(await self._book_column(book_id, Book.is_public))
         # The Meilisearch client is synchronous; run it off the event loop so
         # a slow engine cannot stall every other sync in this process.
-        await asyncio.to_thread(search_service.index_book, {
-            "id": book_id,
-            "title": book_title,
-            "author": author_name,
-            "description": book_description_full or "",
-            "status": book_status or "",
-            "source_id": source_id_value,
-            "author_id": author_id,
-            "is_r18": book_is_r18,
-            "owner_id": source_owner_id,
-            "is_public": book_is_public,
-            "tags": index_tags,
-            "category_names": book_category_names,
-            "kind": book_kind,
-        })
+        if not book_hidden:
+            await asyncio.to_thread(search_service.index_book, {
+                "id": book_id,
+                "title": book_title,
+                "author": author_name,
+                "description": book_description_full or "",
+                "status": book_status or "",
+                "source_id": source_id_value,
+                "author_id": author_id,
+                "is_r18": book_is_r18,
+                "owner_id": source_owner_id,
+                "is_public": book_is_public,
+                "tags": index_tags,
+                "category_names": book_category_names,
+                "kind": book_kind,
+            })
 
         image_book = SimpleNamespace(id=book_id, kind=book_kind)
         created = 0
@@ -857,6 +865,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
             refetch_content=refetch_content,
             refresh_rows=refresh_rows,
             repair_ids=repair_ids,
+            book_hidden=book_hidden,
             synopsis_catalog=synopsis_catalog,
             book_title=book_title,
         )
@@ -1095,23 +1104,24 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                     chapter.content_path = content_path
                     chapter.hash = content_hash
                     await self.db.flush()
-                    pending_index_docs.append({
-                        "id": chapter.id,
-                        "book_id": book_id,
-                        "title": chapter.title or "",
-                        "chapter_number": chapter.chapter_number,
-                        "content": self._strip_content_images(content)[
-                            : search_service.content_index_limit()
-                        ],
-                        "book_title": book_title,
-                        "book_author": book_author,
-                        "tags": index_tags,
-                        "category_names": book_category_names,
-                        "is_r18": book_is_r18,
-                        "owner_id": source_owner_id,
-                        "is_public": book_is_public,
-                        "kind": book_kind,
-                    })
+                    if not book_hidden:
+                        pending_index_docs.append({
+                            "id": chapter.id,
+                            "book_id": book_id,
+                            "title": chapter.title or "",
+                            "chapter_number": chapter.chapter_number,
+                            "content": self._strip_content_images(content)[
+                                : search_service.content_index_limit()
+                            ],
+                            "book_title": book_title,
+                            "book_author": book_author,
+                            "tags": index_tags,
+                            "category_names": book_category_names,
+                            "is_r18": book_is_r18,
+                            "owner_id": source_owner_id,
+                            "is_public": book_is_public,
+                            "kind": book_kind,
+                        })
                     if len(pending_chapters) >= commit_batch:
                         await commit_chapters()
                 except TruncatedChapterError as exc:
@@ -1140,21 +1150,22 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                     raise
                 except Exception as exc:
                     await rollback_chapters(exc)
-            await asyncio.to_thread(search_service.flush_chapters)
+            if not book_hidden:
+                await asyncio.to_thread(search_service.flush_chapters)
 
         if tail_chapter is not None:
             await _report_progress(tail_chapter)
         final_kind = await self._resolve_synced_kind(book_id, source_config, source_tags, book_kind, book_title, synopsis_catalog)
         if final_kind != book_kind:
             await self.db.commit()
-            await refresh_search_kinds([book_id])
-        if source_owner_id is None:
-            await self._handle_global_r18_conflicts(book_id)
-        if not is_new:
+            if not book_hidden:
+                await refresh_search_kinds([book_id])
+        if not is_new and not book_hidden:
             try:
                 await asyncio.to_thread(
                     search_service.reconcile_chapter_labels, book_id, index_tags,
                     book_category_names, book_author=book_author,
+                    book_title=book_title, is_r18=book_is_r18,
                 )
             except Exception as exc:
                 logger.warning("Could not refresh indexed chapter labels for {}: {}", book_id, describe_error(exc))
@@ -1249,8 +1260,10 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         await self.db.flush()
         return author
 
-    async def _persist_cover(self, book, plugin, remote_book) -> str | None:
-        """Download a remote cover, save it locally, and update book.cover."""
+    async def _persist_cover(
+        self, book, plugin, remote_book, *, author: str = "", title: str = "", force: bool = False,
+    ) -> str | None:
+        """Return the URL corresponding to the cover actually saved."""
         cover_url = str(getattr(remote_book, "cover_url", "") or "").strip()
         if not cover_url or not self._is_http_url(cover_url):
             return None
@@ -1259,31 +1272,31 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
             # That is not a usable cover and cannot fit the books.cover column.
             return None
 
+        cached = book.cover and self.storage.has_source_cover(book.id, book.cover)
+        cached_url = None
+        if cached:
+            ref = BookRef(book.id, book.source_id or "", book.source_book_id or "")
+            meta = self.storage.read_metadata(self.storage.book_dir(author, title, ref)) or {}
+            if meta.get("book_id") == book.id and meta.get("cover") == book.cover:
+                cached_url = meta.get("cover_url")
+                if not force and cached_url == cover_url:
+                    return cover_url
+
         fetch = getattr(plugin, "fetch_cover", None)
-        if not callable(fetch):
-            book.cover = cover_url
-            return cover_url
+        if callable(fetch):
+            try:
+                result = await fetch(cover_url)
+                data = result[0] if isinstance(result, tuple) else result
+                if data:
+                    book.cover = self.storage.save_cover(book.id, data)
+                    return cover_url
+            except Exception as exc:
+                logger.warning("Could not refresh cover for {}: {}", book.id, describe_error(exc))
 
-        try:
-            result = await fetch(cover_url)
-            data = result[0] if isinstance(result, tuple) else result
-        except Exception as exc:
-            logger.warning("Failed to fetch cover {}: {}", cover_url, describe_error(exc))
-            book.cover = cover_url
-            return cover_url
-
-        if not data:
-            book.cover = cover_url
-            return cover_url
-
-        try:
-            local_path = self.storage.save_cover(book.id, data)
-        except Exception as exc:
-            logger.warning("Failed to save cover for {}: {}", book.id, exc)
-            book.cover = cover_url
-            return cover_url
-
-        book.cover = local_path
+        # Keep the previous URL paired with its file so a changed URL retries.
+        if cached:
+            return cached_url
+        book.cover = cover_url
         return cover_url
 
     async def _get_or_create_book(
@@ -1348,6 +1361,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         repair_ids: set[str] | None = None,
         synopsis_catalog: dict[bytes, str] | None = None,
         book_title: str = "",
+        book_hidden: bool = False,
     ) -> set[str]:
         """Return existing source chapter ids, upgrading legacy numeric ids to URLs.
 
@@ -1492,7 +1506,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         await self.db.flush()
         if moved or upgraded or stale_ids:
             await self.db.commit()
-        if moved:
+        if moved and not book_hidden:
             try:
                 await asyncio.to_thread(search_service.update_chapter_numbers, moved)
             except Exception as exc:
@@ -1750,7 +1764,8 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         if stored_cookie is None:
             raise ValueError(f"No cookie found for source '{source_id}'")
 
-        config = source.config if source.plugin_name == 'yuedu' else None
+        # A failed book rolls back the session and expires the Source instance.
+        owner_id = source.owner_id
         plugin = self._source_plugin(source)
         cookie_data = safe_decrypt_cookie(stored_cookie)
         plugin.set_cookie(cookie_data)
@@ -1771,18 +1786,21 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                 })
                 continue
             try:
-                result = await self.sync_book(source_id, shelf_book.url)
-                if source.owner_id and result.get("book_id"):
+                result = await self.sync_book(
+                    source_id, shelf_book.url,
+                    discovery_author=shelf_book.author, discovery_tags=shelf_book.tags,
+                )
+                if owner_id and result.get("book_id"):
                     existing_favorite = await self.db.scalar(
                         select(BookFavorite).where(
-                            BookFavorite.user_id == source.owner_id,
+                            BookFavorite.user_id == owner_id,
                             BookFavorite.book_id == result["book_id"],
                         )
                     )
                     if existing_favorite is None:
                         self.db.add(BookFavorite(
                             id=str(uuid4()),
-                            user_id=source.owner_id,
+                            user_id=owner_id,
                             book_id=result["book_id"],
                         ))
                         await self.db.commit()
@@ -1810,25 +1828,26 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         return {"source_id": source_id, "total": len(shelf_books), "results": results}
 
     async def _save_tags(self, book_id: str, tag_names: list[str]) -> None:
-        """Create or get tags and associate them with the book."""
-        tag_repo = TagRepository(self.db)
-        # Remove old tag associations
+        """Apply just the difference between current and desired source tags."""
+        missing = {name.strip().lower() for name in tag_names if name.strip()}
         old_tags = await self.db.scalars(
             select(BookTag).where(BookTag.book_id == book_id)
         )
+        removed = False
         for bt in old_tags:
-            await self.db.delete(bt)
+            if bt.tag and bt.tag.name in missing:
+                missing.remove(bt.tag.name)
+            else:
+                await self.db.delete(bt)
+                removed = True
 
-        seen: set[str] = set()
-        for name in tag_names:
-            name = name.strip().lower()
-            if not name or name in seen:
-                continue
-            seen.add(name)
-            tag = await tag_repo.get_or_create(name)
-            bt = BookTag(book_id=book_id, tag_id=tag.id)
-            self.db.add(bt)
-        await self.db.flush()
+        if removed:
+            await self.db.flush()
+        if missing:
+            tags = TagRepository(self.db)
+            ids = await tags.ids_for_names(missing)
+            await tags.link_books([(book_id, ids[name]) for name in sorted(missing)])
+
     async def resync_book(self, book_id: str, refetch_content: bool = False) -> dict:
         """Re-sync a book already in the library from its source.
 
@@ -1938,25 +1957,26 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
             raise
         file_batch.finish(committed=True)
 
-        await asyncio.to_thread(search_service.index_chapter, {
-            "id": chapter.id,
-            "book_id": book_id,
-            "title": chapter.title or "",
-            "chapter_number": chapter.chapter_number,
-            "content": self._strip_content_images(content)[
-                : search_service.content_index_limit()
-            ],
-            "book_title": book_title,
-            "book_author": book_author,
-            "tags": index_tags,
-            "category_names": book_category_names,
-            "is_r18": book_is_r18,
-            "owner_id": book.owner_id or None,
-            "is_public": bool(book.is_public),
-            "kind": final_kind,
-        })
-        if final_kind != current_kind:
-            await refresh_search_kinds([book_id])
+        if book.hidden is not True:
+            await asyncio.to_thread(search_service.index_chapter, {
+                "id": chapter.id,
+                "book_id": book_id,
+                "title": chapter.title or "",
+                "chapter_number": chapter.chapter_number,
+                "content": self._strip_content_images(content)[
+                    : search_service.content_index_limit()
+                ],
+                "book_title": book_title,
+                "book_author": book_author,
+                "tags": index_tags,
+                "category_names": book_category_names,
+                "is_r18": book_is_r18,
+                "owner_id": book.owner_id or None,
+                "is_public": bool(book.is_public),
+                "kind": final_kind,
+            })
+            if final_kind != current_kind:
+                await refresh_search_kinds([book_id])
 
         return {
             "chapter_id": chapter.id,
@@ -2053,7 +2073,6 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         if source is None or not source.enabled:
             raise ValueError("Source not found or disabled")
 
-        config = source.config if source.plugin_name == "yuedu" else None
         plugin = self._source_plugin(source)
 
         stored_cookie = await load_source_cookie(source_id)
@@ -2101,7 +2120,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                     books_synced += 1
                 except Exception as exc:
                     await self.db.rollback()
-                details.append({
+                    details.append({
                         "title": sb.title,
                         "author": sb.author,
                         "url": sb.url,

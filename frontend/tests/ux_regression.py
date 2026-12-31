@@ -25,6 +25,8 @@ CHAPTERS = [dict(id=f"c{n}", chapter_number=n, title=f"第{n}章 山路", book_i
 
 class Library:
     def __init__(self):
+        self.user = USER
+        self.approvals = []
         self.requests = []
         self.saves = []
         self.errors = {}
@@ -75,7 +77,8 @@ class Library:
             return await route.fulfill(status=self.errors[path], json={"detail": "暂时不可用"})
 
         data = {
-            "/auth/me": USER, "/auth/login": {"user": USER, "access_token": "fixture"},
+            "/auth/me": self.user, "/auth/login": {"user": self.user, "access_token": "fixture"},
+            "/source-changes": self.approvals,
             "/books/b": BOOK, "/books/b/chapters": CHAPTERS, "/books/b/sources": {"sources": []},
             "/sources": self.sources, "/books/favorites": self.favorites,
             "/cookies": self.cookies, "/yuedu/import": {"sources": self.import_rows, "status": "imported"},
@@ -746,6 +749,20 @@ async def sync_poll_recovery(browser):
         assert lib.requests.count("/crawl/tasks/run") == 2 and not lib.crawls
 
 
+async def rating_approval(browser):
+    lib = Library()
+    lib.user = dict(USER, role="admin")
+    lib.approvals = [
+        dict(id="r", action="confirm_r18", source_id="s", source_data={"title": "远山来信"}),
+        dict(id="d", action="delete", source_id="old"),
+    ]
+    async with open_page(browser, lib, "/settings?tab=approvals") as page:
+        await expect(page.get_by_text("R18 冲突确认", exact=True)).to_be_visible()
+        await expect(page.get_by_text("远山来信", exact=True)).to_be_visible()
+        await expect(page.get_by_text("删除书源：s", exact=True)).to_have_count(0)
+        await expect(page.get_by_text("删除书源：old", exact=True)).to_be_visible()
+
+
 async def main():
     assert (DIST / "index.html").exists(), "Run npm run build first"
     async with async_playwright() as pw:
@@ -755,7 +772,7 @@ async def main():
                          search, passage_preview, find_in_chapter, find_in_late_chunk,
                          shelf_and_import, shelf_filters, library_browse, advanced_search,
                          source_results, directory_recovery, manage_sources, batch_import, sync_selection,
-                         sync_poll_recovery):
+                         sync_poll_recovery, rating_approval):
                 await test(browser)
                 print(f"PASS {test.__name__}")
         finally:

@@ -27,12 +27,11 @@ const approvalsStore = useAdminApprovalsStore()
           <template v-else-if="a.action === 'update'">
             <span class="text-sm font-medium">{{ i18n.t('admin_approval_update_source', { id: a.source_id }) }}</span>
           </template>
-          <template v-else-if="a.source_id">
+          <template v-else-if="a.action === 'delete' && a.source_id">
             <span class="text-sm font-medium">{{ i18n.t('admin_delete_source', { id: a.source_id }) }}</span>
           </template>
           <template v-else-if="a.action === 'confirm_r18' && a.source_data">
-            <span class="text-sm font-medium">{{ i18n.t('admin_approval_r18_conflict') }}</span>
-            <span class="text-xs text-muted dark:text-gray-400">{{ a.source_data.title }}</span>
+            <span class="text-sm font-medium break-all">{{ a.source_data.title }}</span>
           </template>
           <span class="text-xs text-muted dark:text-gray-400">{{ i18n.t('admin_by_user', { id: a.submitter_username || a.user_id?.slice(0, 8) }) }}</span>
         </div>
