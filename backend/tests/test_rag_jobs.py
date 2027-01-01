@@ -79,12 +79,14 @@ def test_batch_preserves_limits_above_old_cap(max_chunks, monkeypatch):
     assert rag_jobs.status()["queue"][-1]["max_chunks"] == max_chunks
 
 
-def test_status_exposes_the_limits_for_the_ui():
+def test_status_exposes_the_limits_for_the_ui(monkeypatch):
+    monkeypatch.setattr(rag_jobs.settings, "RAG_EMBED_BATCH_SIZE", 48)
     limits = rag_jobs.status()["limits"]
 
     assert limits["default_batch_chunks"] == rag_jobs.DEFAULT_BATCH_CHUNKS
     assert limits["auto_daily_limit"] == rag_jobs.AUTO_DAILY_LIMIT
     assert limits["chunk_bytes_estimate"] > 0
+    assert limits["embed_batch_size"] == 48
 
 
 def test_long_running_job_keeps_its_worker_lock(monkeypatch):

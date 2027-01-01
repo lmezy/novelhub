@@ -166,6 +166,11 @@ class Settings(BaseSettings):
     # legitimately report a page only every few minutes.
     SYNC_TASK_STALL_SECONDS:int=3600
 
+    # Per-book embedding requests. Keep the historical wire batch for
+    # providers with small input limits. Set concurrency to 1 for serial APIs.
+    RAG_EMBED_CONCURRENCY: int = 4
+    RAG_EMBED_BATCH_SIZE: int = 16
+
     # How many book sources one "search every source" request may query at the
     # same time.  Each source keeps its own ``concurrentRate`` limiter, so a
     # source never sees a higher request rate than a single-source search would
@@ -204,6 +209,11 @@ def db_pool_capacity() -> int:
     except (TypeError, ValueError):
         overflow = 20
     return max(1, size + overflow)
+
+
+def rag_embed_batch_size() -> int:
+    """Shared wire limit for the indexer and the admin quota estimate."""
+    return max(1, min(settings.RAG_EMBED_BATCH_SIZE, 128))
 
 
 def sync_thread_count() -> int:

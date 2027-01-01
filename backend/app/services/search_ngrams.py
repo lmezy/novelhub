@@ -133,10 +133,12 @@ def field_grams(text: Any) -> list[str]:
     answer across identical searches.
     """
     normalised = normalize_field(text)
-    collected: set[str] = set()
-    for size in GRAM_SIZES:
-        collected.update(_grams_of(normalised, size))
-    return sorted(collected)
+    # The final sort orders every gram. Sorting each size first duplicates work.
+    return sorted({
+        normalised[i:i + size]
+        for size in GRAM_SIZES
+        for i in range(len(normalised) - size + 1)
+    })
 
 
 def query_gram_size(value: Any) -> int:
@@ -223,7 +225,7 @@ def gram_filter(field: str, value: str, mode: str = "exact") -> str | None:
     return " AND ".join(f"({clause})" for clause in clauses)
 
 
-def _gram_documents(doc: dict, attrs: Iterable[str]) -> dict:
+def _gram_documents(doc: dict, attrs: Iterable[str], cache: dict[str, list[str]] | None = None) -> dict:
     """``{gram field: [grams]}`` for one document, from its own fields.
 
     Shared by the live indexing path and the backfill so the two cannot produce
@@ -234,7 +236,13 @@ def _gram_documents(doc: dict, attrs: Iterable[str]) -> dict:
         field = gram_field_for(attr)
         if field is None:
             continue
-        result[field] = field_grams(doc.get(attr))
+        value = doc.get(attr)
+        if cache is None or not isinstance(value, str):
+            result[field] = field_grams(value)
+        else:
+            if value not in cache:
+                cache[value] = field_grams(value)
+            result[field] = cache[value]
     return result
 
 
@@ -243,6 +251,6 @@ def book_gram_fields(doc: dict) -> dict[str, list[str]]:
     return _gram_documents(doc, ("title", "author"))
 
 
-def chapter_gram_fields(doc: dict) -> dict[str, list[str]]:
+def chapter_gram_fields(doc: dict, *, cache: dict[str, list[str]] | None = None) -> dict[str, list[str]]:
     """Gram fields for a ``chapters`` document."""
-    return _gram_documents(doc, ("title", "book_title", "book_author"))
+    return _gram_documents(doc, ("title", "book_title", "book_author"), cache)

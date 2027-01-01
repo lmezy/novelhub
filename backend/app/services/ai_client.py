@@ -24,6 +24,7 @@ import json
 import re
 import ssl
 import time
+from contextlib import asynccontextmanager, nullcontext
 from typing import Any, AsyncIterator, Sequence
 
 import httpx
@@ -364,6 +365,8 @@ class LLMClient:
     def __init__(self, cfg: AIConfig):
         self.cfg = cfg
         self.proxy_url = resolve_proxy_url(cfg)
+        self._embedding_http: httpx.AsyncClient | None = None
+        self._embedding_gate: asyncio.Lock | None = None
 
     # -- transport ----------------------------------------------------------
 
@@ -576,6 +579,17 @@ class LLMClient:
 
     # -- embeddings ---------------------------------------------------------
 
+    @asynccontextmanager
+    async def embedding_session(self) -> AsyncIterator[None]:
+        """Keep connections local to one indexing job and its resolved proxy."""
+        async with self._client(timeout=max(self.cfg.timeout, 120.0)) as http:
+            self._embedding_http = http
+            try:
+                yield
+            finally:
+                self._embedding_http = None
+                self._embedding_gate = None
+
     async def embed(self, texts: Sequence[str], *, batch_size: int = 16,
                     retries: int = DEFAULT_MAX_RETRIES) -> list[list[float]]:
         if not texts:
@@ -602,8 +616,17 @@ class LLMClient:
             # accepts, so keep it and let the batch size bound the request.
             for attempt in range(retries + 1):
                 try:
-                    async with self._client(timeout=max(self.cfg.timeout, 120.0)) as client:
-                        response = await client.post(url, headers=headers, json=payload)
+                    transport = (
+                        nullcontext(self._embedding_http) if self._embedding_http is not None
+                        else self._client(timeout=max(self.cfg.timeout, 120.0))
+                    )
+                    async with transport as client:
+                        # After the first rate limit, serialize retries and
+                        # remaining requests for this book on this endpoint.
+                        async with self._embedding_gate or nullcontext():
+                            response = await client.post(url, headers=headers, json=payload)
+                        if response.status_code == 429 and self._embedding_http is not None:
+                            self._embedding_gate = self._embedding_gate or asyncio.Lock()
                         if response.status_code >= 400:
                             retryable = response.status_code == 429 or response.status_code >= 500
                             error = AIError(

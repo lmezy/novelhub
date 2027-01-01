@@ -32,7 +32,7 @@ from loguru import logger
 from sqlalchemy import func, select
 
 from app.core.clock import naive_now
-from app.core.config import settings
+from app.core.config import rag_embed_batch_size, settings
 from app.services import job_progress
 
 STATE_FILE = ".rag-jobs.json"
@@ -313,6 +313,7 @@ def status(*, include_queue: bool = True) -> dict[str, Any]:
         "auto_daily_limit": AUTO_DAILY_LIMIT,
         "max_auto_queue": MAX_AUTO_QUEUE,
         "chunk_bytes_estimate": CHUNK_BYTES_ESTIMATE,
+        "embed_batch_size": rag_embed_batch_size(),
     }
     return state
 

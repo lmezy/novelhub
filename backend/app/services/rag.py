@@ -14,13 +14,17 @@ from __future__ import annotations
 
 import asyncio
 import math
+from contextlib import AsyncExitStack
+from itertools import islice
 from typing import Any, Sequence
 from uuid import uuid4
 
 from loguru import logger
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
+from app.core.config import rag_embed_batch_size, settings
 from app.models import Book, Chapter, ChapterEmbedding
 from app.services.ai import (
     ESCAPED_IMAGE_TAG_RE, IMAGE_MARKDOWN_RE, PICTURE_TAG_RE, indexable_chapter_text,
@@ -61,7 +65,7 @@ class RAGService:
             self._config = await get_ai_config(self.db)
         return self._config
 
-    async def _client(self) -> LLMClient:
+    async def _client(self, stack: AsyncExitStack | None = None) -> LLMClient:
         cfg = await self.config()
         if not cfg.embeddings_supported:
             raise AIError(
@@ -70,7 +74,10 @@ class RAGService:
                 "通义千问 text-embedding-v3、智谱 embedding-3、SiliconFlow BAAI/bge-m3、"
                 "Ollama nomic-embed-text）。"
             )
-        return LLMClient(cfg)
+        client = LLMClient(cfg)
+        if stack is not None:
+            await stack.enter_async_context(client.embedding_session())
+        return client
 
     # -- Chunking --
 
@@ -122,7 +129,7 @@ class RAGService:
         indexed_chapters = int(await self.db.scalar(
             select(func.count(func.distinct(ChapterEmbedding.chapter_id)))
             .where(ChapterEmbedding.book_id == book_id)
-        ) or 0)
+        ) or 0) if chunks else 0
         total_chapters = int(await self.db.scalar(
             select(func.count()).select_from(Chapter)
             .where(Chapter.book_id == book_id)
@@ -154,7 +161,9 @@ class RAGService:
                 "reason": "漫画不建立文字向量索引。",
             }
 
-        query = select(Chapter).where(Chapter.book_id == book_id)
+        query = select(Chapter).options(load_only(Chapter.id, Chapter.content_path)).where(
+            Chapter.book_id == book_id
+        )
         if chapter_start is not None:
             query = query.where(Chapter.chapter_number >= chapter_start)
         if chapter_end is not None:
@@ -177,67 +186,23 @@ class RAGService:
                     "reason": "已索引且章节数一致；需要强制重建时使用 force=true。",
                 }
 
-        limit_chunks = int(max_chunks or 0)
-        total_chunks = 0
-        indexed_chapters = 0
-        batch_texts: list[str] = []
-        batch_metas: list[dict[str, Any]] = []
-        truncated = False
-
-        async def flush_batch() -> None:
-            nonlocal total_chunks, batch_texts, batch_metas
-            if not batch_texts:
-                return
-            if not total_chunks:
-                # A partial index replaces the old index too. Keep the old data
-                # if there's no usable prose or building the replacement fails.
-                await self.db.execute(
-                    delete(ChapterEmbedding).where(ChapterEmbedding.book_id == book_id)
-                )
-            await self._store_batch(book_id, batch_texts, batch_metas)
-            total_chunks += len(batch_texts)
-            batch_texts = []
-            batch_metas = []
-
-        for chapter in chapters:
-            # Reading a chapter file is synchronous; yielding keeps the uvicorn
-            # worker answering requests while a 1 000-chapter book is indexed.
-            await asyncio.sleep(0)
-            try:
-                content = self.storage.read_chapter(chapter.content_path)
-            except Exception as exc:
-                logger.warning("RAG: cannot read chapter {}: {}", chapter.id, exc)
-                continue
-            chunks = self.chunk_text(indexable_chapter_text(content))
-            if not chunks:
-                continue
-            if limit_chunks and total_chunks + len(batch_texts) >= limit_chunks:
-                truncated = True
-                break
-            indexed_chapters += 1
-            for idx, chunk in enumerate(chunks):
-                if limit_chunks and total_chunks + len(batch_texts) >= limit_chunks:
-                    truncated = True
-                    break
-                batch_texts.append(chunk)
-                batch_metas.append({
-                    "chapter_id": chapter.id,
-                    "chunk_index": idx,
-                    "chapter_number": chapter.chapter_number,
-                    "title": chapter.title or "",
-                })
-                if len(batch_texts) >= self.EMBED_BATCH_SIZE:
-                    await flush_batch()
-            if truncated:
-                break
-
-        await flush_batch()
+        # Copy the paths on the session's thread. No ORM objects or DB work
+        # enter the file reader, even when the next window is read ahead.
+        paths = [(chapter.id, chapter.content_path) for chapter in chapters]
+        try:
+            total_chunks, indexed_chapters, truncated = await self._index_chapters(
+                book_id, paths, int(max_chunks or 0),
+            )
+            if total_chunks:
+                await self.db.commit()
+        except BaseException:
+            await self.db.rollback()
+            raise
         if not total_chunks:
             return {
                 "book_id": book_id, "title": book.title, "chapters": len(chapters),
                 "skipped": True, "reason": "没有可向量化的章节正文。",
             }
-        await self.db.commit()
 
         cfg = await self.config()
         logger.info(
@@ -255,25 +220,88 @@ class RAGService:
             "skipped": False,
         }
 
-    async def _store_batch(self, book_id: str, texts: list[str],
-                           metas: list[dict[str, Any]]) -> None:
-        """Generate embeddings for a batch and store in DB."""
-        client = await self._client()
-        embeddings = await client.embed(texts, batch_size=self.EMBED_BATCH_SIZE)
-        space = (await self.config()).embedding_space
-        for text, meta, emb in zip(texts, metas, embeddings):
-            chunk = ChapterEmbedding(
-                id=str(uuid4()),
-                book_id=book_id,
-                chapter_id=meta["chapter_id"],
-                chunk_index=meta["chunk_index"],
-                content=text[:self.MAX_CHUNK_CHARS],
-                embedding=emb,
-                embedding_space=space,
-                token_count=len(text) // 2,  # rough estimate
-            )
-            self.db.add(chunk)
-        await self.db.flush()
+    def _chunk_rows(self, paths: list[tuple[str, str]]):
+        for chapter_id, path in paths:
+            try:
+                content = self.storage.read_chapter(path)
+            except Exception as exc:
+                logger.warning("RAG: cannot read chapter {}: {}", chapter_id, exc)
+                continue
+            for idx, text in enumerate(self.chunk_text(indexable_chapter_text(content))):
+                yield chapter_id, idx, text
+
+    async def _index_chapters(
+        self, book_id: str, paths: list[tuple[str, str]], limit: int,
+    ) -> tuple[int, int, bool]:
+        batch_size = rag_embed_batch_size()
+        concurrency = max(1, min(settings.RAG_EMBED_CONCURRENCY, 16))
+        window = batch_size * min(concurrency, 256 // batch_size)
+        rows = self._chunk_rows(paths)
+        if limit:
+            # One extra usable chunk distinguishes an exact fit from truncation.
+            rows = islice(rows, limit + 1)
+
+        def read_window():
+            return list(islice(rows, window))
+
+        pending = await asyncio.to_thread(read_window)
+        if not pending:
+            return 0, 0, False
+        total = indexed = 0
+        previous: dict[str, list[float]] = {}
+        async with AsyncExitStack() as stack:
+            client = await self._client(stack)
+            space = (await self.config()).embedding_space
+            while pending:
+                if limit and total == limit:
+                    return total, indexed, True
+                truncated = bool(limit and total + len(pending) > limit)
+                if truncated:
+                    pending = pending[:limit - total]
+                # Keep separate citations for identical text. Only reuse exact
+                # matches from this window and the previous one in this job.
+                unique = dict.fromkeys(text for _, _, text in pending)
+                missing = [text for text in unique if text not in previous]
+                next_rows, *batches = await self._run_window(
+                    asyncio.to_thread(read_window),
+                    *(client.embed(missing[i:i + batch_size], batch_size=batch_size)
+                      for i in range(0, len(missing), batch_size)),
+                )
+                vectors = (vector for batch in batches for vector in batch)
+                previous.update(zip(missing, vectors, strict=True))
+                previous = {text: previous[text] for text in unique}
+                # Only the owning coroutine writes, in source order, in one
+                # transaction. Never delete the old index for an empty book.
+                if not total:
+                    await self.db.execute(
+                        delete(ChapterEmbedding).where(ChapterEmbedding.book_id == book_id)
+                    )
+                for chapter_id, idx, text in pending:
+                    self.db.add(ChapterEmbedding(
+                        id=str(uuid4()), book_id=book_id, chapter_id=chapter_id, chunk_index=idx,
+                        content=text[:self.MAX_CHUNK_CHARS], embedding=previous[text],
+                        embedding_space=space, token_count=len(text) // 2,
+                    ))
+                    if idx == 0:
+                        indexed += 1
+                await self.db.flush()
+                total += len(pending)
+                if truncated:
+                    return total, indexed, True
+                pending = next_rows
+        return total, indexed, False
+
+    @staticmethod
+    async def _run_window(*operations):
+        """Drain outstanding requests before closing the shared HTTP session."""
+        tasks = [asyncio.create_task(operation) for operation in operations]
+        try:
+            return await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
     # -- Search --
 

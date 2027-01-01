@@ -13,7 +13,7 @@ const forceChapterIndex = ref(false)
 // One server-side runner drains the queue, so the panel only polls.  The
 // numbers below are what the admin needs before spending embedding quota:
 // how many books this run will touch, roughly how much Postgres space that is,
-// and how many embedding calls it costs (16 chunks per call).
+// and how many embedding calls it costs (16 chunks per call by default).
 const POLL_MS = 4000
 
 const job = computed(() => aiStore.ragJobStatus)
@@ -51,9 +51,10 @@ const batchEstimate = computed(() => {
   const { limit: books, max_chunks: chunks } = aiStore.ragBatchOptions
   if (!books || !chunks) return null
   const perChunk = Number(job.value?.limits?.chunk_bytes_estimate) || 20480
+  const batchSize = Number(job.value?.limits?.embed_batch_size) || 16
   return {
     size: Math.max(1, Math.round((books * chunks * perChunk) / (1024 * 1024))),
-    calls: books * Math.ceil(chunks / 16),
+    calls: books * Math.ceil(chunks / batchSize),
   }
 })
 const indexedStats = computed(() => {

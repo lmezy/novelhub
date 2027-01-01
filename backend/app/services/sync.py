@@ -803,7 +803,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                 "kind": book_kind,
             }
             if self._index_batch is not None:
-                await self._index_batch.book(book_doc, previous=previous_doc)
+                await self._index_batch.book(book_doc, previous=previous_doc, is_new=is_new)
             else:
                 await asyncio.to_thread(search_service.index_book, book_doc)
 
@@ -1170,21 +1170,19 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         if self._index_batch is not None:
             await self._index_batch.chapters(docts)
             return
-        for doc in docts:
+        if docts:
+            await asyncio.to_thread(self._buffer_chapters, docts)
+
+    @staticmethod
+    def _buffer_chapters(docs: list[dict]) -> None:
+        # One thread handoff per commit. Failure of an individual document
+        # cannot roll back a saved chapter or drop the rest of the batch.
+        for doc in docs:
             try:
-                await asyncio.to_thread(search_service.buffer_chapter, doc)
+                search_service.buffer_chapter(doc)
             except Exception as exc:
-                # The row is committed and the file is on disk; the search index
-                # is the only thing behind, and the next sync (or a rebuild) puts
-                # the document there.  Failing the whole book over it -- which is
-                # what a per-chapter ``buffer_chapter`` error used to do, by
-                # landing in the chapter-failure handler after the commit -- is
-                # strictly worse.
-                logger.warning(
-                    "Chapter {} saved but not queued for the index: {}",
-                    doc.get("id"),
-                    describe_error(exc),
-                )
+                logger.warning("Chapter {} saved but not queued for the index: {}",
+                               doc.get("id"), describe_error(exc))
 
     async def _get_or_create_author(self, name: str) -> Author:
         # Fallback for empty/missing author names from book sources

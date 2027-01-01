@@ -402,9 +402,12 @@ class SearchIndexMixin:
             return
         self._ensure_index(self.INDEX_CHAPTERS)
         docs = [dict(chapter) for chapter in chapters]
+        # A batch can mix books and contain renamed chapters. Use the field
+        # value, never the book ID, and discard the cache after this write.
+        grams: dict[str, list[str]] = {}
         for doc in docs:
             self._normalize_visibility(doc)
-            doc.update(chapter_gram_fields(doc))
+            doc.update(chapter_gram_fields(doc, cache=grams))
         self._add_documents(self.INDEX_CHAPTERS, docs)
 
     def update_book_tags(self, book_id: str, tags: list[str]) -> None:
@@ -707,7 +710,7 @@ class SearchIndexMixin:
             result[idx_name].update(pending_tasks=pending, oldest_enqueued_at=oldest)
         return result
 
-    def engine_backlog(self) -> int | None:
+    def engine_backlog(self, *, timeout: int | None = None) -> int | None:
         """How many tasks the engine still has queued, or ``None`` if unknown.
 
         Meilisearch coalesces consecutive small tasks into **one batch**, and a
@@ -719,7 +722,12 @@ class SearchIndexMixin:
         that batch.
         """
         try:
-            tasks = self.client.get_tasks({"statuses": "enqueued,processing", "limit": 1})
+            client = self.client
+            if timeout is not None:
+                # Cancelling asyncio.to_thread does not stop a blocked socket.
+                # Bound the crawler's probe without changing ordinary writes.
+                client = meilisearch.Client(client.config.url, client.config.api_key, timeout=timeout)
+            tasks = client.get_tasks({"statuses": "enqueued,processing", "limit": 1})
         except Exception as exc:  # a probe must never break indexing
             logger.debug("Could not read the engine backlog: {}", exc)
             return None
