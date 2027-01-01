@@ -4,6 +4,7 @@ from pydantic import BaseModel
 class SyncRequest(BaseModel):
     source_id: str
     url: str
+    sync_hint: str | None = None
 
 
 class SyncResult(BaseModel):

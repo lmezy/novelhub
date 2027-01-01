@@ -14,6 +14,7 @@ from bs4 import BeautifulSoup, Tag
 from app.core.transient import UpstreamStatusError, is_transient_transport_error
 from app.crawler.base import BookshelfLoginRequired, BookshelfUnavailable, RemoteShelfBook
 from app.crawler.plugins.yuedu.common import logger
+from app.crawler.plugins.yuedu.images import image_sources
 from app.crawler.plugins.yuedu.js_runtime import try_eval_js_pattern
 from app.crawler.plugins.yuedu.selectors import BOOKSHELF_LINK_PATTERNS
 from app.crawler.plugins.yuedu.selectors import BOOKSHELF_PATH_CANDIDATES
@@ -182,14 +183,6 @@ class BookshelfMixin:
             if title.lower() in {t.lower() for t in skip_titles}:
                 continue
 
-            # Try to find author
-            author = "Unknown"
-            for sel in SHELF_AUTHOR_SELECTORS:
-                author_el = item.select_one(sel)
-                if author_el:
-                    author = self._clean_author(author_el.get_text(strip=True)) or "Unknown"
-                    break
-
             # Try to find latest chapter title
             latest = None
             for sel in [
@@ -237,31 +230,59 @@ class BookshelfMixin:
             ):
                 continue
 
-            books.append(RemoteShelfBook(
-                source_book_id=book_id,
-                title=title,
-                author=author,
-                url=full_url,
-                latest_chapter_title=latest,
-            ))
+            books.append(self._shelf_book(item, link_el, title, full_url, resolve_base, latest))
 
         # Merge in every book-looking anchor.  This catches list pages whose
         # wrapper markup is too generic for the item selectors above.
         seen_urls = {book.url for book in books}
-        for book in self._parse_direct_anchor_books(soup, resolve_base):
-            if book.url not in seen_urls:
-                seen_urls.add(book.url)
-                books.append(book)
+        books.extend(self._parse_direct_anchor_books(soup, resolve_base, seen_urls))
 
         return books
+
+    def _shelf_book(
+        self, item: Tag, anchor: Tag, title: str, url: str, base: str, latest: str | None = None,
+    ) -> RemoteShelfBook:
+        """Only take metadata from a card belonging to a single book."""
+        card = item
+        if item.name == "a" and item.parent and item.parent.name not in ("body", "html", "[document]"):
+            card = item.parent
+        for link in card.descendants:
+            if not isinstance(link, Tag) or link.name != "a" or not link.get("href"):
+                continue
+            other = self._make_absolute(link["href"], base)
+            if other != url and self._is_book_url(other, require_pattern=True):
+                card = anchor
+                break
+        bylines, labels = self._labelled_fields(card)
+        author = self._clean_author(bylines)
+        for selector in SHELF_AUTHOR_SELECTORS:
+            if author:
+                break
+            author_el = card.select_one(selector)
+            if author_el:
+                author = self._clean_author(author_el.get_text(" ", strip=True))
+        labels.extend(el.get_text(" ", strip=True) for el in card.select(
+            ".tag, .tags, .category, .genre, a[rel~=tag], a[href*='/tag/'], a[href*='/category/']"
+        ))
+        cover = self._pick_cover_url([
+            image_sources(img) for img in card.select("img")
+            if not img.find_parent("a", href=re.compile(r"/(?:author|writer|user)/"))
+        ], base)
+        return RemoteShelfBook(
+            source_book_id=self._book_id_from_url(url), title=title, author=author or "Unknown",
+            url=url, latest_chapter_title=latest, tags=self._clean_tags(labels, title, author),
+            cover_url=cover or None,
+        )
+
     def _parse_direct_anchor_books(
         self,
         soup: BeautifulSoup,
         base_url: str,
+        seen_urls: set[str] | None = None,
     ) -> list[RemoteShelfBook]:
         """Scan all anchors for book-like links without relying on wrappers."""
         books: list[RemoteShelfBook] = []
-        seen_urls: set[str] = set()
+        seen_urls = set() if seen_urls is None else seen_urls
         skip_titles = {"首页", "上一页", "下一页", "末页", "home", "next", "prev", "login", "注册"}
         nav_paths = ["/rank", "/top", "/sort", "/allvisit", "/lastupdate",
                      "/update", "/new", "/finish", "/quanben", "/wanben",
@@ -304,24 +325,8 @@ class BookshelfMixin:
             ):
                 continue
 
-            author = "Unknown"
-            if a_tag.parent is not None:
-                for sel in SHELF_AUTHOR_SELECTORS:
-                    author_el = a_tag.parent.select_one(sel)
-                    if author_el:
-                        author = self._clean_author(
-                            author_el.get_text(" ", strip=True)
-                        ) or "Unknown"
-                        break
-
             seen_urls.add(full_url)
-            books.append(RemoteShelfBook(
-                source_book_id=book_id,
-                title=title,
-                author=author,
-                url=full_url,
-                latest_chapter_title=None,
-            ))
+            books.append(self._shelf_book(a_tag, a_tag, title, full_url, base_url))
 
         return books
 

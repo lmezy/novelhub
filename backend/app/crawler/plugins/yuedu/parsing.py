@@ -10,9 +10,12 @@ title overflowing a filesystem component limit.
 """
 
 from app.crawler.base import RemoteChapter
-from app.services.book_metadata import METADATA_FIELD, clean_source_author, clean_source_tags, split_kind_text
+from app.services.book_metadata import (
+    AUTHOR_LABEL, METADATA_FIELD, TAG_LABEL, clean_source_author, clean_source_tags, split_kind_text,
+)
 from app.services.book_title import normalize_title
 from app.crawler.plugins.yuedu.common import logger
+from app.crawler.plugins.yuedu.images import cover_candidates, image_sources
 from app.crawler.plugins.yuedu.rule_engine import YueduRuleEngine
 from app.crawler.plugins.yuedu.selectors import GENERIC_BOOK_AUTHOR_SELECTORS
 from app.crawler.plugins.yuedu.selectors import GENERIC_BOOK_COVER_SELECTORS
@@ -31,6 +34,9 @@ from urllib.parse import urljoin
 from urllib.parse import urlparse
 import json
 import re
+
+
+_FIELD_LABEL = re.compile(rf"^\s*(?:{AUTHOR_LABEL}|{TAG_LABEL})\s*$", re.I)
 
 
 class ParsingMixin:
@@ -78,28 +84,6 @@ class ParsingMixin:
             if value:
                 description = str(value).strip()
                 break
-
-        cover = ""
-        for selector in GENERIC_BOOK_COVER_SELECTORS:
-            el = soup.select_one(selector)
-            if el is None:
-                continue
-            value = el.get("content") if el.name == "meta" else el.get("src") or el.get("data-src")
-            if value:
-                cover = str(value).strip()
-                break
-        if not cover:
-            for img in soup.select("img[src]"):
-                src = str(img.get("src") or "").strip()
-                if not src or src.startswith("data:"):
-                    continue
-                abs_src = self._make_absolute(src, url)
-                path = urlparse(abs_src).path.lower()
-                if any(key in path for key in ("cover", "book", "novel")) and "favicon" not in path:
-                    cover = src
-                    break
-        if cover:
-            cover = self._make_absolute(cover, url)
 
         status = ""
         page_text = soup.get_text(" ", strip=True)
@@ -151,12 +135,11 @@ class ParsingMixin:
                 chapter_number=chapter_number,
             ))
 
-        metadata = self._book_metadata(soup, info or {}, title)
+        metadata = self._book_metadata(soup, info or {}, title, url)
         return {
             "title": title,
             **metadata,
             "description": description,
-            "cover": cover,
             "status": status,
             "chapters": chapters,
         }
@@ -347,7 +330,7 @@ class ParsingMixin:
         return ""
 
     @staticmethod
-    def _remove_metadata_noise(soup: BeautifulSoup) -> set[str]:
+    def _remove_metadata_noise(soup: BeautifulSoup, ignored_images: set[str]) -> set[str]:
         """Scope the metadata scan after the original tree has supplied the TOC.
 
         Broad CSS rules also return text from these blocks. Record it so that
@@ -361,6 +344,8 @@ class ParsingMixin:
         ):
             if block.parent:
                 ignored.update(block.stripped_strings)
+                for image in block.find_all("img"):
+                    ignored_images.update(image_sources(image))
                 block.decompose()
 
         # A row of /sort/... or /category/... links may have no nav element.
@@ -394,16 +379,21 @@ class ParsingMixin:
             if not isinstance(data, list):
                 continue
             for item in data:
-                if not isinstance(item, dict) or item.get("@type") not in ("Book", "Novel", "ComicStory"):
+                if not isinstance(item, dict):
+                    continue
+                types = item.get("@type")
+                if not isinstance(types, list):
+                    types = [types]
+                if not any(t in ("Book", "Novel", "ComicStory") for t in types):
                     continue
                 if title and item.get("name") and normalize_title(str(item["name"])) != normalize_title(title):
                     continue
                 yield item
 
-    def _labelled_fields(self, soup: BeautifulSoup) -> tuple[list[str], list[str]]:
+    def _labelled_fields(self, soup: Tag) -> tuple[list[str], list[str]]:
         """Read a byline or category row, including a value in the adjacent element."""
         authors, tags = [], []
-        for node in soup.find_all(string=METADATA_FIELD):
+        for node in soup.find_all(string=lambda s: s and (METADATA_FIELD.search(s) or _FIELD_LABEL.fullmatch(s))):
             parent = node.parent
             if (isinstance(node, Comment) or parent.name in ("script", "style", "title")
                     or self._inside_navigation(parent)):
@@ -411,29 +401,46 @@ class ParsingMixin:
             text = str(node).strip()
             if len(text) > 240:
                 continue
+            if _FIELD_LABEL.fullmatch(text):
+                if parent.name not in ("dt", "th", "td", "span", "b", "strong", "label", "em"):
+                    continue
+                text += "："
             fields = list(METADATA_FIELD.finditer(text))
             if not fields or not any(m.lastgroup for m in fields):
                 continue
             # Never join the entire page. An empty label could otherwise
             # absorb the next chapter heading or an unrelated byline.
             if not text[fields[-1].end():].strip():
-                sibling = next((s for s in node.next_siblings if isinstance(s, Tag) or str(s).strip()), None)
-                if sibling is None and parent.name in ("span", "b", "strong", "label", "em"):
-                    sibling = next((s for s in parent.next_siblings if isinstance(s, Tag) or str(s).strip()), None)
-                if isinstance(sibling, Tag):
-                    if sibling.name in ("a", "span", "b", "strong", "em", "h2", "i"):
-                        text += sibling.get_text(" ", strip=True)
-                elif sibling:
-                    text += str(sibling).strip()
+                label = node
+                if parent.name in ("dt", "th", "td", "span", "b", "strong", "label", "em") and parent.string is node:
+                    label = parent
+                for sibling in label.next_siblings:
+                    if isinstance(sibling, Comment):
+                        continue
+                    if isinstance(sibling, Tag):
+                        if sibling.name not in ("a", "span", "b", "strong", "em", "h2", "i", "dd", "td"):
+                            break
+                        value = sibling.get_text(" ", strip=True)
+                    else:
+                        value = str(sibling).strip()
+                    if not value or value in ("、", ",", "，", "/"):
+                        continue
+                    if METADATA_FIELD.match(value) or _FIELD_LABEL.fullmatch(value):
+                        break
+                    text += "\n" + value
+                    if fields[-1].lastgroup != "tag" or getattr(sibling, "name", None) not in ("a", "span"):
+                        break
             if any(m.lastgroup == "author" for m in fields):
                 authors.append(text)
             if any(m.lastgroup == "tag" for m in fields):
                 tags.append(text[fields[0].start():])
         return authors, tags
 
-    def _book_metadata(self, soup: BeautifulSoup, info: dict[str, Any], title: str) -> dict[str, Any]:
+    def _book_metadata(self, soup: BeautifulSoup, info: dict[str, Any], title: str, url: str) -> dict[str, Any]:
         """Combine the source's rules with evidence belonging to this work."""
-        ignored = self._remove_metadata_noise(soup)
+        ignored_images: set[str] = set()
+        ignored = self._remove_metadata_noise(soup, ignored_images)
+        card = (self.engine.book_info_element(soup) if self.engine else None) or soup
         title = self._clean_book_title(str(info.get("name") or title))
         markers = list(self._site_markers())
         site = soup.select_one("meta[property='og:site_name'][content]")
@@ -451,11 +458,21 @@ class ParsingMixin:
         )
         works = list(self._structured_works(soup, title))
         work_authors.extend(work.get("author") for work in works)
-        bylines, labelled_tags = self._labelled_fields(soup)
+        bylines, labelled_tags = self._labelled_fields(card)
         document_authors = meta_values("meta[name=author], meta[property='article:author']")
+        linked_authors = [
+            el.get("content") or el.get_text(" ", strip=True)
+            for el in card.select("[itemprop='author'], a[rel~=author], a[href*='/author/'], a[href*='/writer/']")
+            if not self._inside_navigation(el)
+        ]
         rule_author = info.get("author")
-        if ignored and isinstance(rule_author, str):
-            rule_author = [line for line in rule_author.splitlines() if line.strip() not in ignored]
+        if isinstance(rule_author, str):
+            lines = [line for line in rule_author.splitlines() if line.strip() not in ignored]
+            if len(lines) > 1 and linked_authors:
+                # Rules like "section a@text" may hit the category before the byline.
+                linked = {credit(value) for value in linked_authors} - {""}
+                lines = [line for line in lines if credit(line) in linked] or lines
+            rule_author = "\n".join(lines)
         rule_author = credit(rule_author)
         explicit = meta_values(
             "meta[property='og:novel:category'], meta[name='og:novel:category'], "
@@ -463,6 +480,7 @@ class ParsingMixin:
         )
         for work in works:
             explicit.extend(split_kind_text(work.get("genre")))
+            explicit.extend(split_kind_text(work.get("keywords")))
         explicit.extend(labelled_tags)
 
         # A document byline can name the account posting the page. The work's
@@ -471,10 +489,10 @@ class ParsingMixin:
         if not author and rule_author and all(rule_author != credit(v) for v in document_authors):
             author = rule_author
         if not author:
-            author = credit(bylines)
+            author = credit(bylines) or credit(linked_authors)
         if not author:
             profiles = [
-                el.get_text(" ", strip=True) for el in soup.select(", ".join(GENERIC_BOOK_AUTHOR_SELECTORS))
+                el.get_text(" ", strip=True) for el in card.select(", ".join(GENERIC_BOOK_AUTHOR_SELECTORS))
                 if el.name != "meta" and not self._inside_navigation(el)
             ]
             author = credit(profiles)
@@ -490,15 +508,16 @@ class ParsingMixin:
                     author = credit(match[1] or match[2])
                     if author:
                         break
+        document_only = not author
         author = author or rule_author or credit(document_authors)
 
-        for link in soup.select(
+        for link in card.select(
             "[class*='tag'] a, [class*='kind'] a, [class*='category'] a, a[rel~=tag], "
-            ".tags span, .book-tags span, span.tag, span.category, span.genre, "
+            ".tags, .book-tags, .tag, span.category, span.genre, [itemprop='genre'], [itemprop='keywords'], "
             "a[href*='/tag/'], a[href*='/tags/'], a[href*='/booktag/'], a[href*='/booktags/'], "
             "a[href*='/category/'], a[href*='/categories/'], a[href*='/fenlei/'], a[href*='/sort/']"
         ):
-            value = link.get_text(" ", strip=True)
+            value = link.get("content") or link.get_text("\n", strip=True)
             if self._inside_navigation(link):
                 ignored.add(value)
             else:
@@ -516,7 +535,9 @@ class ParsingMixin:
         keyword_tags = [v for v in split_kind_text(keywords) if v not in ignored]
         return {
             "author": author,
+            "author_is_fallback": bool(document_only and author),
             "rule_author": rule_author,
+            "cover": self._book_cover(soup, card, info.get("coverUrl"), works, ignored_images, url),
             "tags": clean_source_tags(
                 [*rule_tags, *explicit, *keyword_tags], title, author, markers=markers,
                 extra_noise=[rule_author, *document_authors],
@@ -551,46 +572,37 @@ class ParsingMixin:
             tags, title, author, markers=self._site_markers(), extra_noise=extra_noise or (),
         )
 
-    def _pick_cover_url(self, value: Any, base_url: str | None = None) -> str:
-        """Pick the first usable cover URL from a rule result.
-
-        Legado sources commonly use `img@src||fallback`, which can match every
-        image on the page. A single scalar field must resolve to one URL, not a
-        newline/concatenated list.
-        """
-        if isinstance(value, (list, tuple)):
-            candidates = [str(v).strip() for v in value if str(v).strip()]
-        else:
-            candidates = [
-                line.strip()
-                for line in str(value or "").splitlines()
-                if line.strip()
-            ]
-        base = base_url or self.base_url
-        for candidate in candidates:
-            if candidate.startswith(("data:", "javascript:", "about:")):
+    def _book_cover(
+        self, soup: BeautifulSoup, card: Tag, rule: Any, works: list[dict], ignored: set[str], url: str,
+    ) -> str:
+        """Use this work's rule/structured data before guessing from the cleaned card."""
+        for value in cover_candidates(rule):
+            if self._strip_url_options_suffix(value) not in ignored:
+                return self._pick_cover_url(value, url)
+        for work in works:
+            if cover := self._pick_cover_url(work.get("image"), url):
+                return cover
+        for selector in GENERIC_BOOK_COVER_SELECTORS:
+            for el in (soup if selector.startswith("meta") else card).select(selector):
+                values = el.get("content") if el.name == "meta" else image_sources(el)
+                if cover := self._pick_cover_url(values, url):
+                    return cover
+        for img in card.find_all("img"):
+            if self._inside_navigation(img):
                 continue
-            absolute = self._make_absolute(candidate, base)
-            if not absolute.startswith(("http://", "https://")):
-                continue
-            if self._looks_like_placeholder_cover(absolute):
-                continue
-            return absolute
+            for value in cover_candidates(image_sources(img)):
+                if card is not soup or re.search(r"cover|book|novel", urlparse(value).path, re.I):
+                    return self._pick_cover_url(value, url)
         return ""
-    @staticmethod
-    def _looks_like_placeholder_cover(url: str) -> bool:
-        path = urlparse(url).path.lower()
-        name = path.rsplit("/", 1)[-1]
-        return (
-            "favicon" in path
-            or path.endswith(".svg")
-            or any(seg in path for seg in ("/template/", "/static/", "/images/", "/img/"))
-            or name in (
-                "logo.png", "logo.svg", "logo.jpg", "logo.webp",
-                "default.jpg", "default.png", "nopic.jpg",
-                "no-cover.jpg", "no-cover.png",
-            )
-        )
+
+    def _pick_cover_url(self, value: Any, base_url: str | None = None) -> str:
+        """Resolve against the page containing the image, before leaving that page."""
+        for candidate in cover_candidates(value):
+            absolute = self._make_absolute(candidate, base_url or self.base_url)
+            if absolute.startswith(("http://", "https://")):
+                return absolute
+        return ""
+
     @staticmethod
     def _clean_extracted_text(text: str) -> str:
         """Drop comment-count artifacts (lines that are pure short digits).

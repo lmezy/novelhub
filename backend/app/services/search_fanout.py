@@ -24,13 +24,18 @@ with Server-Sent Events and the UI can render partial results immediately.
 from __future__ import annotations
 
 import asyncio
+import base64
+import hmac
+import json
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Iterable
 
+from cryptography.fernet import Fernet, InvalidToken
 from loguru import logger
 from sqlalchemy import select
 
 from app.core.config import settings
+from app.crawler.plugins.yuedu.urls import UrlsMixin
 from app.crawler.registry import get_plugin
 from app.models import Book, Source, User
 from app.services.source_interval import apply_source_interval
@@ -46,6 +51,7 @@ __all__ = [
     "fanout_source_timeout",
     "library_index",
     "search_async",
+    "search_sync_fields",
     "searchable_plugin",
     "serialize_item",
     "visible_sources",
@@ -185,23 +191,52 @@ def _clean_url(item: dict) -> str:
     library stores the clean form, so the suffix has to go before either can be
     compared.
     """
-    from app.crawler.plugins.yuedu import YueduPlugin
-
     raw = str(item.get("bookUrl") or item.get("url") or "").strip()
-    return YueduPlugin._strip_url_options_suffix(raw)
+    return UrlsMixin._strip_url_options_suffix(raw)
 
 
-def serialize_item(item: dict, library_map: dict[str, str]) -> dict:
+# Separate from login tokens and saved cookies. Any API worker can open it.
+_HINT_CIPHER = Fernet(base64.urlsafe_b64encode(
+    hmac.digest(settings.COOKIE_SECRET.encode(), b"novelhub/search-result/v1", "sha256"),
+))
+
+
+def search_sync_fields(hint: str | None, user_id: str, source_id: str, url: str) -> dict:
+    """Only let the server's own search result supply a fallback image request."""
+    if not hint:
+        return {}
+    try:
+        owner, source, link, fields = json.loads(_HINT_CIPHER.decrypt(hint.encode(), ttl=3600))
+    except (InvalidToken, ValueError, TypeError):
+        return {}
+    if (owner, source, link) != (user_id, source_id, url):
+        return {}
+    return fields
+
+
+def serialize_item(item: dict, library_map: dict[str, str], *, user_id: str = "", source_id: str = "") -> dict:
     """Shape one rule-parsed result the way the search UI expects it."""
     url = str(item.get("bookUrl") or item.get("url") or "").strip()
     clean = _clean_url(item)
     last = clean.rstrip("/").split("/")[-1] if "/" in clean else clean
     book_id = library_map.get(clean) or library_map.get(last)
+    cover = item.get("coverUrl")
+    author = str(item.get("author") or "").strip() or "Unknown"
+    hint = None
+    if user_id and source_id and url and (cover or author != "Unknown" or item.get("kind")):
+        fields = {
+            "discovery_author": author,
+            "discovery_tags": [item["kind"]] if item.get("kind") else [],
+            "discovery_cover_url": cover,
+        }
+        payload = json.dumps([user_id, source_id, url, fields], ensure_ascii=False).encode()
+        hint = _HINT_CIPHER.encrypt(payload).decode()
     return {
         "name": str(item.get("name") or "").strip() or "Unknown",
-        "author": str(item.get("author") or "").strip() or "Unknown",
+        "author": author,
         "url": url,
-        "cover_url": item.get("coverUrl"),
+        "cover_url": UrlsMixin._strip_url_options_suffix(cover) if cover else None,
+        "sync_hint": hint,
         "intro": item.get("intro"),
         "kind": item.get("kind"),
         "latest_chapter": item.get("lastChapter"),
@@ -316,7 +351,7 @@ async def search_async(
             "source_name": entry.name,
             "count": len(items),
             "elapsed_ms": int((loop.time() - started) * 1000),
-            "results": [serialize_item(item, library) for item in items],
+            "results": [serialize_item(item, library, user_id=user.id, source_id=entry.id) for item in items],
             "error": None,
         })
 

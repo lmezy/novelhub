@@ -67,8 +67,8 @@ SHELF_LINK_SELECTORS = [
 # Author patterns within a shelf item
 SHELF_AUTHOR_SELECTORS = [
     "span.author", "span[class*='author']", "span[class*='writer']",
-    ".book-author", ".author-name", "span:nth-child(2)",
-    "p.author", "span[class*='by']",
+    ".book-author", ".author-name", ".author", ".writer", "a[rel~=author]",
+    "a[href*='/author/']", "a[href*='/writer/']", "span.by",
 ]
 
 GENERIC_BOOK_TITLE_SELECTORS = [
@@ -126,9 +126,13 @@ GENERIC_CHAPTER_SELECTORS = [
 ]
 
 GENERIC_BOOK_COVER_SELECTORS = [
+    "meta[property='og:novel:cover']",
+    "meta[name='og:novel:cover']",
     "meta[property='og:image']",
     "meta[name='og:image']",
     "meta[itemprop='image']",
+    "img[itemprop='image']",
+    ".cover img",
     "img.book-cover",
     ".book-cover img",
     ".novel-cover img",

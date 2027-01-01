@@ -656,7 +656,8 @@ async def source_results(browser):
     # The stream carries source_id only on the group. The server can also
     # skip enabled sources that have no search rules.
     lib.events[1] = dict(type="source", source_id="s", source_name="书源甲", elapsed_ms=200,
-                         results=[dict(name="晴山", url="https://example.invalid/b", in_library=False)])
+                         results=[dict(name="晴山", url="https://example.invalid/b", in_library=False,
+                                       sync_hint="listing-metadata")])
     async with open_page(browser, lib, "/books") as page:
         await page.get_by_text("书源搜索", exact=True).click()
         await page.locator("select[aria-label=按书源浏览]").wait_for()
@@ -672,7 +673,7 @@ async def source_results(browser):
         await page.locator("main").get_by_text("同步", exact=True).click()
         await page.get_by_text("打开", exact=True).click()
         await page.locator("#book-chapters").wait_for()
-        assert lib.syncs == [dict(source_id="s", url="https://example.invalid/b")]
+        assert lib.syncs == [dict(source_id="s", url="https://example.invalid/b", sync_hint="listing-metadata")]
         await page.go_back()
         await expect(page.get_by_text("晴山", exact=True)).to_be_visible()
         assert lib.requests.count("/sources/search/stream") == 1

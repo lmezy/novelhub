@@ -55,6 +55,7 @@ interface RemoteBook {
   author: string
   url: string
   cover_url?: string | null
+  sync_hint?: string | null
   intro?: string | null
   kind?: string | null
   latest_chapter?: string | null
@@ -750,7 +751,7 @@ async function syncRemoteBook(item: RemoteBook) {
   syncFailed.value = false
   try {
     const res = await api.post<{ book_id: string; failed_chapters?: unknown[] }>("/sync/book", {
-      source_id: item.source_id, url: item.url,
+      source_id: item.source_id, url: item.url, sync_hint: item.sync_hint,
     })
     item.in_library = true
     item.book_id = res.book_id

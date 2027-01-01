@@ -30,6 +30,7 @@ from app.services.local_library import (
     parse_local_book,
     scan_local_library,
 )
+from app.services.search_fanout import search_sync_fields
 from app.services.sync import SyncService
 
 router = APIRouter(prefix="/sync", tags=["sync"])
@@ -172,7 +173,10 @@ async def sync_book(
 ):
     await require_manageable_source(db, user, payload.source_id)
     try:
-        return await SyncService(db).sync_book(payload.source_id, payload.url)
+        return await SyncService(db).sync_book(
+            payload.source_id, payload.url,
+            **search_sync_fields(payload.sync_hint, user.id, payload.source_id, payload.url),
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

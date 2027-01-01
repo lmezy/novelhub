@@ -294,7 +294,8 @@ async def search_remote_books(
     existing_map = await library_index(db, user, source_id, items)
     results = [
         RemoteBookSearchResult(
-            source_id=source.id, source_name=source.name, **serialize_item(item, existing_map),
+            source_id=source.id, source_name=source.name,
+            **serialize_item(item, existing_map, user_id=user.id, source_id=source.id),
         )
         for item in items
     ]

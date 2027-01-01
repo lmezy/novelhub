@@ -9,13 +9,55 @@ transport health, which is a mistake this module exists to avoid.
 
 import asyncio
 import random
+import re
 import time
+from collections.abc import Iterator
+from typing import Any
+from urllib.parse import urlparse
 
 import httpx
+from bs4 import Tag
 
 from app.core.transient import UpstreamBackoff
 from app.crawler.plugins.yuedu.common import logger
+from app.crawler.plugins.yuedu.urls import UrlsMixin
 from app.services.proxy_config import ProxyConfigError
+
+
+def image_sources(image: Tag) -> list[str]:
+    """A lazy image's src often points at a spinner or a transparent pixel."""
+    return [str(image[key]).strip() for key in ("data-src", "data-original", "data-lazy-src", "src")
+            if image.get(key)]
+
+
+def cover_candidates(value: Any) -> Iterator[str]:
+    """Keep original URL options for fetching, but inspect only the actual image path."""
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            yield from cover_candidates(item)
+    elif isinstance(value, dict):
+        yield from cover_candidates(value.get("url") or value.get("contentUrl") or value.get("@id"))
+    elif isinstance(value, str):
+        for line in value.splitlines():
+            candidate = line.strip()
+            bare = UrlsMixin._strip_url_options_suffix(candidate)
+            if (bare.lower() in {"", "null", "undefined", "none", "false", "/"}
+                    or bare.startswith(("#", "?")) or re.search(r'[\s<>{}"]', bare)):
+                continue
+            try:
+                parsed = urlparse(bare)
+                if parsed.scheme and (parsed.scheme not in ("http", "https") or not parsed.hostname):
+                    continue
+            except ValueError:
+                continue
+            # Directories like /img/, /images/ and /static/ also serve real books.
+            name = parsed.path.rsplit("/", 1)[-1].lower()
+            if (name.endswith(".svg") or "favicon" in name or re.fullmatch(
+                r"(?:logo|icon|banner|qrcode|default|no[-_]?(?:pic|image|cover)|loading|lazyload|"
+                r"placeholder|blank|spacer|pixel|avatar)(?:[-_@.][a-z0-9]+)*\.(?:jpe?g|png|gif|webp|avif)", name,
+            )):
+                continue
+            yield candidate
 
 
 class ImagesMixin:

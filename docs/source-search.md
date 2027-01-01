@@ -45,7 +45,7 @@ Behaviour worth knowing:
 - Each source is queried at **page 1** only. The per-source cap multiplies by the
   number of sources; paging deeper *within* one source is not implemented yet.
 
-### Single source (unchanged)
+### Single source
 
 ```bash
 curl -X GET "http://localhost:8088/api/sources/yuedu_xxx/search?q=keyword&page=1&limit=30" \
@@ -54,7 +54,9 @@ curl -X GET "http://localhost:8088/api/sources/yuedu_xxx/search?q=keyword&page=1
 
 Response: `{source_id, source_name, query, page, total, results[]}`，其中每个结果含
 `name / author / url / cover_url / intro / kind / latest_chapter / word_count /
-in_library / book_id`（`book_id` 非空表示已入库）。
+in_library / book_id / sync_hint`（`book_id` 非空表示已入库）。
+
+单源、全部书源及流式搜索结果可带 `sync_hint`。点击「同步」时前端将该值与原始 `url`、`source_id` 一起传给 `POST /api/sync/book`，用于补齐详情页缺少的作者、标签和封面。该值绑定当前用户、书源和完整书籍地址，有效期一小时。缺失、过期或不匹配时按原来的网址同步，书源管理权限检查照常执行。
 
 **本地搜索**（`POST /api/search/advanced`）的每条命中额外带 `cover` / `cover_url`
 （两者同值，去掉一个前先查前端）：封面来自 `books` 表，**不进搜索索引**——用户自选封面

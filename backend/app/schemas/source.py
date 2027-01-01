@@ -61,6 +61,7 @@ class RemoteBookSearchResult(BaseModel):
     author: str = "Unknown"
     url: str
     cover_url: str | None = None
+    sync_hint: str | None = None
     intro: str | None = None
     kind: str | None = None
     latest_chapter: str | None = None

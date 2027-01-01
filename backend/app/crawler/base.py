@@ -27,6 +27,8 @@ class RemoteBook:
     is_r18: bool = False
     # A forum account is not necessarily the credited author of a work.
     submitter: str | None = field(default=None, repr=False)
+    # The page's editor is weaker evidence than a byline on the listing.
+    author_is_fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,7 @@ class RemoteShelfBook:
     # Catalog sources can supply a category before the detail page is fetched.
     # Keep it so sync can retain that classification when detail rules are sparse.
     tags: list[str] = field(default_factory=list)
+    cover_url: str | None = None
 
 
 class BookshelfLoginRequired(ValueError):

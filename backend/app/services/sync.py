@@ -15,12 +15,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from loguru import logger
 
-from app.crawler.base import EmptyTocError
+from app.crawler.base import EmptyTocError, RemoteShelfBook
 from app.crawler.plugins.yuedu.markers import chapter_text_is_blocked
 from app.crawler.plugins.yuedu.selectors import (
     NAV_PATH_SEGMENTS as JUNK_CHAPTER_PATH_SEGMENTS,
     TOC_NOISE_TITLES as JUNK_CHAPTER_TITLES,
 )
+from app.crawler.plugins.yuedu.urls import UrlsMixin
 from app.crawler.registry import get_plugin
 from app.core import transient as core_transient
 from app.core.config import settings, sync_book_concurrency, sync_thread_count
@@ -71,6 +72,13 @@ class SyncPaused(Exception):
 
 _SourceItem = TypeVar("_SourceItem")
 _SyncResult = TypeVar("_SyncResult")
+
+
+def _listing_fields(item: RemoteShelfBook) -> dict:
+    fields = {"discovery_author": item.author, "discovery_tags": item.tags}
+    if cover := getattr(item, "cover_url", None):
+        fields["discovery_cover_url"] = cover
+    return fields
 
 
 async def gather_source_sync(
@@ -528,6 +536,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         exclude_categories: list[str] | None = None,
         refetch_content: bool = False,
         discovery_author: str | None = None,
+        discovery_cover_url: str | None = None,
     ) -> dict:
         source = await self.db.get(Source, source_id)
         if source is None or not source.enabled:
@@ -593,22 +602,21 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         author_name = self._safe_author(remote_book.author)
         if source.plugin_name == "yuedu":
             author_name = clean_source_author(author_name, title=book_title) or "Unknown"
-        detail_has_author = author_name != "Unknown"
+        page_account = author_name if getattr(remote_book, "author_is_fallback", False) is True else None
+        detail_has_author = author_name != "Unknown" and not page_account
         # Listing credits can fill a missing byline, but a post's account
         # or a previous known author must never be replaced by that guess.
         if (not detail_has_author and discovery_author and not getattr(remote_book, "submitter", None)
                 and not getattr(remote_book.chapters[0], "inline_content", None)):
-            author_name = clean_source_author(discovery_author, title=book_title) or "Unknown"
-        is_r18 = (
-            self._is_book_r18(source, remote_book)
-            if is_r18_override is None
-            else bool(is_r18_override)
-        )
-
+            author_name = clean_source_author(discovery_author, title=book_title) or author_name
         clean_tags = self._local_tags if source.plugin_name == "local_markdown" else self._clean_sync_tags
         candidate_tags = clean_tags(remote_book.tags, book_title, author_name)
+        is_r18 = self._is_book_r18(source, remote_book)
         if not candidate_tags:
             candidate_tags = clean_tags(discovery_tags or [], book_title, author_name)
+            is_r18 = is_r18 or detect_r18(tags=discovery_tags)
+        if is_r18_override is not None:
+            is_r18 = bool(is_r18_override)
         matched_tag = _matches_exclusion(candidate_tags, exclude_tags or [])
         candidate_categories = classify_category_names(
             candidate_tags,
@@ -646,7 +654,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         previous_title = book.title
         previous_author = "" if is_new else (book.author_name or "")
         if not is_new:
-            if (not detail_has_author and previous_author
+            if (not detail_has_author and previous_author and previous_author != page_account
                     and previous_author != getattr(remote_book, "submitter", None)):
                 # A legacy single-post title included the sidebar headings.
                 # The previous credit may belong to a neighbouring post too.
@@ -670,6 +678,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         author_id = book.author_id
         remote_cover_url = await self._persist_cover(
             book, plugin, remote_book, author=author_name, title=book_title, force=refetch_content,
+            listing_url=discovery_cover_url,
         )
 
         # Tags are re-derived on every sync: the source is the authority, so a
@@ -1197,42 +1206,51 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
 
     async def _persist_cover(
         self, book, plugin, remote_book, *, author: str = "", title: str = "", force: bool = False,
+        listing_url: str | None = None,
     ) -> str | None:
         """Return the URL corresponding to the cover actually saved."""
-        cover_url = str(getattr(remote_book, "cover_url", "") or "").strip()
-        if not cover_url or not self._is_http_url(cover_url):
-            return None
-        if len(cover_url) > 255 or "\n" in cover_url or " " in cover_url:
-            # A source rule may return several img@src values joined together.
-            # That is not a usable cover and cannot fit the books.cover column.
-            return None
-
         cached = book.cover and self.storage.has_source_cover(book.id, book.cover)
         cached_url = None
         if cached:
             ref = BookRef(book.id, book.source_id or "", book.source_book_id or "")
             meta = self.storage.read_metadata(self.storage.book_dir(author, title, ref)) or {}
             if meta.get("book_id") == book.id and meta.get("cover") == book.cover:
-                cached_url = meta.get("cover_url")
-                if not force and cached_url == cover_url:
-                    return cover_url
+                cached_url = UrlsMixin._strip_url_options_suffix(meta.get("cover_url") or "") or None
 
         fetch = getattr(plugin, "fetch_cover", None)
-        if callable(fetch):
+        public_url = None
+        requests = (str(value or "").strip() for value in (getattr(remote_book, "cover_url", None), listing_url))
+        for request in dict.fromkeys(requests):
+            # Only the download needs Legado's headers. Never publish them in
+            # metadata.json or send them to readers via a redirect.
+            url = UrlsMixin._strip_url_options_suffix(request)
+            if not self._is_http_url(url) or re.search(r'[\s<>{}"]', url):
+                continue
+            if cached and not force and cached_url == url:
+                return cached_url
+            # The column limit applies to a remote fallback, not to the URL
+            # we can download and replace with a short local file path.
+            if not public_url and url == request and len(url) <= 255:
+                public_url = url
+            if not callable(fetch):
+                continue
             try:
-                result = await fetch(cover_url)
+                result = await fetch(request)
                 data = result[0] if isinstance(result, tuple) else result
                 if data:
                     book.cover = self.storage.save_cover(book.id, data)
-                    return cover_url
+                    return url
             except Exception as exc:
-                logger.warning("Could not refresh cover for {}: {}", book.id, describe_error(exc))
+                logger.warning("Could not refresh cover for {}: {}", book.id, type(exc).__name__)
+            if cached:
+                # A failed refresh must not replace a valid file with a thumbnail.
+                return cached_url
 
-        # Keep the previous URL paired with its file so a changed URL retries.
         if cached:
             return cached_url
-        book.cover = cover_url
-        return cover_url
+        if public_url:
+            book.cover = public_url
+        return public_url
 
     async def _get_or_create_book(
         self,
@@ -1731,7 +1749,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
             try:
                 result = await self.sync_book(
                     source_id, shelf_book.url,
-                    discovery_author=shelf_book.author, discovery_tags=shelf_book.tags,
+                    **_listing_fields(shelf_book),
                 )
                 if owner_id and result.get("book_id"):
                     existing_favorite = await self.db.scalar(
@@ -2040,8 +2058,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                     result = await self.sync_book(
                         source_id,
                         sb.url,
-                        discovery_tags=sb.tags,
-                        discovery_author=sb.author,
+                        **_listing_fields(sb),
                     )
                     details.append({
                         "title": result.get("title") or sb.title,
@@ -2266,8 +2283,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                         sb.url,
                         progress_cb=_guarded_chapter_progress,
                         checkpoint_cb=checkpoint_cb,
-                        discovery_tags=sb.tags,
-                        discovery_author=sb.author,
+                        **_listing_fields(sb),
                         exclude_tags=exclude_tags,
                         exclude_categories=exclude_categories,
                     )
@@ -2467,8 +2483,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                                 sb.url,
                                 progress_cb=chapter_progress_cb,
                                 checkpoint_cb=checkpoint_cb,
-                                discovery_tags=sb.tags,
-                                discovery_author=sb.author,
+                                **_listing_fields(sb),
                                 exclude_tags=exclude_tags,
                                 exclude_categories=exclude_categories,
                             )

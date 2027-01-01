@@ -281,8 +281,6 @@ class BookMixin:
             info["intro"] = generic["description"]
         if not info.get("status"):
             info["status"] = generic["status"]
-        if not self._pick_cover_url(info.get("coverUrl"), url):
-            info["coverUrl"] = self._pick_cover_url(generic.get("cover"), url)
         book_title = self._clean_book_title(str(info.get("name") or "").strip()) or "Unknown"
         author = self._clean_author(info.get("author")) or "Unknown"
         tags = self._clean_tags(generic["tags"], book_title, author, extra_noise=[rule_author])
@@ -420,7 +418,7 @@ class BookMixin:
             self._record_book_page_diagnosis(toc_html, toc_url)
         chapters = self._attach_next_urls(chapters)
 
-        cover_url = self._pick_cover_url(info.get("coverUrl"), identity_url)
+        cover_url = generic["cover"]
         description = info.get("intro", "")
         status = info.get("status", "")
 
@@ -434,6 +432,7 @@ class BookMixin:
             tags=tags,
             cover_url=cover_url or None,
             submitter=submitter,
+            author_is_fallback=not article and generic["author_is_fallback"],
         )
 
     async def _extend_paginated_toc(

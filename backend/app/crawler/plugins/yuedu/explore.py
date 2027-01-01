@@ -652,6 +652,8 @@ class ExploreMixin:
                 "name": book.title,
                 "author": self._clean_author(book.author) or "Unknown",
                 "latestChapterTitle": book.latest_chapter_title,
+                "kind": ",".join(book.tags) or None,
+                "coverUrl": book.cover_url,
             }
             for book in shelf_books
         ]
@@ -663,7 +665,7 @@ class ExploreMixin:
         item: dict[str, Any],
         page_url: str | None,
     ) -> dict[str, Any]:
-        """Resolve relative book URLs against the page that contained them."""
+        """Resolve relative book and image URLs before merging category pages."""
         normalized = dict(item)
         book_url = self._explore_item_url(normalized)
         if book_url:
@@ -671,6 +673,8 @@ class ExploreMixin:
                 book_url,
                 page_url or self.base_url,
             )
+        if normalized.get("coverUrl"):
+            normalized["coverUrl"] = self._pick_cover_url(normalized["coverUrl"], page_url) or None
         return normalized
     async def discover_books(self, url: str | None = None, page: int = 1) -> list[RemoteShelfBook]:
         """Discover books from a source's explore/catalog pages.
@@ -710,6 +714,7 @@ class ExploreMixin:
                 url=full_url,
                 latest_chapter_title=item.get("latestChapterTitle"),
                 tags=tags,
+                cover_url=self._pick_cover_url(item.get("coverUrl"), link_base) or None,
             ))
         return books
     async def search_books(
@@ -810,6 +815,8 @@ class ExploreMixin:
                 "author": self._clean_author(book.author) or "Unknown",
                 "bookUrl": book.url,
                 "lastChapter": book.latest_chapter_title,
+                "kind": ",".join(book.tags) or None,
+                "coverUrl": book.cover_url,
             }
             for book in shelf_books
         ]

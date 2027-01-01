@@ -21,6 +21,7 @@ from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup, Tag
 
+from app.crawler.plugins.yuedu.images import cover_candidates, image_sources
 from app.crawler.plugins.yuedu.js_runtime import (
     JsRuntime,
     try_eval_js_pattern,
@@ -618,12 +619,21 @@ class YueduRuleEngine:
             for field in field_names:
                 rule = rules.get(field, "")
                 if rule:
-                    if field in ("bookUrl", "chapterUrl", "coverUrl"):
+                    if field in ("bookUrl", "chapterUrl"):
                         entry[field] = self._eval_rule_first(
                             item, rule, is_url=True
                         )
+                    elif field == "coverUrl":
+                        entry[field] = next(cover_candidates(self._cover_values(item, rule)), None)
                     else:
                         entry[field] = self._eval_field(item, rule)
+
+            if rules.get("bookList") and not entry.get("coverUrl") and isinstance(item, Tag):
+                # A card may only have a lazy image and no working cover rule.
+                images = item.find_all("img", limit=2)
+                if len(images) == 1 and not images[0].find_parent("a", href=re.compile(r"/(?:author|writer|user)/")):
+                    if cover := next(cover_candidates(image_sources(images[0])), None):
+                        entry["coverUrl"] = cover
 
             fmt_js = rules.get("formatJs", "")
             if fmt_js and "chapterName" in entry and entry["chapterName"]:
@@ -632,13 +642,46 @@ class YueduRuleEngine:
             results.append(entry)
         return results
 
+    def _cover_values(self, raw: Any, rule: str) -> Any:
+        """Read lazy attributes on the very images selected by a plain img@src rule."""
+        stripped = self._strip_url_option_suffix(rule)
+        if stripped != rule:
+            # _eval_field strips these options. Attach them to each usable
+            # candidate so the image transport still receives its headers.
+            suffix = rule.partition("##$##")[2].strip()
+            return [url + "," + suffix for url in cover_candidates(self._cover_values(raw, stripped))]
+        if (rule.endswith("@src") and isinstance(raw, (str, Tag))
+                and not any(key in rule for key in ("##", "{{", "@js:", "<js", "@put:", "|", "&&", "%%"))):
+            selector = rule[:-4].strip()
+            if selector:
+                images = self._get_elements(raw, selector)
+                if images and all(el.name == "img" for el in images):
+                    return [src for image in images for src in image_sources(image)]
+        return self._eval_field(raw, rule)
+
+    def book_info_element(self, raw: str | Tag) -> Tag | None:
+        """Legado's HTML init rule selects an element, not its text or a final attribute."""
+        rule = (self.config.get("ruleBookInfo") or {}).get("init") or ""
+        rule = rule.strip()
+        if (not rule or rule.lower().startswith(("$", "@json:", "@get:", "@put:"))
+                or "@js:" in rule or "<js" in rule or "{{" in rule or "##" in rule):
+            return None
+        if rule.lower().startswith("@xpath:"):
+            rule = rule[7:]
+        elements = self._get_elements(raw, rule)
+        return elements[0] if elements else None
+
     def _extract_book_info(self, raw: str, rules: dict[str, Any]) -> dict[str, Any]:
         self._js_content = raw
         init_rule = rules.get("init", "")
         if init_rule:
-            narrowed = self._eval_field(raw, init_rule)
+            if init_rule.lower().startswith("@json:$.") and not any(op in init_rule for op in ("||", "&&", "##")):
+                init_rule = init_rule[6:]  # Get the object, not its formatted text.
+            narrowed = self.book_info_element(raw) or self._eval_field(raw, init_rule)
             if narrowed:
-                raw = str(narrowed) if not isinstance(narrowed, str) else narrowed
+                # Keep nested JSON as objects. str(dict) is not valid JSON.
+                raw = str(narrowed) if isinstance(narrowed, Tag) else narrowed
+                self._js_content = raw
 
         info: dict[str, Any] = {}
         for field in (
@@ -648,8 +691,10 @@ class YueduRuleEngine:
         ):
             rule = rules.get(field, "")
             if rule:
-                if field in ("coverUrl", "tocUrl"):
+                if field == "tocUrl":
                     info[field] = self._eval_rule_first(raw, rule)
+                elif field == "coverUrl":
+                    info[field] = self._cover_values(raw, rule)
                 else:
                     info[field] = self._eval_field(raw, rule)
         return info
@@ -1361,6 +1406,9 @@ class YueduRuleEngine:
         results: list[list[str]] = []
         for rl in rules:
             rl = rl.strip()
+            # Each branch can repeat the mode, e.g. @css:.category@text&&@css:.tag@text.
+            if rl.lower().startswith("@css:"):
+                rl = rl[5:].strip()
             if not rl:
                 continue
             if rl.startswith(("http://", "https://")):

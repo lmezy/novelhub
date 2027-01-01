@@ -129,6 +129,98 @@ async def test_cover_reuse_checks_url_identity_and_file_and_retains_last_good_co
 
 
 @pytest.mark.asyncio
+async def test_cover_download_can_use_long_urls_and_options_without_exposing_headers(tmp_path):
+    service = SyncService(AsyncMock(), BookStorage(str(tmp_path / "books")))
+    book = Book(id="book", title="远山", source_id="source", source_book_id="1")
+    url = URL + "img.jpg?v=" + "a" * 280
+    request = url + ',{"headers": {"Referer": "https://example.test/book/1"}}'
+    remote = SimpleNamespace(cover_url=request)
+    plugin = SimpleNamespace(fetch_cover=AsyncMock(return_value=None))
+    assert await service._persist_cover(book, plugin, remote) is None
+    plugin.fetch_cover.assert_awaited_once_with(request)
+    assert book.cover is None
+    plugin.fetch_cover.return_value = (b"\xff\xd8\xff\xe0content", "image/jpeg")
+    assert await service._persist_cover(book, plugin, remote) == url
+    assert book.cover == "covers/book.jpg"
+    remote.cover_url = URL + 'short.jpg,{"headers":{"X-Source":"example"}}'
+    plugin.fetch_cover.return_value = None
+    other = Book(id="other", title="近海")
+    assert await service._persist_cover(other, plugin, remote) is None
+    assert other.cover is None
+
+
+@pytest.mark.asyncio
+async def test_listing_cover_is_saved_reused_and_replaced_only_by_valid_detail_image(session_factory, tmp_path):
+    storage = BookStorage(str(tmp_path / "books"))
+    url = URL + "8"
+    shelf = RemoteShelfBook("8", "远山", "林海", url, tags=["推理"], cover_url=url + "/list.jpg")
+    chapter = RemoteChapter(url + "/1", "第一章", url + "/1", 1)
+    remote = RemoteBook(url, "远山", "编辑账号", None, None, [chapter], author_is_fallback=True)
+    plugin = SimpleNamespace(
+        discover_books=AsyncMock(return_value=[shelf]), fetch_book=AsyncMock(return_value=remote),
+        fetch_cover=AsyncMock(return_value=(b"\xff\xd8\xff\xe0listing", "image/jpeg")),
+        fetch_chapter_content=AsyncMock(return_value="走过许多青山，终于看见了大海。" * 80),
+    )
+    async with session_factory() as db:
+        db.add(Source(id="source", name="源", enabled=True, plugin_name="yuedu", owner_id="u", config={}))
+        await db.commit()
+    with (
+        patch("app.services.sync.get_plugin", return_value=plugin),
+        patch("app.services.sync.load_source_cookie", AsyncMock(return_value=None)),
+        patch("app.services.sync.search_service"),
+        patch("app.services.sync.refresh_search_kinds", AsyncMock()),
+    ):
+        async with session_factory() as db:
+            result = await SyncService(db, storage).discover_and_sync("source")
+            assert result["books_synced"] == 1
+            book = await db.scalar(select(Book))
+            assert book.author_name == "林海" and set(book.tag_names) == {"推理", "all-ages"}
+            book_id, path = book.id, tmp_path / book.cover
+            assert path.read_bytes().endswith(b"listing")
+            plugin.fetch_cover.assert_awaited_once_with(shelf.cover_url)
+        async with session_factory() as db:
+            await SyncService(db, storage).sync_book("source", url)
+            meta = storage.read_metadata(storage.book_dir("林海", "远山", BookRef(book_id, "source", url)))
+            assert meta["cover_url"] == shelf.cover_url
+            assert meta["tags"] == ["推理"] and meta["author"] == "林海"
+        async with session_factory() as db:
+            await SyncService(db, storage).discover_and_sync("source")
+            plugin.fetch_cover.assert_awaited_once()
+        detail_url = url + "/detail.jpg"
+        plugin.fetch_book.return_value = RemoteBook(url, "远山", "林海", None, None, [chapter], cover_url=detail_url)
+        for image in (b"<html>Error</html>", b"\xff\xd8\xff\xe0detail"):
+            plugin.fetch_cover.return_value = (image, "image/jpeg")
+            async with session_factory() as db:
+                await SyncService(db, storage).discover_and_sync("source")
+                plugin.fetch_cover.assert_awaited_with(detail_url)
+                assert path.read_bytes().endswith(b"listing" if image.startswith(b"<") else b"detail")
+        plugin.fetch_chapter_content.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrency", [1, 2])
+async def test_full_catalog_passes_each_books_metadata_to_its_own_worker(concurrency):
+    db = AsyncMock()
+    db.get.return_value = Source(id="src", enabled=True, plugin_name="yuedu", config={})
+    books = [RemoteShelfBook(str(n), f"小说{n}", f"作家{n}", URL + str(n),
+                             tags=[f"标签{n}"], cover_url=URL + f"{n}.jpg") for n in (1, 2)]
+    plugin = SimpleNamespace(discover_books=AsyncMock(return_value=books))
+    with (
+        patch("app.services.sync.load_source_cookie", AsyncMock(return_value=None)),
+        patch("app.services.sync.get_plugin", return_value=plugin),
+        patch("app.services.sync.SessionLocal", return_value=AsyncMock()),
+        patch.object(SyncService, "sync_book", AsyncMock(return_value={"book_id": "b"})) as sync,
+    ):
+        await SyncService(db).discover_and_sync_all("src", max_pages=1, book_concurrency=concurrency)
+    results = {call.args[1]: call.kwargs for call in sync.await_args_list}
+    for book in books:
+        fields = results[book.url]
+        assert fields["discovery_cover_url"] == book.cover_url
+        assert fields["discovery_author"] == book.author
+        assert fields["discovery_tags"] == book.tags
+
+
+@pytest.mark.asyncio
 async def test_resync_to_restricted_ends_existing_all_ages_publication(session_factory):
     async with session_factory() as db:
         db.add(Book(id="b", source_id="s", source_book_id="1", title="远山", owner_id="u",
