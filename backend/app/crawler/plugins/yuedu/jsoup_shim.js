@@ -611,35 +611,24 @@ __nhEl.prototype.prepend = function (htmlOrEl) {
   }
   return this;
 };
-__nhEl.prototype.getElementsByTag = function (tag) {
+function __nhMatchingDescendants(root, matches) {
   var out = [];
-  var self = this;
   function walk(el) {
     for (var i = 0; i < el._children.length; i++) {
-      var c = el._children[i];
-      if (!c.isText) {
-        if (c.tag.toLowerCase() === String(tag).toLowerCase()) out.push(c);
-        walk(c);
-      }
+      var child = el._children[i];
+      if (child.isText) continue;
+      if (matches(child)) out.push(child);
+      walk(child);
     }
   }
-  walk(self);
+  walk(root);
   return __nhElements(out);
+}
+__nhEl.prototype.getElementsByTag = function (tag) {
+  return __nhMatchingDescendants(this, function (c) { return c.tag.toLowerCase() === String(tag).toLowerCase(); });
 };
 __nhEl.prototype.getElementsByClass = function (cls) {
-  var out = [];
-  var self = this;
-  function walk(el) {
-    for (var i = 0; i < el._children.length; i++) {
-      var c = el._children[i];
-      if (!c.isText) {
-        if (c.hasClass(cls)) out.push(c);
-        walk(c);
-      }
-    }
-  }
-  walk(self);
-  return __nhElements(out);
+  return __nhMatchingDescendants(this, function (c) { return c.hasClass(cls); });
 };
 __nhEl.prototype.getElementById = function (id) {
   var found = null;
@@ -658,34 +647,10 @@ __nhEl.prototype.getElementById = function (id) {
   return found;
 };
 __nhEl.prototype.getElementsByAttribute = function (name) {
-  var out = [];
-  var self = this;
-  function walk(el) {
-    for (var i = 0; i < el._children.length; i++) {
-      var c = el._children[i];
-      if (!c.isText) {
-        if (c.attrs[String(name).toLowerCase()] !== undefined) out.push(c);
-        walk(c);
-      }
-    }
-  }
-  walk(self);
-  return __nhElements(out);
+  return __nhMatchingDescendants(this, function (c) { return c.attrs[String(name).toLowerCase()] !== undefined; });
 };
 __nhEl.prototype.getElementsContainingText = function (text) {
-  var out = [];
-  var self = this;
-  function walk(el) {
-    for (var i = 0; i < el._children.length; i++) {
-      var c = el._children[i];
-      if (!c.isText) {
-        if (c.text().indexOf(text) >= 0) out.push(c);
-        walk(c);
-      }
-    }
-  }
-  walk(self);
-  return __nhElements(out);
+  return __nhMatchingDescendants(this, function (c) { return c.text().indexOf(text) >= 0; });
 };
 __nhEl.prototype.toJSON = function () {
   var out = { tag: this.tag };

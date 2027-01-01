@@ -10,17 +10,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import BookFavorite, BookFavoriteGroup, BookshelfGroup, User
 
 
+async def find_favorite(db: AsyncSession, user: User, book_id: str) -> BookFavorite | None:
+    return await db.scalar(select(BookFavorite).where(
+        BookFavorite.user_id == user.id, BookFavorite.book_id == book_id,
+    ))
+
+
 async def _favorite_for_user(
     db: AsyncSession,
     user: User,
     book_id: str,
 ) -> BookFavorite:
-    favorite = await db.scalar(
-        select(BookFavorite).where(
-            BookFavorite.user_id == user.id,
-            BookFavorite.book_id == book_id,
-        )
-    )
+    favorite = await find_favorite(db, user, book_id)
     if favorite is None:
         raise ValueError("Book is not in your bookshelf")
     return favorite
@@ -43,16 +44,29 @@ async def list_user_groups(db: AsyncSession, user: User) -> list[dict]:
             .order_by(BookshelfGroup.order, BookshelfGroup.created_at)
         )
     ).all()
-    return [
-        {
-            "id": group.id,
-            "name": group.name,
-            "order": group.order,
-            "show": bool(group.show),
-            "count": count or 0,
-        }
-        for group, count in rows
-    ]
+    return [_group_info(group, count) for group, count in rows]
+
+
+def _group_info(group: BookshelfGroup, count: int | None = 0) -> dict:
+    return {
+        "id": group.id,
+        "name": group.name,
+        "order": group.order,
+        "show": bool(group.show),
+        "count": count or 0,
+    }
+
+
+async def _group_name(db: AsyncSession, user: User, name: str, *, excluding: str | None = None) -> str:
+    name = (name or "").strip()[:50]
+    if not name:
+        raise ValueError("Group name is required")
+    query = select(BookshelfGroup).where(BookshelfGroup.user_id == user.id, BookshelfGroup.name == name)
+    if excluding is not None:
+        query = query.where(BookshelfGroup.id != excluding)
+    if await db.scalar(query) is not None:
+        raise ValueError("A group with this name already exists")
+    return name
 
 
 async def create_user_group(
@@ -61,18 +75,7 @@ async def create_user_group(
     name: str,
     show: bool = True,
 ) -> dict:
-    name = (name or "").strip()[:50]
-    if not name:
-        raise ValueError("Group name is required")
-    existing = await db.scalar(
-        select(BookshelfGroup).where(
-            BookshelfGroup.user_id == user.id,
-            BookshelfGroup.name == name,
-        )
-    )
-    if existing is not None:
-        raise ValueError("A group with this name already exists")
-
+    name = await _group_name(db, user, name)
     max_order = await db.scalar(
         select(func.coalesce(func.max(BookshelfGroup.order), 0)).where(
             BookshelfGroup.user_id == user.id
@@ -87,13 +90,7 @@ async def create_user_group(
     )
     db.add(group)
     await db.commit()
-    return {
-        "id": group.id,
-        "name": group.name,
-        "order": group.order,
-        "show": bool(group.show),
-        "count": 0,
-    }
+    return _group_info(group)
 
 
 async def update_user_group(
@@ -108,19 +105,7 @@ async def update_user_group(
         raise ValueError("Group not found")
 
     if name is not None:
-        name = name.strip()[:50]
-        if not name:
-            raise ValueError("Group name is required")
-        duplicate = await db.scalar(
-            select(BookshelfGroup).where(
-                BookshelfGroup.user_id == user.id,
-                BookshelfGroup.name == name,
-                BookshelfGroup.id != group.id,
-            )
-        )
-        if duplicate is not None:
-            raise ValueError("A group with this name already exists")
-        group.name = name
+        group.name = await _group_name(db, user, name, excluding=group.id)
     if show is not None:
         group.show = bool(show)
 
@@ -130,13 +115,7 @@ async def update_user_group(
         .select_from(BookFavoriteGroup)
         .where(BookFavoriteGroup.group_id == group.id)
     )
-    return {
-        "id": group.id,
-        "name": group.name,
-        "order": group.order,
-        "show": bool(group.show),
-        "count": count or 0,
-    }
+    return _group_info(group, count)
 
 
 async def delete_user_group(db: AsyncSession, user: User, group_id: str) -> None:
@@ -188,13 +167,7 @@ async def book_group_ids(db: AsyncSession, user: User, book_id: str) -> list[str
     return list(rows)
 
 
-async def set_book_groups(
-    db: AsyncSession,
-    user: User,
-    book_id: str,
-    group_ids: list[str],
-) -> list[str]:
-    favorite = await _favorite_for_user(db, user, book_id)
+async def _validated_groups(db: AsyncSession, user: User, group_ids: list[str]) -> list[str]:
     group_ids = list(dict.fromkeys(group_ids or []))
     if group_ids:
         groups = await db.scalars(
@@ -206,7 +179,10 @@ async def set_book_groups(
         valid_ids = {g.id for g in groups}
         if valid_ids != set(group_ids):
             raise ValueError("Some groups do not exist")
+    return group_ids
 
+
+async def _replace_groups(db: AsyncSession, favorite: BookFavorite, group_ids: list[str]) -> None:
     await db.execute(
         delete(BookFavoriteGroup).where(
             BookFavoriteGroup.favorite_id == favorite.id
@@ -214,6 +190,17 @@ async def set_book_groups(
     )
     for group_id in group_ids:
         db.add(BookFavoriteGroup(favorite_id=favorite.id, group_id=group_id))
+
+
+async def set_book_groups(
+    db: AsyncSession,
+    user: User,
+    book_id: str,
+    group_ids: list[str],
+) -> list[str]:
+    favorite = await _favorite_for_user(db, user, book_id)
+    group_ids = await _validated_groups(db, user, group_ids)
+    await _replace_groups(db, favorite, group_ids)
     await db.commit()
     return group_ids
 
@@ -227,18 +214,7 @@ async def set_books_groups(
     book_ids = list(dict.fromkeys(book_ids or []))
     if not book_ids:
         return 0
-    group_ids = list(dict.fromkeys(group_ids or []))
-    if group_ids:
-        groups = await db.scalars(
-            select(BookshelfGroup).where(
-                BookshelfGroup.user_id == user.id,
-                BookshelfGroup.id.in_(group_ids),
-            )
-        )
-        valid_ids = {g.id for g in groups}
-        if valid_ids != set(group_ids):
-            raise ValueError("Some groups do not exist")
-
+    group_ids = await _validated_groups(db, user, group_ids)
     favorites = (
         await db.scalars(
             select(BookFavorite).where(
@@ -247,15 +223,7 @@ async def set_books_groups(
             )
         )
     ).all()
-    updated = 0
     for favorite in favorites:
-        await db.execute(
-            delete(BookFavoriteGroup).where(
-                BookFavoriteGroup.favorite_id == favorite.id
-            )
-        )
-        for group_id in group_ids:
-            db.add(BookFavoriteGroup(favorite_id=favorite.id, group_id=group_id))
-        updated += 1
+        await _replace_groups(db, favorite, group_ids)
     await db.commit()
-    return updated
+    return len(favorites)

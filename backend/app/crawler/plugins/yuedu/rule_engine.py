@@ -26,6 +26,7 @@ from app.crawler.plugins.yuedu.js_runtime import (
     try_eval_js_pattern,
     try_eval_format_js,
 )
+from app.crawler.plugins.yuedu.urls import UrlsMixin, matches_book_pattern
 
 logger = logging.getLogger(__name__)
 
@@ -541,13 +542,7 @@ class YueduRuleEngine:
 
     def is_book_detail_url(self, url: str) -> bool:
         """Check if a URL matches the bookUrlPattern (direct detail page)."""
-        pattern = self.config.get("bookUrlPattern", "")
-        if not pattern or not pattern.strip():
-            return False
-        try:
-            return bool(re.search(pattern, url))
-        except re.error:
-            return False
+        return matches_book_pattern(self.config, url)
 
     def parse_search_results(self, html_or_json: str) -> list[dict[str, Any]]:
         return self._extract_list(html_or_json, self.config.get("ruleSearch", {}))
@@ -575,51 +570,23 @@ class YueduRuleEngine:
         self._variables["baseUrl"] = url
         self._variables["bookUrl"] = url
 
-    def get_next_content_urls(
-        self,
-        html_or_json: str,
-        current_url: str | None = None,
-    ) -> list[str]:
-        rules = self.config.get("ruleContent", {})
-        next_rule = rules.get("nextContentUrl", "")
-        if not next_rule:
+    def _next_urls(self, section: str, key: str, raw: str, current_url: str | None) -> list[str]:
+        rule = self.config.get(section, {}).get(key, "")
+        if not rule:
             return []
-        return self._eval_rule_list(
-            html_or_json,
-            next_rule,
-            is_url=True,
-            base_url=current_url,
-        )
+        return self._eval_rule_list(raw, rule, is_url=True, base_url=current_url)
 
-    def get_next_content_url(
-        self,
-        html_or_json: str,
-        current_url: str | None = None,
-    ) -> str | None:
+    def get_next_content_urls(self, html_or_json: str, current_url: str | None = None) -> list[str]:
+        return self._next_urls("ruleContent", "nextContentUrl", html_or_json, current_url)
+
+    def get_next_content_url(self, html_or_json: str, current_url: str | None = None) -> str | None:
         urls = self.get_next_content_urls(html_or_json, current_url)
         return urls[0] if urls else None
 
-    def get_next_toc_urls(
-        self,
-        html_or_json: str,
-        current_url: str | None = None,
-    ) -> list[str]:
-        rules = self.config.get("ruleToc", {})
-        next_rule = rules.get("nextTocUrl", "")
-        if not next_rule:
-            return []
-        return self._eval_rule_list(
-            html_or_json,
-            next_rule,
-            is_url=True,
-            base_url=current_url,
-        )
+    def get_next_toc_urls(self, html_or_json: str, current_url: str | None = None) -> list[str]:
+        return self._next_urls("ruleToc", "nextTocUrl", html_or_json, current_url)
 
-    def get_next_toc_url(
-        self,
-        html_or_json: str,
-        current_url: str | None = None,
-    ) -> str | None:
+    def get_next_toc_url(self, html_or_json: str, current_url: str | None = None) -> str | None:
         urls = self.get_next_toc_urls(html_or_json, current_url)
         return urls[0] if urls else None
 
@@ -727,11 +694,8 @@ class YueduRuleEngine:
         # ``chapterList``/``bookList`` JS steps read sibling nodes through
         # ``java.getString``; Legado resolves those against this element.
         self._js_content = raw
-        reverse = False
-        if rule.startswith("-"):
-            reverse = True
-            rule = rule[1:]
-        elif rule.startswith("+"):
+        reverse = rule.startswith("-")
+        if rule.startswith(("-", "+")):
             rule = rule[1:]
 
         # Legado lets chapterList/bookList be an `<js>`/`@js:` expression that
@@ -808,11 +772,8 @@ class YueduRuleEngine:
         """Port of Legado AnalyzeByJSoup getElements with @ chains and indexes."""
         if not rule:
             return []
-        reverse = False
-        if rule.startswith("-"):
-            reverse = True
-            rule = rule[1:]
-        elif rule.startswith("+"):
+        reverse = rule.startswith("-")
+        if rule.startswith(("-", "+")):
             rule = rule[1:]
         if rule.lower().startswith("@css:"):
             rule = rule[5:].strip()
@@ -1238,8 +1199,6 @@ class YueduRuleEngine:
         so the fetcher can dispatch to the browser instead of requesting a
         path that ends in ``{"webView":true}``.
         """
-        from app.crawler.plugins.yuedu.urls import UrlsMixin
-
         url_option_suffix = ""
         option_match = re.search(r"##\$##\s*(\{.*\})\s*$", str(rule or ""), re.DOTALL)
         if is_url and option_match:
@@ -1382,27 +1341,23 @@ class YueduRuleEngine:
                 fragments.append(remaining)
         return fragments if fragments else [rule]
 
+    def _split_field_rule(self, rule: str, *, code_balance: bool = False) -> tuple[list[str], str]:
+        analyzer = _RuleAnalyzer(rule, code_balance=code_balance)
+        separators = ("&&", "||", "%%") if "##" in rule else self.SEPARATORS
+        try:
+            return analyzer.split_rule(*separators), analyzer.elements_type
+        except RuleUnbalancedError:
+            # Preserve the selector as a single fragment so other fields can still be parsed.
+            message = ("Unbalanced yuedu JSON rule, treating as one fragment: {}" if code_balance
+                       else "Unbalanced yuedu rule, evaluating as a single fragment: {}")
+            logger.debug(message, rule[:160])
+            return [rule], ""
+
     def _eval_css(self, raw: Any, rule: str) -> Any:
         soup = self._ensure_soup(raw)
         if soup is None:
             return None
-        analyzer = _RuleAnalyzer(rule)
-        separators = ("&&", "||", "%%") if "##" in rule else self.SEPARATORS
-        try:
-            rules = analyzer.split_rule(*separators)
-            elem_type = analyzer.elements_type
-        except RuleUnbalancedError:
-            # A rule whose ``[]``/``()`` group never closes cannot be split
-            # the way Legado would (it throws there).  Keep the field usable
-            # by evaluating the whole text as a single selector instead of
-            # failing the book: nothing matches, so the caller falls back to
-            # its own heuristics.
-            logger.debug(
-                "Unbalanced yuedu rule, evaluating as a single fragment: {}",
-                rule[:160],
-            )
-            rules = [rule]
-            elem_type = ""
+        rules, elem_type = self._split_field_rule(rule)
         results: list[list[str]] = []
         for rl in rules:
             rl = rl.strip()
@@ -1565,20 +1520,7 @@ class YueduRuleEngine:
                 raw = parsed
         if not isinstance(raw, (dict, list)):
             return None
-        analyzer = _RuleAnalyzer(rule, code_balance=True)
-        separators = ("&&", "||", "%%") if "##" in rule else self.SEPARATORS
-        try:
-            rules = analyzer.split_rule(*separators)
-            elem_type = analyzer.elements_type
-        except RuleUnbalancedError:
-            # Same fallback as ``_eval_css``: an unbalanced rule must not take
-            # the whole book down with it.
-            logger.debug(
-                "Unbalanced yuedu JSON rule, treating as one fragment: {}",
-                rule[:160],
-            )
-            rules = [rule]
-            elem_type = ""
+        rules, elem_type = self._split_field_rule(rule, code_balance=True)
         results: list[str] = []
         for rl in rules:
             rl = rl.strip()
@@ -2257,21 +2199,20 @@ class YueduRuleEngine:
         return False
 
 
-    def decode_cover(self, image_bytes: bytes) -> bytes | None:
-        """Execute coverDecodeJs on cover image bytes."""
-        code = self.config.get("coverDecodeJs", "")
+    def _decode_image(self, code: str, image_bytes: bytes) -> bytes | None:
         if not code or not code.strip():
             return image_bytes
-
         try:
-            runtime = self._get_js_runtime()
-            result = runtime.eval_bytes_sync(code, image_bytes)
-            if result is not None:
-                return result
+            return self._get_js_runtime().eval_bytes_sync(code, image_bytes)
         except Exception:
-            pass
+            return None
 
-        # Fallback: try common base64 decode if image bytes look encoded
+    def decode_cover(self, image_bytes: bytes) -> bytes | None:
+        result = self._decode_image(self.config.get("coverDecodeJs", ""), image_bytes)
+        if result is not None:
+            return result
+
+        # Only covers with an unsuccessful decode script allow the legacy base64 fallback.
         try:
             text = image_bytes.decode("utf-8", errors="ignore").strip()
             if text and not text.startswith("<") and not text.startswith("\x89"):
@@ -2279,25 +2220,12 @@ class YueduRuleEngine:
                 return base64.b64decode(text)
         except Exception:
             pass
-
         return image_bytes
 
     def decode_content_image(self, image_bytes: bytes) -> bytes | None:
-        """Execute imageDecode on in-content image bytes."""
-        content_rules = self.config.get("ruleContent", {})
-        code = content_rules.get("imageDecode", "")
-        if not code or not code.strip():
-            return image_bytes
-
-        try:
-            runtime = self._get_js_runtime()
-            result = runtime.eval_bytes_sync(code, image_bytes)
-            if result is not None:
-                return result
-        except Exception:
-            pass
-
-        return image_bytes
+        code = self.config.get("ruleContent", {}).get("imageDecode", "")
+        result = self._decode_image(code, image_bytes)
+        return image_bytes if result is None else result
 
     def get_web_js(self) -> str:
         """Get webJs from the content rule configuration."""

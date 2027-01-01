@@ -9,6 +9,7 @@ from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.orm import lazyload, selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.access import require_visible_book
 from app.api.file_response import cached_file_response
 from app.core.config import settings
 from app.core.database import get_db
@@ -23,7 +24,7 @@ from app.services.auth import get_current_user, get_current_user_or_token, requi
 from app.services.book_cleanup import delete_books
 from app.services.book_rating import set_rating_tags
 from app.services.book_title import normalize_title, normalized_title_sql
-from app.services.bookshelf import favorite_group_ids_by_book
+from app.services.bookshelf import favorite_group_ids_by_book, find_favorite
 from app.services.custom_tags import list_book_custom_tags_map
 from app.services.epub import EpubService
 from app.services.local_file_parser import split_text_chapters
@@ -634,17 +635,13 @@ async def set_book_cover(
     db: AsyncSession = Depends(get_db),
 ):
     """Choose a cover from another source book or a direct cover URL."""
-    book = await db.get(Book, book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Book not found")
+    book = await require_visible_book(db, user, book_id)
 
     if payload.cover is not None:
         cover = str(payload.cover).strip()
         book.display_cover = cover or None
     elif payload.source_book_id:
-        source_book = await db.get(Book, payload.source_book_id)
-        if source_book is None or not ensure_book_visible(user, source_book):
-            raise HTTPException(status_code=404, detail="Source book not found")
+        source_book = await require_visible_book(db, user, payload.source_book_id, detail="Source book not found")
         source_cover = source_book.display_cover or source_book.cover
         if not source_cover:
             raise HTTPException(status_code=400, detail="Source book has no cover")
@@ -682,9 +679,7 @@ async def _save_book_visibility(db: AsyncSession, book: Book, user: User) -> Boo
     )
     if book is None:
         raise HTTPException(status_code=404, detail="Book not found")
-    favorite = await db.scalar(
-        select(BookFavorite).where(BookFavorite.user_id == user.id, BookFavorite.book_id == book_id)
-    )
+    favorite = await find_favorite(db, user, book_id)
     return _serialize_book(book, user, favorite is not None)
 
 
@@ -695,9 +690,7 @@ async def publish_book(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    book = await db.get(Book, book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Book not found")
+    book = await require_visible_book(db, user, book_id)
     if user.role not in ("admin", "super_admin") and book.owner_id != user.id:
         raise HTTPException(status_code=403, detail="Cannot publish this book")
     if book.is_r18:
@@ -716,9 +709,7 @@ async def unpublish_book(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    book = await db.get(Book, book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Book not found")
+    book = await require_visible_book(db, user, book_id)
     if user.role not in ("admin", "super_admin") and book.owner_id != user.id:
         raise HTTPException(status_code=403, detail="Cannot unpublish this book")
 
@@ -734,9 +725,7 @@ async def convert_book_to_r18(
     db: AsyncSession = Depends(get_db),
 ):
     """Mark an all-ages book as R18, unpublishing it in the process."""
-    book = await db.get(Book, book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Book not found")
+    book = await require_visible_book(db, user, book_id)
     if user.role not in ("admin", "super_admin") and book.owner_id != user.id:
         raise HTTPException(status_code=403, detail="Cannot modify this book")
 
@@ -785,15 +774,8 @@ async def favorite_book(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    book = await db.get(Book, book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Book not found")
-    existing = await db.scalar(
-        select(BookFavorite).where(
-            BookFavorite.user_id == user.id,
-            BookFavorite.book_id == book_id,
-        )
-    )
+    await require_visible_book(db, user, book_id)
+    existing = await find_favorite(db, user, book_id)
     if existing is None:
         db.add(BookFavorite(id=str(uuid4()), user_id=user.id, book_id=book_id))
         await db.commit()
@@ -806,9 +788,7 @@ async def unfavorite_book(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    book = await db.get(Book, book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Book not found")
+    await require_visible_book(db, user, book_id)
     await db.execute(
         delete(BookFavorite).where(
             BookFavorite.user_id == user.id,
@@ -821,15 +801,8 @@ async def unfavorite_book(
 
 @router.get("/{book_id}", response_model=BookOut)
 async def get_book(book_id: str, user: User = Depends(get_current_user_or_token), db: AsyncSession = Depends(get_db)):
-    book = await db.get(Book, book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Book not found")
-    favorite = await db.scalar(
-        select(BookFavorite).where(
-            BookFavorite.user_id == user.id,
-            BookFavorite.book_id == book_id,
-        )
-    )
+    book = await require_visible_book(db, user, book_id)
+    favorite = await find_favorite(db, user, book_id)
     book.is_favorite = favorite is not None
     custom_tags = await list_book_custom_tags_map(db, [book.id], user)
     shelf_groups = await favorite_group_ids_by_book(db, user.id, [book.id])
@@ -843,9 +816,7 @@ async def set_book_kind(
     user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    book = await db.get(Book, book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Book not found")
+    book = await require_visible_book(db, user, book_id)
 
     kind = payload.kind
     if kind is None:
@@ -869,9 +840,7 @@ async def list_book_sources(
     db: AsyncSession = Depends(get_db),
 ):
     """List other library books with the same title and reading format."""
-    book = await db.get(Book, book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Book not found")
+    book = await require_visible_book(db, user, book_id)
 
     normalized = _normalize_book_title(book.title)
     kind = normalize_kind(getattr(book, "kind", None))
@@ -960,9 +929,7 @@ async def delete_book(book_id: str, db: AsyncSession = Depends(get_db)):
     await delete_books(db, [book.id])
 @router.get("/{book_id}/epub")
 async def download_epub(book_id: str, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    book = await db.get(Book, book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Book not found")
+    book = await require_visible_book(db, user, book_id)
     try:
         epub_bytes = await EpubService(db).generate(book_id)
     except ValueError as exc:

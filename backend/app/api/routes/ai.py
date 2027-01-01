@@ -12,19 +12,20 @@
 
 from __future__ import annotations
 
-import json
+from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from loguru import logger
 
+from app.api.access import require_visible_book as _require_visible_book
+from app.api.event_stream import event_stream
 from app.core.config import settings
 from app.core.database import get_db
-from app.models import Book, User
+from app.models import User
 from app.services.ai import AIService
 from app.services.ai_insights import (
     list_insights,
@@ -35,17 +36,9 @@ from app.services.ai_insights import (
 from app.services.ai_client import AIError, diagnose
 from app.services.ai_config import get_ai_config
 from app.services.auth import get_current_user, require_admin
-from app.services.visibility import ensure_book_visible
 
 
 router = APIRouter(prefix="/ai", tags=["ai"])
-
-
-async def _require_visible_book(db, user: User, book_id: str) -> Book:
-    book = await db.get(Book, book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Book not found")
-    return book
 
 
 def _http_error(exc: Exception) -> HTTPException:
@@ -219,6 +212,17 @@ async def _keep_answer(db: AsyncSession, payload: "ChatRequest", user: User, ans
     )
 
 
+def _chat_args(payload: ChatRequest, message: str) -> dict:
+    return {
+        "book_id": payload.book_id,
+        "message": message,
+        "chapter_number": payload.chapter_number,
+        "context_chapters": payload.context_chapters,
+        "history": [m.model_dump() for m in payload.history],
+        "mode": payload.mode,
+    }
+
+
 @router.post("/chat", response_model=ChatResponse)
 async def ai_chat(payload: ChatRequest, user: User = Depends(get_current_user),
                   db: AsyncSession = Depends(get_db)):
@@ -226,25 +230,12 @@ async def ai_chat(payload: ChatRequest, user: User = Depends(get_current_user),
     await _require_visible_book(db, user, payload.book_id)
     message = await _prompt_message(db, payload)
     try:
-        response = await AIService(db).chat(
-            book_id=payload.book_id,
-            message=message,
-            chapter_number=payload.chapter_number,
-            context_chapters=payload.context_chapters,
-            history=[m.model_dump() for m in payload.history],
-            mode=payload.mode,
-        )
+        response = await AIService(db).chat(**_chat_args(payload, message))
     except Exception as exc:
         raise _http_error(exc) from exc
     await _keep_answer(db, payload, user, str(response.get("answer") or ""),
                        model=str(response.get("model") or ""))
     return response
-
-
-async def _sse(events: AsyncIterator[dict[str, Any]]) -> AsyncIterator[str]:
-    async for event in events:
-        yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-    yield "data: {\"type\": \"end\"}\n\n"
 
 
 @router.post("/chat/stream")
@@ -257,14 +248,7 @@ async def ai_chat_stream(payload: ChatRequest, user: User = Depends(get_current_
     replay = {"text": [], "model": ""}
 
     async def _stream_and_remember() -> AsyncIterator[dict[str, Any]]:
-        async for event in service.stream_chat(
-            book_id=payload.book_id,
-            message=message,
-            chapter_number=payload.chapter_number,
-            context_chapters=payload.context_chapters,
-            history=[m.model_dump() for m in payload.history],
-            mode=payload.mode,
-        ):
+        async for event in service.stream_chat(**_chat_args(payload, message)):
             kind = event.get("type")
             if kind == "delta":
                 replay["text"].append(str(event.get("text") or ""))
@@ -275,65 +259,40 @@ async def ai_chat_stream(payload: ChatRequest, user: User = Depends(get_current_
             db, payload, user, "".join(replay["text"]), model=replay["model"],
         )
 
-    return StreamingResponse(
-        _sse(_stream_and_remember()),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            # nginx sits in front of the backend in the shipped compose file;
-            # without this it buffers the whole stream and the user sees the
-            # answer appear all at once at the end.
-            "X-Accel-Buffering": "no",
-        },
-    )
+    return event_stream(_stream_and_remember())
+
+
+@asynccontextmanager
+async def _book_analysis(db: AsyncSession, user: User, book_id: str) -> AsyncIterator[AIService]:
+    await _require_visible_book(db, user, book_id)
+    try:
+        yield AIService(db)
+    except Exception as exc:
+        raise _http_error(exc) from exc
 
 
 @router.post("/summary", response_model=SummaryResponse)
 async def ai_summary(payload: SummaryRequest, user: User = Depends(get_current_user),
                      db: AsyncSession = Depends(get_db)):
     """Generate a summary for a book or a range of chapters."""
-    await _require_visible_book(db, user, payload.book_id)
-    try:
-        return await AIService(db).summarize(
-            book_id=payload.book_id,
-            chapter_start=payload.chapter_start,
-            chapter_end=payload.chapter_end,
-            max_chapters=payload.max_chapters,
-            style=payload.style,
-        )
-    except Exception as exc:
-        raise _http_error(exc) from exc
+    async with _book_analysis(db, user, payload.book_id) as service:
+        return await service.summarize(**payload.model_dump())
 
 
 @router.post("/person", response_model=CharacterResponse)
 async def ai_characters(payload: CharacterRequest, user: User = Depends(get_current_user),
                         db: AsyncSession = Depends(get_db)):
     """Analyze and list characters in a book."""
-    await _require_visible_book(db, user, payload.book_id)
-    try:
-        return await AIService(db).analyze_characters(
-            book_id=payload.book_id,
-            chapter_start=payload.chapter_start,
-            chapter_end=payload.chapter_end,
-        )
-    except Exception as exc:
-        raise _http_error(exc) from exc
+    async with _book_analysis(db, user, payload.book_id) as service:
+        return await service.analyze_characters(**payload.model_dump())
 
 
 @router.post("/timeline", response_model=TimelineResponse)
 async def ai_timeline(payload: TimelineRequest, user: User = Depends(get_current_user),
                       db: AsyncSession = Depends(get_db)):
     """Extract a timeline of events from a book."""
-    await _require_visible_book(db, user, payload.book_id)
-    try:
-        return await AIService(db).extract_timeline(
-            book_id=payload.book_id,
-            chapter_start=payload.chapter_start,
-            chapter_end=payload.chapter_end,
-        )
-    except Exception as exc:
-        raise _http_error(exc) from exc
+    async with _book_analysis(db, user, payload.book_id) as service:
+        return await service.extract_timeline(**payload.model_dump())
 
 
 @router.post("/transform", response_model=TransformResponse)
@@ -343,14 +302,7 @@ async def ai_transform(payload: TransformRequest, user: User = Depends(get_curre
     if payload.book_id:
         await _require_visible_book(db, user, payload.book_id)
     try:
-        return await AIService(db).transform(
-            text=payload.text,
-            action=payload.action,
-            book_id=payload.book_id,
-            chapter_number=payload.chapter_number,
-            instruction=payload.instruction,
-            target_language=payload.target_language,
-        )
+        return await AIService(db).transform(**payload.model_dump())
     except Exception as exc:
         raise _http_error(exc) from exc
 
@@ -362,23 +314,7 @@ async def ai_transform_stream(payload: TransformRequest,
     """Streamed selected-text action (same contract as ``/ai/chat/stream``)."""
     if payload.book_id:
         await _require_visible_book(db, user, payload.book_id)
-    events = AIService(db).stream_transform(
-        text=payload.text,
-        action=payload.action,
-        book_id=payload.book_id,
-        chapter_number=payload.chapter_number,
-        instruction=payload.instruction,
-        target_language=payload.target_language,
-    )
-    return StreamingResponse(
-        _sse(events),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    return event_stream(AIService(db).stream_transform(**payload.model_dump()))
 
 
 class AITestRequest(BaseModel):

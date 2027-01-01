@@ -92,15 +92,17 @@ def _carry_result_counters(previous: dict | None, addition: dict | None) -> dict
     task that synced 68 books before a proxy outage used to lose those 68 when
     the retry reported (or failed with) zero.
     """
-    merged = dict(previous or {})
-    addition = addition or {}
-    for key in _RESULT_COUNTER_KEYS:
-        merged[key] = int(merged.get(key, 0) or 0) + int(addition.get(key, 0) or 0)
-    merged["pages_checked"] = max(
-        int(merged.get("pages_checked", 0) or 0),
-        int(addition.get("pages_checked", 0) or 0),
-    )
-    return merged
+    return {**(previous or {}), **_counter_totals(previous or {}, addition or {})}
+
+
+def _counter_totals(previous: dict, addition: dict) -> dict:
+    # Resume pages are absolute positions. Book and chapter counts are deltas.
+    totals = {
+        key: int(previous.get(key) or 0) + int(addition.get(key) or 0)
+        for key in _RESULT_COUNTER_KEYS
+    }
+    totals["pages_checked"] = max(int(previous.get("pages_checked") or 0), int(addition.get("pages_checked") or 0))
+    return totals
 
 
 async def _write_task_row(task_id: str, values: dict[str, Any]) -> bool:
@@ -267,15 +269,10 @@ async def run_crawl_task_async(task_id: str, *, book_concurrency: int | None = N
             # Tasks created before the counters moved into ``result`` only have
             # numbers in ``progress``; keep those instead of reporting zero.
             previous_result = {
-                key: int(progress_state.get(key, 0) or 0)
-                for key in _RESULT_COUNTER_KEYS
+                key: int(progress_state.get(key) or 0)
+                for key in (*_RESULT_COUNTER_KEYS, "pages_checked")
             }
-            previous_result["pages_checked"] = int(
-                progress_state.get("pages_checked", 0) or 0
-            )
-        for _key in _RESULT_COUNTER_KEYS:
-            progress_state[_key] = 0
-        progress_state["pages_checked"] = 0
+        progress_state.update(dict.fromkeys((*_RESULT_COUNTER_KEYS, "pages_checked"), 0))
         start_page = int(progress_state.get("next_page") or 1)
         chapter_progress_updates = 0
         chapter_progress_committed_at = time.monotonic()
@@ -283,8 +280,7 @@ async def run_crawl_task_async(task_id: str, *, book_concurrency: int | None = N
         db_lock = asyncio.Lock()
 
         def _running_progress() -> dict:
-            combined = _carry_result_counters(previous_result, progress_state)
-            totals = {key: combined[key] for key in (*_RESULT_COUNTER_KEYS, "pages_checked")}
+            totals = _counter_totals(previous_result, progress_state)
             return {**progress_state, **totals, "checkpoint_totals": totals}
 
         async def _wait_if_paused() -> None:
@@ -430,9 +426,8 @@ async def run_crawl_task_async(task_id: str, *, book_concurrency: int | None = N
             previous = previous_result
             merged = dict(result)
             merged.pop("recent_pages", None)
-            for key in ("books_found", "books_synced", "books_failed", "books_filtered", "chapters_created", "chapters_skipped", "chapters_failed"):
-                merged[key] = int(previous.get(key, 0) or 0) + int(result.get(key, 0) or 0)
-            merged["pages_checked"] = max(int(previous.get("pages_checked", 0) or 0), int(result.get("pages_checked", 0) or 0))
+            totals = _counter_totals(previous, result)
+            merged.update(totals)
             merged["details"] = _cap_task_details(
                 [*(previous.get("details") or []), *(result.get("details") or [])]
             )
@@ -443,14 +438,7 @@ async def run_crawl_task_async(task_id: str, *, book_concurrency: int | None = N
                     "status": "pending",
                     "result": merged,
                     "progress": {
-                        "pages_checked": merged.get("pages_checked", 0),
-                        "books_found": merged.get("books_found", 0),
-                        "books_synced": merged.get("books_synced", 0),
-                        "books_failed": merged.get("books_failed", 0),
-                        "books_filtered": merged.get("books_filtered", 0),
-                        "chapters_created": merged.get("chapters_created", 0),
-                        "chapters_skipped": merged.get("chapters_skipped", 0),
-                        "chapters_failed": merged.get("chapters_failed", 0),
+                        **totals,
                         "next_page": result.get("next_page", start_page),
                         "recent_pages": result.get("recent_pages", []),
                     },
@@ -478,17 +466,7 @@ async def run_crawl_task_async(task_id: str, *, book_concurrency: int | None = N
                 ),
                 "error": result.get("discovery_error"),
                 "result": merged,
-                "progress": {
-                    "pages_checked": merged.get("pages_checked", 0),
-                    "books_found": merged.get("books_found", 0),
-                    "books_synced": merged.get("books_synced", 0),
-                    "books_failed": merged.get("books_failed", 0),
-                    "books_filtered": merged.get("books_filtered", 0),
-                    "chapters_created": merged.get("chapters_created", 0),
-                    "chapters_skipped": merged.get("chapters_skipped", 0),
-                    "chapters_failed": merged.get("chapters_failed", 0),
-                    "done": True,
-                },
+                "progress": {**totals, "done": True},
                 "finished_at": naive_now(),
             })
             return result

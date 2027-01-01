@@ -1,56 +1,45 @@
-from pydantic import BaseModel, EmailStr, field_validator
+from collections.abc import Callable
+from typing import Annotated
+
+from pydantic import AfterValidator, BaseModel, EmailStr, field_validator
 
 from app.services.validation import password_error, username_error
 
 
+def _checked_by(error_for: Callable[[str], str | None]) -> AfterValidator:
+    def validate(value: str) -> str:
+        if error := error_for(value):
+            raise ValueError(error)
+        return value
 
-class UserCreate(BaseModel):
+    return AfterValidator(validate)
 
-    username:str
 
+NewPassword = Annotated[str, _checked_by(password_error)]
+
+
+class AccountCreate(BaseModel):
+    username: Annotated[str, _checked_by(username_error)]
     email: EmailStr | None = None
+    password: NewPassword
 
-    password:str
 
+class UserCreate(AccountCreate):
     invite_code: str | None = None
-
-    @field_validator("username")
-    @classmethod
-    def _validate_username(cls, value: str) -> str:
-        error = username_error(value)
-        if error:
-            raise ValueError(error)
-        return value
-
-    @field_validator("password")
-    @classmethod
-    def _validate_password(cls, value: str) -> str:
-        error = password_error(value)
-        if error:
-            raise ValueError(error)
-        return value
-
 
 
 class UserLogin(BaseModel):
-
-    username:str
-
-    password:str
-
+    username: str
+    password: str
 
 
 class UserOut(BaseModel):
-
-    id:str
-
-    username:str
+    id: str
+    username: str
     nickname: str | None = None
 
     email: str | None = None
-
     role: str
-
     r18_enabled: bool = False
     non_r18_enabled: bool = True
     can_manage_visibility: bool = False
@@ -71,10 +60,8 @@ class UserSelfVisibilityUpdate(BaseModel):
     r18_enabled: bool | None = None
     non_r18_enabled: bool | None = None
 
-
     class Config:
-
-        from_attributes=True
+        from_attributes = True
 
 
 class UserSettingsUpdate(BaseModel):
@@ -91,7 +78,6 @@ class UserSettingsUpdate(BaseModel):
     def _validate_tap_actions(cls, value: dict | None) -> dict | None:
         if value is None:
             return value
-        region_keys = ("tl", "tc", "tr", "ml", "mc", "mr", "bl", "bc", "br")
         valid_actions = (
             "none",
             "menu",
@@ -112,9 +98,9 @@ class UserSettingsUpdate(BaseModel):
             "br": "next_page",
         }
         normalized: dict[str, str] = {}
-        for key in region_keys:
+        for key, default in defaults.items():
             raw = value.get(key)
-            action = str(raw).strip() if raw is not None else defaults[key]
+            action = str(raw).strip() if raw is not None else default
             if action not in valid_actions:
                 raise ValueError(
                     f"tap_actions.{key} must be one of: {', '.join(valid_actions)}"

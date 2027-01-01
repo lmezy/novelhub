@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.access import require_manageable_source
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.transient import UpstreamBackoff, UpstreamStatusError, is_transient_transport_error
@@ -24,12 +25,6 @@ router = APIRouter(
     tags=["cookies"],
     dependencies=[Depends(get_current_user)],
 )
-
-
-def _can_access_source(user: User, source: Source) -> bool:
-    if user.role in ("admin", "super_admin"):
-        return True
-    return source.owner_id is not None and source.owner_id == user.id
 
 
 @router.get("", response_model=list[CookieOut])
@@ -57,9 +52,7 @@ async def create_cookie(
 ):
     try:
         repo = CookieRepository(db)
-        source = await db.get(Source, payload.source)
-        if source is None or not _can_access_source(user, source):
-            raise HTTPException(status_code=404, detail="Source not found")
+        await require_manageable_source(db, user, payload.source)
         existing = await repo.get_by_source(payload.source)
         if existing:
             raise HTTPException(status_code=409, detail="Cookie for this source already exists")
@@ -83,6 +76,16 @@ async def create_cookie(
         raise HTTPException(status_code=500, detail=f"Internal error while saving cookie: {str(exc)[:300]}")
 
 
+async def _require_cookie(
+    repo: CookieRepository, db: AsyncSession, user: User, cookie_id: str,
+) -> Cookie:
+    cookie = await repo.get(cookie_id)
+    if cookie is None:
+        raise HTTPException(status_code=404, detail="Cookie not found")
+    await require_manageable_source(db, user, cookie.source, detail="Cookie not found")
+    return cookie
+
+
 @router.get("/{cookie_id}", response_model=CookieOut)
 async def get_cookie(
     cookie_id: str,
@@ -90,13 +93,7 @@ async def get_cookie(
     db: AsyncSession = Depends(get_db),
 ):
     repo = CookieRepository(db)
-    cookie = await repo.get(cookie_id)
-    if cookie is None:
-        raise HTTPException(status_code=404, detail="Cookie not found")
-    source = await db.get(Source, cookie.source)
-    if source is None or not _can_access_source(user, source):
-        raise HTTPException(status_code=404, detail="Cookie not found")
-    return cookie
+    return await _require_cookie(repo, db, user, cookie_id)
 
 
 @router.put("/{cookie_id}", response_model=CookieOut)
@@ -107,12 +104,7 @@ async def update_cookie(
     db: AsyncSession = Depends(get_db),
 ):
     repo = CookieRepository(db)
-    cookie = await repo.get(cookie_id)
-    if cookie is None:
-        raise HTTPException(status_code=404, detail="Cookie not found")
-    source = await db.get(Source, cookie.source)
-    if source is None or not _can_access_source(user, source):
-        raise HTTPException(status_code=404, detail="Cookie not found")
+    cookie = await _require_cookie(repo, db, user, cookie_id)
     data = payload.model_dump(exclude_unset=True)
     if "cookie_data" in data and data["cookie_data"] is not None:
         cookie.cookie_data = encrypt_cookie(data["cookie_data"])
@@ -138,12 +130,7 @@ async def delete_cookie(
     db: AsyncSession = Depends(get_db),
 ):
     repo = CookieRepository(db)
-    cookie = await repo.get(cookie_id)
-    if cookie is None:
-        raise HTTPException(status_code=404, detail="Cookie not found")
-    source = await db.get(Source, cookie.source)
-    if source is None or not _can_access_source(user, source):
-        raise HTTPException(status_code=404, detail="Cookie not found")
+    cookie = await _require_cookie(repo, db, user, cookie_id)
     await repo.delete(cookie)
     await db.commit()
 
@@ -160,9 +147,7 @@ async def test_cookie(
     """
     from app.crawler.registry import get_plugin
 
-    source = await db.get(Source, payload.source)
-    if source is None or not _can_access_source(user, source):
-        raise HTTPException(status_code=404, detail="Source not found")
+    source = await require_manageable_source(db, user, payload.source)
 
     value = payload.cookie_data.strip()
     if not value:
@@ -240,9 +225,7 @@ async def refresh_cookie(
     cookie = await db.get(Cookie, cookie_id)
     if cookie is None:
         raise HTTPException(status_code=404, detail="Cookie not found")
-    source = await db.get(Source, cookie.source)
-    if source is None or not _can_access_source(user, source):
-        raise HTTPException(status_code=404, detail="Cookie not found")
+    await require_manageable_source(db, user, cookie.source, detail="Cookie not found")
     try:
         result = await CookieHealthService.refresh_single_cookie(cookie_id)
         if result.get("success"):

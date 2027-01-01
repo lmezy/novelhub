@@ -98,20 +98,6 @@ def _extract_meta_lines(text: str) -> dict:
     return meta
 
 
-def _title_from_filename(filename: str | None) -> str:
-    if not filename:
-        return ""
-    title, _author = analyze_name_author(filename)
-    return "" if title == "Unknown" else title
-
-
-def _author_from_filename(filename: str | None) -> str:
-    if not filename:
-        return ""
-    _title, author = analyze_name_author(filename)
-    return "" if author == "Unknown" else author
-
-
 def extract_description(text: str, limit: int = 500) -> str | None:
     """Return the first plausible description paragraph from local text."""
     for line in text.splitlines()[:200]:
@@ -205,20 +191,14 @@ def enrich_book_metadata(
     text = "\n\n".join(text_parts)
     line_meta = _extract_meta_lines(text)
 
-    title = str(
-        meta.get("title")
-        or line_meta.get("title")
-        or _title_from_filename(filename)
-        or fallback_title
-        or ""
-    ).strip()
-    author = str(
-        meta.get("author")
-        or line_meta.get("author")
-        or _author_from_filename(filename)
-        or fallback_author
-        or "Unknown"
-    ).strip()
+    title = meta.get("title") or line_meta.get("title")
+    author = meta.get("author") or line_meta.get("author")
+    if filename and (not title or not author):
+        name, writer = analyze_name_author(filename)
+        title = title or (name if name != "Unknown" else "")
+        author = author or (writer if writer != "Unknown" else "")
+    title = str(title or fallback_title or "").strip()
+    author = str(author or fallback_author or "Unknown").strip()
     description = str(
         meta.get("description")
         or extract_description(text)

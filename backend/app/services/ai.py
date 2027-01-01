@@ -422,11 +422,7 @@ class AIService:
         cfg = await self.config()
         budget = max(2000, int(cfg.context_chars))
 
-        if mode == "rag":
-            bundle = await self._bundle_rag(book_id, question, cfg.rag_top_k)
-            if bundle.sources:
-                return bundle
-        elif mode == "auto":
+        if mode in ("rag", "auto"):
             bundle = await self._bundle_rag(book_id, question, cfg.rag_top_k)
             if bundle.sources:
                 return bundle
@@ -652,42 +648,14 @@ class AIService:
     async def analyze_characters(self, book_id: str, *,
                                  chapter_start: int | None = None,
                                  chapter_end: int | None = None) -> dict:
-        book = await self._book(book_id)
-        client = await self._client()
-        cfg = await self.config()
-        bundle = await self._bundle_sampled(
-            book_id, max_chapters=ANALYSIS_MAX_CHAPTERS,
-            budget=cfg.context_chars, mode="sampled",
-        )
-        if not bundle.text:
-            raise ValueError("这本书还没有可读取的正文，无法识别人物。")
-
-        user = (
-            f"书名：{book.title}\n"
-            f"作者：{book.author_name or '未知'}\n"
-            f"简介：{_trim(book.description or '', 600)}\n\n"
-            f"{bundle.text}\n\n请识别主要人物。"
-        )
-        result = await client.chat(
-            [{"role": "system", "content": SYSTEM_CHARACTERS},
-             {"role": "user", "content": user}],
-            max_tokens=self._analysis_budget(cfg),
-            timeout=self._analysis_timeout(cfg),
-        )
-        characters, parsed = parse_json_list(result.text)
-        return {
-            "characters": characters,
-            "parsed": parsed,
-            "raw": "" if parsed else result.text[:2000],
-            "model": result.model or cfg.effective_model,
-            "provider": cfg.provider,
-            "tokens_used": result.tokens_used,
-            "chapters_scanned": bundle.chapters,
-        }
+        return await self._analyze_sample(book_id, characters=True)
 
     async def extract_timeline(self, book_id: str, *,
                                chapter_start: int | None = None,
                                chapter_end: int | None = None) -> dict:
+        return await self._analyze_sample(book_id, characters=False)
+
+    async def _analyze_sample(self, book_id: str, *, characters: bool) -> dict:
         book = await self._book(book_id)
         client = await self._client()
         cfg = await self.config()
@@ -696,22 +664,22 @@ class AIService:
             budget=cfg.context_chars, mode="sampled",
         )
         if not bundle.text:
-            raise ValueError("这本书还没有可读取的正文，无法整理时间线。")
+            action = "识别人物" if characters else "整理时间线"
+            raise ValueError(f"这本书还没有可读取的正文，无法{action}。")
 
-        user = (
-            f"书名：{book.title}\n"
-            f"作者：{book.author_name or '未知'}\n\n"
-            f"{bundle.text}\n\n请整理主要事件的时间线。"
-        )
+        header = f"书名：{book.title}\n作者：{book.author_name or '未知'}"
+        if characters:
+            header += f"\n简介：{_trim(book.description or '', 600)}"
+        instruction = "请识别主要人物。" if characters else "请整理主要事件的时间线。"
         result = await client.chat(
-            [{"role": "system", "content": SYSTEM_TIMELINE},
-             {"role": "user", "content": user}],
+            [{"role": "system", "content": SYSTEM_CHARACTERS if characters else SYSTEM_TIMELINE},
+             {"role": "user", "content": f"{header}\n\n{bundle.text}\n\n{instruction}"}],
             max_tokens=self._analysis_budget(cfg),
             timeout=self._analysis_timeout(cfg),
         )
-        events, parsed = parse_json_list(result.text)
+        items, parsed = parse_json_list(result.text)
         return {
-            "events": events,
+            "characters" if characters else "events": items,
             "parsed": parsed,
             "raw": "" if parsed else result.text[:2000],
             "model": result.model or cfg.effective_model,

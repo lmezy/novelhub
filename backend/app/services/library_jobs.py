@@ -14,8 +14,6 @@ when the administrator selects 0.
 from __future__ import annotations
 
 import asyncio
-import json
-import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Mapping
@@ -24,6 +22,7 @@ from loguru import logger
 
 from app.core.clock import naive_now
 from app.core.config import settings
+from app.services import job_progress
 from app.services.rag_jobs import acquire_file_lock, release_file_lock
 
 STATE_FILE = ".library-jobs.json"
@@ -49,53 +48,18 @@ def _lock_path() -> Path:
 
 
 def empty_state() -> dict[str, Any]:
-    return {
-        "running": False,
-        "phase": "idle",
-        "limit": DEFAULT_BOOKS_PER_RUN,
-        "force": False,
-        "total": 0,
-        "done": 0,
-        "skipped": 0,
-        "failed": 0,
-        "vectors": 0,
-        "current": None,
-        "model": "",
-        "started_at": None,
-        "updated_at": None,
-        "finished_at": None,
-        "message": "",
-        "error": None,
-        "cancel_requested": False,
-    }
+    return job_progress.initial(
+        limit=DEFAULT_BOOKS_PER_RUN, force=False, total=0, done=0, skipped=0, failed=0,
+        vectors=0, current=None, model="",
+    )
 
 
 def read_state() -> dict[str, Any]:
-    state = empty_state()
-    try:
-        raw = json.loads(state_path().read_text(encoding="utf-8"))
-    except Exception:
-        return state
-    if not isinstance(raw, dict):
-        return state
-    for key in state:
-        if key in raw:
-            state[key] = raw[key]
-    return state
+    return job_progress.read(state_path(), empty_state())
 
 
 def _write(state: Mapping[str, Any]) -> dict[str, Any]:
-    payload = {**empty_state(), **dict(state)}
-    payload["updated_at"] = naive_now().isoformat(timespec="seconds")
-    path = state_path()
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)
-    except Exception as exc:  # progress must never break the build
-        logger.debug("Could not write library job state: {}", exc)
-    return payload
+    return job_progress.save(state_path(), {**empty_state(), **state}, "library job state")
 
 
 def status() -> dict[str, Any]:

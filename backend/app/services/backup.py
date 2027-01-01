@@ -50,74 +50,44 @@ class BackupService:
 
     async def create_full_backup(self) -> str:
         """Create a full backup: database dump + books + covers."""
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        backup_name = f"full_{ts}.tar.zst"
-        backup_path = self._backup_dir / backup_name
-
-        logger.info("Starting full backup: {}", backup_name)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            staged = Path(tmp) / "backup"
-            staged.mkdir()
-
-            # Database dump
-            db_dump = staged / "database.sql"
-            await self._dump_database(db_dump)
-
-            # Books content
-            books_src = Path(settings.STORAGE_PATH)
-            if books_src.exists():
-                shutil.copytree(books_src, staged / "books",
-                                symlinks=True, dirs_exist_ok=True)
-
-            # Covers
-            covers_src = Path(settings.STORAGE_PATH).parent / "covers"
-            if covers_src.exists():
-                shutil.copytree(covers_src, staged / "covers",
-                                symlinks=True, dirs_exist_ok=True)
-
-            # Manifest
-            (staged / "manifest.json").write_text(json.dumps({
-                "type": "full",
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }, indent=2), encoding="utf-8")
-
-            # Compress with zstd
-            await self._compress_dir(staged, backup_path)
-
-        size_mb = backup_path.stat().st_size / (1024 * 1024)
-        logger.info("Full backup complete: {} ({:.1f} MB)", backup_name, size_mb)
-        return str(backup_path)
+        return await self._create_archive(incremental=False)
 
     async def create_incremental_backup(self) -> str:
         """Create incremental backup of files changed since last backup."""
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        backup_name = f"incr_{ts}.tar.zst"
-        backup_path = self._backup_dir / backup_name
+        return await self._create_archive(incremental=True)
 
-        logger.info("Starting incremental backup: {}", backup_name)
-        last_time = self._get_last_backup_time()
+    async def _create_archive(self, *, incremental: bool) -> str:
+        kind = "incremental" if incremental else "full"
+        prefix = "incr" if incremental else "full"
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        backup_path = self._backup_dir / f"{prefix}_{ts}.tar.zst"
+        logger.info("Starting {} backup: {}", kind, backup_path.name)
+        last_time = self._get_last_backup_time() if incremental else None
 
         with tempfile.TemporaryDirectory() as tmp:
             staged = Path(tmp) / "backup"
             staged.mkdir()
+            if not incremental:
+                await self._dump_database(staged / "database.sql")
 
-            books_src = Path(settings.STORAGE_PATH)
-            if books_src.exists():
-                books_dest = staged / "books"
-                books_dest.mkdir(parents=True)
-                self._copy_changed(books_src, books_dest, last_time)
+            books = Path(settings.STORAGE_PATH)
+            if incremental:
+                if books.exists():
+                    (staged / "books").mkdir()
+                    self._copy_changed(books, staged / "books", last_time)
+            else:
+                for name, source in (("books", books), ("covers", books.parent / "covers")):
+                    if source.exists():
+                        shutil.copytree(source, staged / name, symlinks=True, dirs_exist_ok=True)
 
-            (staged / "manifest.json").write_text(json.dumps({
-                "type": "incremental",
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "based_on": last_time.isoformat() if last_time else None,
-            }, indent=2), encoding="utf-8")
-
+            manifest: dict[str, str | None] = {"type": kind, "timestamp": datetime.now(timezone.utc).isoformat()}
+            if incremental:
+                manifest["based_on"] = last_time.isoformat() if last_time else None
+            (staged / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
             await self._compress_dir(staged, backup_path)
 
         size_mb = backup_path.stat().st_size / (1024 * 1024)
-        logger.info("Incremental backup complete: {} ({:.1f} MB)", backup_name, size_mb)
+        logger.info("{} backup complete: {} ({:.1f} MB)", kind.capitalize(), backup_path.name, size_mb)
         return str(backup_path)
 
     def list_backups(self) -> list[dict]:

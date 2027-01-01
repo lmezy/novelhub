@@ -5,7 +5,6 @@ Endpoints:
 - POST /api/yuedu/preview  Preview what sources a URL would import
 """
 
-import asyncio
 import hashlib
 import html
 import json
@@ -954,6 +953,12 @@ class YueduImportSyncRequest(BaseModel):
     exclude_tags: list[str] = Field(default_factory=list)
     exclude_categories: list[str] = Field(default_factory=list)
 
+    def as_import(self) -> YueduImportRequest:
+        return YueduImportRequest(
+            url=self.url, json_text=self.json_text, is_r18=self.is_r18,
+            cookie=self.cookie, scope=self.scope, show_contributor=self.show_contributor,
+        )
+
 
 class YueduImportSyncResult(BaseModel):
     sources_total: int
@@ -978,18 +983,7 @@ async def import_yuedu_sources_as_tasks(
     db: AsyncSession = Depends(get_db),
 ):
     """Import sources and enqueue one crawl task per source for progress tracking."""
-    import_result = await import_yuedu_sources(
-        YueduImportRequest(
-            url=payload.url,
-            json_text=payload.json_text,
-            is_r18=payload.is_r18,
-            cookie=payload.cookie,
-            scope=payload.scope,
-            show_contributor=payload.show_contributor,
-        ),
-        user,
-        db,
-    )
+    import_result = await import_yuedu_sources(payload.as_import(), user, db)
     if import_result.status == "pending_approval":
         return YueduImportTaskResult(tasks=[])
 
@@ -1046,22 +1040,10 @@ async def import_and_sync_all(
     4. For each source, discover books from explore/category pages
     5. Return comprehensive results
     """
-    from uuid import uuid4
-    from app.services.sync import SyncService
+    from app.services.sync import SyncService, gather_source_sync
 
     # Step 1: Import sources
-    import_result = await import_yuedu_sources(
-        YueduImportRequest(
-            url=payload.url,
-            json_text=payload.json_text,
-            is_r18=payload.is_r18,
-            cookie=payload.cookie,
-            scope=payload.scope,
-            show_contributor=payload.show_contributor,
-        ),
-        user,
-        db,
-    )
+    import_result = await import_yuedu_sources(payload.as_import(), user, db)
     if import_result.status == "pending_approval":
         return YueduImportSyncResult(
             sources_total=import_result.total,
@@ -1088,7 +1070,6 @@ async def import_and_sync_all(
     )
 
     # Step 3 & 4: Sync bookshelf + discover for each imported source in parallel
-    from app.core.config import sync_source_concurrency
     from app.core.database import SessionLocal
 
     async def _sync_source(src_info):
@@ -1141,22 +1122,7 @@ async def import_and_sync_all(
                     errors.append({"source": source_id, "stage": "discover", "error": str(exc)[:200]})
         return detail, errors
 
-    # One worker per source (see crawl_runner._worker_loop): each source keeps
-    # its own request pacing, so syncing them all at once does not raise the
-    # request rate any single site sees.
-    concurrency = sync_source_concurrency()
-    semaphore = asyncio.Semaphore(concurrency) if concurrency > 0 else None
-
-    async def _limited(src_info):
-        if semaphore is None:
-            return await _sync_source(src_info)
-        async with semaphore:
-            return await _sync_source(src_info)
-
-    outcomes = await asyncio.gather(
-        *(_limited(src_info) for src_info in import_result.sources),
-        return_exceptions=True,
-    )
+    outcomes = await gather_source_sync(import_result.sources, _sync_source)
     for src_info, outcome in zip(import_result.sources, outcomes):
         if isinstance(outcome, BaseException):
             result.errors.append({

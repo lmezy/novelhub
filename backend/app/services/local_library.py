@@ -24,14 +24,6 @@ def _read_metadata(book_dir: Path) -> dict:
         return {}
 
 
-def _chapter_title(chapter_path: Path) -> str:
-    try:
-        first_line = chapter_path.read_text(encoding="utf-8").splitlines()[0] or ""
-    except OSError:
-        first_line = ""
-    return first_line.lstrip("#").strip() or chapter_path.stem
-
-
 def _chapter_files(book_dir: Path) -> list[Path]:
     numbered = sorted(book_dir.glob("[0-9]*.md"))
     return numbered or sorted(book_dir.glob("*.md"))
@@ -46,85 +38,50 @@ def looks_like_book_dir(path: Path) -> bool:
 
 
 def parse_local_book(path: str | Path, is_r18: bool | None = None) -> dict:
-    """Parse one local book directory without touching the database."""
-    book_dir = Path(path).expanduser().resolve()
-    if book_dir.is_file():
-        meta, chapters = parse_local_file(book_dir)
+    """Parse one local file or chapter directory without touching the database."""
+    book = Path(path).expanduser().resolve()
+    is_file = book.is_file()
+    if is_file:
+        meta, samples = parse_local_file(book)
         chapter_refs = [
-            {
-                "title": title,
-                "path": str(book_dir),
-                "chapter_number": index,
-            }
-            for index, (title, _content) in enumerate(chapters, start=1)
+            {"title": title, "path": str(book), "chapter_number": index}
+            for index, (title, _) in enumerate(samples, 1)
         ]
-        enriched = enrich_book_metadata(
-            meta=meta,
-            chapters=chapters,
-            filename=book_dir.name,
-            fallback_title=book_dir.stem,
-            fallback_author="Unknown",
-            is_r18=is_r18,
-        )
-        return {
-            "path": str(book_dir),
-            "title": enriched["title"],
-            "author": enriched["author"],
-            "description": enriched["description"],
-            "status": enriched["status"],
-            "tags": enriched["tags"],
-            "is_r18": enriched["is_r18"],
-            "categories": enriched["categories"],
-            "chapter_count": len(chapter_refs),
-            "has_metadata": False,
-            "format": book_dir.suffix.lower().lstrip("."),
-            "chapters": chapter_refs,
-        }
-    if not book_dir.is_dir():
-        raise ValueError(f"Not a directory: {path}")
-
-    meta = _read_metadata(book_dir)
-    chapters = _chapter_files(book_dir)
-    if not chapters and not meta:
-        raise ValueError(f"No markdown chapters found: {path}")
-
-    chapter_refs = []
-    content_pairs: list[tuple[str, str]] = []
-    sample_size = 0
-    for index, chapter_path in enumerate(chapters, start=1):
-        try:
-            content = chapter_path.read_text(encoding="utf-8")
-        except OSError:
-            content = ""
-        if sample_size < 300_000 and content:
-            content_pairs.append((_chapter_title(chapter_path), content))
-            sample_size += len(content)
-        chapter_refs.append({
-            "title": _chapter_title(chapter_path),
-            "path": str(chapter_path),
-            "chapter_number": index,
-        })
+    else:
+        if not book.is_dir():
+            raise ValueError(f"Not a directory: {path}")
+        meta = _read_metadata(book)
+        files = _chapter_files(book)
+        if not files and not meta:
+            raise ValueError(f"No markdown chapters found: {path}")
+        chapter_refs, samples = [], []
+        sample_size = 0
+        for index, chapter in enumerate(files, 1):
+            try:
+                content = chapter.read_text(encoding="utf-8")
+                first_line = content.splitlines()[0]
+            except OSError:
+                content = first_line = ""
+            title = first_line.lstrip("#").strip() or chapter.stem
+            if sample_size < 300_000 and content:
+                samples.append((title, content))
+                sample_size += len(content)
+            chapter_refs.append({"title": title, "path": str(chapter), "chapter_number": index})
 
     enriched = enrich_book_metadata(
         meta=meta,
-        chapters=content_pairs,
-        filename=book_dir.name,
-        fallback_title=book_dir.name,
-        fallback_author=book_dir.parent.name,
+        chapters=samples,
+        filename=book.name,
+        fallback_title=book.stem if is_file else book.name,
+        fallback_author="Unknown" if is_file else book.parent.name,
         is_r18=is_r18,
     )
     return {
-        "path": str(book_dir),
-        "title": enriched["title"],
-        "author": enriched["author"],
-        "description": enriched["description"],
-        "status": enriched["status"],
-        "tags": enriched["tags"],
-        "is_r18": enriched["is_r18"],
-        "categories": enriched["categories"],
+        "path": str(book),
+        **enriched,
         "chapter_count": len(chapter_refs),
-        "has_metadata": bool(meta),
-        "format": "markdown",
+        "has_metadata": not is_file and bool(meta),
+        "format": book.suffix.lower().lstrip(".") if is_file else "markdown",
         "chapters": chapter_refs,
     }
 
@@ -143,6 +100,17 @@ def scan_local_library(
     books: list[dict] = []
     added_paths: set[str] = set()
 
+    def add_book(path: Path) -> None:
+        try:
+            info = parse_local_book(path, is_r18=is_r18)
+        except ValueError:
+            return
+        if info["chapter_count"]:
+            # Scans only need the summary. Direct reading returns the full list.
+            info.pop("chapters")
+            books.append(info)
+            added_paths.add(str(path))
+
     for dirpath, dirnames, filenames in os.walk(root_path):
         if ".previous" in dirnames:
             dirnames.remove(".previous")
@@ -154,60 +122,14 @@ def scan_local_library(
             continue
         root_book_ok = depth > 0 or (current / "metadata.json").is_file()
         if root_book_ok and looks_like_book_dir(current):
-            try:
-                info = parse_local_book(current, is_r18=is_r18)
-            except ValueError:
-                dirnames[:] = []
-                continue
-            if info["chapter_count"] == 0:
-                dirnames[:] = []
-                continue
-            books.append({
-                "path": info["path"],
-                "title": info["title"],
-                "author": info["author"],
-                "description": info["description"],
-                "status": info["status"],
-                "tags": info["tags"],
-                "is_r18": info["is_r18"],
-                "categories": info["categories"],
-                "chapter_count": info["chapter_count"],
-                "has_metadata": info["has_metadata"],
-                "format": info.get("format", "markdown"),
-            })
-            added_paths.add(info["path"])
+            add_book(current)
             dirnames[:] = []
             continue
 
         for filename in filenames:
             file_path = current / filename
-            if not is_supported_file(file_path):
-                continue
-            if file_path.suffix.lower() == ".md":
-                continue
-            key = str(file_path)
-            if key in added_paths:
-                continue
-            try:
-                info = parse_local_book(file_path, is_r18=is_r18)
-            except ValueError:
-                continue
-            if info["chapter_count"] == 0:
-                continue
-            books.append({
-                "path": info["path"],
-                "title": info["title"],
-                "author": info["author"],
-                "description": info["description"],
-                "status": info["status"],
-                "tags": info["tags"],
-                "is_r18": info["is_r18"],
-                "categories": info["categories"],
-                "chapter_count": info["chapter_count"],
-                "has_metadata": info["has_metadata"],
-                "format": info.get("format", "markdown"),
-            })
-            added_paths.add(key)
+            if is_supported_file(file_path) and file_path.suffix.lower() != ".md" and str(file_path) not in added_paths:
+                add_book(file_path)
 
     return books
 

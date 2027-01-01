@@ -11,6 +11,7 @@ from loguru import logger
 
 from app.core.clock import naive_now
 from app.models.api_token import ApiToken
+from app.repositories.base import list_where
 
 
 class TokenService:
@@ -64,10 +65,7 @@ class TokenService:
         return token
 
     async def list_tokens(self, user_id: str) -> list[ApiToken]:
-        result = await self.db.scalars(
-            select(ApiToken).where(ApiToken.user_id == user_id)
-        )
-        return list(result)
+        return await list_where(self.db, ApiToken, ApiToken.user_id == user_id)
 
     async def revoke_token(self, token_id: str) -> bool:
         token = await self.db.get(ApiToken, token_id)

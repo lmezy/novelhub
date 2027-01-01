@@ -11,28 +11,11 @@ Usage:
 """
 
 import asyncio
-import base64
-import codecs
-import json
 import logging
-import os
-import random
 import re
-import time
-from html import unescape as html_unescape
 from typing import Any
-from urllib.parse import (
-    parse_qsl,
-    urlencode,
-    urljoin,
-    urlparse,
-    urlsplit,
-    urlunsplit,
-    urlunparse,
-)
 
 import httpx
-from bs4 import BeautifulSoup, Tag
 
 from app.crawler.base import EmptyTocError, RemoteBook, RemoteChapter, RemoteShelfBook
 from app.crawler.plugins.yuedu.js_runtime import JsRuntime, try_eval_js_pattern
@@ -50,7 +33,6 @@ from app.crawler.plugins.yuedu.page_kind import PageKindMixin
 from app.crawler.plugins.yuedu.transport import TransportMixin
 
 logger = logging.getLogger(__name__)
-
 
 # The page-classification vocabulary (``markers``), the generic selector
 # vocabularies (``selectors``) and the retryable-failure taxonomy (``errors``)
@@ -98,7 +80,11 @@ from app.crawler.plugins.yuedu.selectors import (  # noqa: F401
     _HOST_ONLY_URL_PATTERN,
 )
 
-class YueduPlugin(UrlsMixin, ParsingMixin, ExploreMixin, BookMixin, ChapterMixin, ImagesMixin, BookshelfMixin, AuthMixin, RenderMixin, PageKindMixin, TransportMixin):
+
+class YueduPlugin(
+    UrlsMixin, ParsingMixin, ExploreMixin, BookMixin, ChapterMixin, ImagesMixin,
+    BookshelfMixin, AuthMixin, RenderMixin, PageKindMixin, TransportMixin,
+):
     """A NovelSourcePlugin implementation driven by a YueDu book source JSON."""
 
     name = "yuedu"
@@ -231,43 +217,11 @@ class YueduPlugin(UrlsMixin, ParsingMixin, ExploreMixin, BookMixin, ChapterMixin
                 normalized[field] = {}
         return normalized
 
-
-
-
-
-
-
-
-
-
-
-
-
     # Chromium is launched per webJs/webView fetch.  Sync runs several books
     # and chapters at once, so without a cap a NAS-sized host ends up with
     # dozens of browsers, which shows up as "empty browser page" failures and
     # a steadily growing pile of chrome/crashpad processes.
     _browser_semaphores: dict[int, asyncio.Semaphore] = {}
-
-
-
-
-
-
-
-    # ---- Required: fetch_book ----
-
-
-
-
-
-
-
-
-
-
-
-
 
     _NAV_CONTAINER_KEYWORDS = (
         "nav",
@@ -281,30 +235,10 @@ class YueduPlugin(UrlsMixin, ParsingMixin, ExploreMixin, BookMixin, ChapterMixin
         "sidebar",
     )
 
-
-
-
-
-
-
-
-
-
-
     # Listing titles that describe a ranking/sort view rather than a genre.
     _LISTING_ONLY_KIND_RE = re.compile(
         r"(?:排行|榜单|榜|最新|最近更新|全部|首页|书库|完本|完结|推荐|入库)",
     )
-
-
-
-
-
-    # ---- Required: fetch_chapter_content ----
-
-
-
-
 
     # Images that are clearly site chrome rather than chapter content.
     _NOISE_IMAGE_RE = re.compile(
@@ -319,39 +253,6 @@ class YueduPlugin(UrlsMixin, ParsingMixin, ExploreMixin, BookMixin, ChapterMixin
     _IMAGE_FILE_RE = re.compile(
         r"\.(?:jpe?g|png|webp|gif|bmp|avif)(?:[?#]|$)", re.IGNORECASE
     )
-
-
-
-
-
-
-    # ---- Required: fetch_bookshelf ----
-
-
-    # ---- Generic bookshelf HTML parser ----
-
-
-
-
-
-
-
-
-
-    # ---- Bookshelf URL auto-detection ----
-
-
-    # ---- Login check ----
-
-
-
-
-    # ---- Explore / Discover ----
-
-
-
-
-
 
     # ---- Catalog pagination for URLs without a ``{{page}}`` placeholder ----
     #
@@ -369,31 +270,6 @@ class YueduPlugin(UrlsMixin, ParsingMixin, ExploreMixin, BookMixin, ChapterMixin
         ),
     )
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-    # ---- Optional: update_book ----
-
-
-
-
-
-
-
-
     async def update_book(self, url: str) -> RemoteBook | None:
         """Re-fetch a book to check for new chapters."""
         try:
@@ -401,49 +277,3 @@ class YueduPlugin(UrlsMixin, ParsingMixin, ExploreMixin, BookMixin, ChapterMixin
         except Exception as e:
             logger.error(f"YueduPlugin.update_book failed: {e}")
             return None
-
-    # ---- Cookie support ----
-
-
-
-    # ---- Helpers ----
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

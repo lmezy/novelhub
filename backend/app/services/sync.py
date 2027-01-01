@@ -2,11 +2,12 @@ import asyncio
 import hashlib
 import re
 from collections import Counter
-from types import SimpleNamespace
-from uuid import uuid4
 from collections.abc import Awaitable, Callable
 from html import escape, unescape
+from types import SimpleNamespace
+from typing import TypeVar
 from urllib.parse import urljoin, urlparse
+from uuid import uuid4
 
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import SQLAlchemyError
@@ -16,6 +17,10 @@ from loguru import logger
 
 from app.crawler.base import EmptyTocError
 from app.crawler.plugins.yuedu.markers import chapter_text_is_blocked
+from app.crawler.plugins.yuedu.selectors import (
+    NAV_PATH_SEGMENTS as JUNK_CHAPTER_PATH_SEGMENTS,
+    TOC_NOISE_TITLES as JUNK_CHAPTER_TITLES,
+)
 from app.crawler.registry import get_plugin
 from app.core import transient as core_transient
 from app.core.config import settings, sync_book_concurrency, sync_thread_count
@@ -23,22 +28,15 @@ from app.core.database import SessionLocal
 from app.models import (
     Author,
     Book,
-    BookCategory,
-    BookCustomTag,
     BookFavorite,
     BookTag,
     BookVersion,
-    Category,
     Chapter,
     ChapterEmbedding,
     Cookie,
     Bookmark,
-    CustomTag,
     ReadingProgress,
     Source,
-    SourceChange,
-    Tag,
-    User,
 )
 from app.repositories.tag import TagRepository
 from app.services.content_quality import (
@@ -54,7 +52,7 @@ from app.services.cookie_crypto import safe_decrypt_cookie
 from app.services.r18 import detect_r18
 from app.services.auto_categorize import classify_category_names
 from app.services.book_metadata import clean_source_author, clean_source_tags
-from app.services.book_title import is_identity_tag, normalized_title_sql
+from app.services.book_title import is_identity_tag, normalize_title as normalize_book_title
 from app.services.source_interval import apply_source_interval, source_sync_interval
 from app.services.book_kind import (
     KIND_COMIC,
@@ -71,6 +69,28 @@ class SyncPaused(Exception):
     """Raised by a task checkpoint when a crawl task has been paused."""
 
 
+_SourceItem = TypeVar("_SourceItem")
+_SyncResult = TypeVar("_SyncResult")
+
+
+async def gather_source_sync(
+    sources: list[_SourceItem], sync_one: Callable[[_SourceItem], Awaitable[_SyncResult]],
+) -> list[_SyncResult | BaseException]:
+    """Limit parallel sources, preserving input order and isolating individual failures."""
+    from app.core.config import sync_source_concurrency
+
+    limit = sync_source_concurrency()
+    semaphore = asyncio.Semaphore(limit) if limit > 0 else None
+
+    async def run(source: _SourceItem) -> _SyncResult:
+        if semaphore is None:
+            return await sync_one(source)
+        async with semaphore:
+            return await sync_one(source)
+
+    return await asyncio.gather(*(run(source) for source in sources), return_exceptions=True)
+
+
 def _normalize_filter_value(value: str | None) -> str:
     return re.sub(r"[\s\-_./|]+", "", str(value or "")).lower()
 
@@ -83,68 +103,6 @@ def _matches_exclusion(values: list[str], exclusions: list[str]) -> str | None:
             return exclusion
     return None
 
-
-JUNK_CHAPTER_TITLES = {
-    "首页",
-    "原创",
-    "最新",
-    "电子魅魔",
-    "Ai性伴侣",
-    "色情游戏",
-    "查看所有章节",
-    "查看全部章节",
-    "全部章节",
-    "章节列表",
-    "章节目录",
-    "目录",
-    "返回书页",
-    "直达底部",
-    "简体站",
-    "繁體站",
-    "发布页",
-    "上一章",
-    "下一章",
-    "返回目录",
-    "开始阅读",
-}
-
-JUNK_CHAPTER_PATH_SEGMENTS = (
-    "list",
-    "lists",
-    "sort",
-    "rank",
-    "top",
-    "all",
-    "order",
-    "update",
-    "finish",
-    "wanben",
-    "quanben",
-    "allvisit",
-    "lastupdate",
-    "history",
-    "bookcase",
-    "bookshelf",
-    "user",
-    "users",
-    "login",
-    "register",
-    "signup",
-    "search",
-    "category",
-    "tag",
-    "tags",
-    "author",
-    "about",
-    "help",
-    "faq",
-    "contact",
-    "index",
-    "original",
-    "other",
-    "fenlei",
-    "booklist",
-)
 
 HTML_IMG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
 MD_IMG_RE = re.compile(
@@ -392,11 +350,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
 
     @staticmethod
     def _normalize_title_for_match(title: str | None) -> str:
-        return re.sub(
-            r"[\s《》「」『』〈〉（）【】\[\]\"'“”‘’]+",
-            "",
-            title or "",
-        ).lower()
+        return normalize_book_title(title)
 
     @staticmethod
     def _clean_sync_tags(
@@ -446,6 +400,25 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         """Remove image markup before sending content to the search index."""
         text = HTML_IMG_RE.sub("", content or "")
         return MD_IMG_RE.sub("", text)
+
+    def _chapter_index_document(self, chapter: Chapter, content: str, book: dict) -> dict:
+        """Use the same indexed text and visibility fields for full and single-chapter sync."""
+        return {
+            "id": chapter.id,
+            "book_id": book["id"],
+            "source_id": book["source_id"],
+            "title": chapter.title or "",
+            "chapter_number": chapter.chapter_number,
+            "content": self._strip_content_images(content)[:search_service.content_index_limit()],
+            "book_title": book["title"],
+            "book_author": book["author"],
+            "tags": book["tags"],
+            "category_names": book["category_names"],
+            "is_r18": book["is_r18"],
+            "owner_id": book["owner_id"],
+            "is_public": book["is_public"],
+            "kind": book["kind"],
+        }
 
     async def _process_content_images(
         self,
@@ -840,6 +813,12 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         total = len(remote_book.chapters)
         failed_chapters: list[dict] = []
 
+        def record_failure(chapter, message: str) -> None:
+            failed_chapters.append({
+                "chapter_number": chapter.chapter_number, "title": chapter.title,
+                "url": chapter.url, "error": message,
+            })
+
         async def _report_progress(
             remote_chapter,
             images_done: int = 0,
@@ -986,10 +965,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                 await self.db.rollback()
             book_row_verified = False
             for ch in affected:
-                failed_chapters.append({
-                    "chapter_number": ch.chapter_number, "title": ch.title,
-                    "url": ch.url, "error": describe_error(exc)[:300],
-                })
+                record_failure(ch, describe_error(exc)[:300])
             logger.warning("Could not persist {} chapters of book {}: {}",
                            len(affected), book_id, describe_error(exc))
 
@@ -1005,67 +981,28 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                 if error is not None:
                     if isinstance(error, core_transient.UpstreamBackoff):
                         raise error
+                    # Infrastructure failures do not affect either upstream counter.
                     if self._is_infrastructure_error(error):
-                        # Same rule as the book-level counters below: our own
-                        # stack failing (pool exhaustion, rolled-back session)
-                        # is recorded but counts toward nothing -- it must not
-                        # trip either the anti-crawl abort or the transient
-                        # abort of this book.
-                        failed_chapters.append({
-                            "chapter_number": remote_chapter.chapter_number,
-                            "title": remote_chapter.title,
-                            "url": remote_chapter.url,
-                            "error": describe_error(error)[:300],
-                        })
-                        logger.warning(
-                            "Infrastructure failure syncing chapter {} ({}): {}",
-                            remote_chapter.title,
-                            remote_chapter.url,
-                            describe_error(error),
-                        )
-                        await _report_progress(remote_chapter)
-                        continue
-                    if self._is_upstream_blocked(error):
+                        log_message = "Infrastructure failure syncing chapter {} ({}): {}"
+                    elif self._is_upstream_blocked(error):
                         consecutive_transient = 0
                         consecutive_blocked += 1
-                        failed_chapters.append({
-                            "chapter_number": remote_chapter.chapter_number,
-                            "title": remote_chapter.title,
-                            "url": remote_chapter.url,
-                            "error": describe_error(error)[:300],
-                        })
-                        logger.warning(
-                            "Chapter {} blocked by anti-bot/captcha ({}): {}",
-                            remote_chapter.title,
-                            remote_chapter.url,
-                            describe_error(error),
-                        )
-                        await _report_progress(remote_chapter)
-                        if consecutive_blocked >= 5:
-                            raise RuntimeError(
-                                "同步被网站反爬拦截（验证码/限流页面），已连续 "
-                                f"{consecutive_blocked} 章失败。请稍后重试、更换代理节点，"
-                                "或检查源站是否要求人工验证。"
-                            ) from error
-                        continue
-                    consecutive_blocked = 0
-                    if self._is_transient_chapter_error(error):
-                        consecutive_transient += 1
+                        log_message = "Chapter {} blocked by anti-bot/captcha ({}): {}"
                     else:
-                        consecutive_transient = 0
-                    failed_chapters.append({
-                        "chapter_number": remote_chapter.chapter_number,
-                        "title": remote_chapter.title,
-                        "url": remote_chapter.url,
-                        "error": describe_error(error)[:300],
-                    })
-                    logger.warning(
-                        "Failed to sync chapter {} ({}): {}",
-                        remote_chapter.title,
-                        remote_chapter.url,
-                        describe_error(error),
-                    )
+                        consecutive_blocked = 0
+                        consecutive_transient = consecutive_transient + 1 if self._is_transient_chapter_error(error) else 0
+                        log_message = "Failed to sync chapter {} ({}): {}"
+
+                    message = describe_error(error)
+                    record_failure(remote_chapter, message[:300])
+                    logger.warning(log_message, remote_chapter.title, remote_chapter.url, message)
                     await _report_progress(remote_chapter)
+                    if consecutive_blocked >= 5:
+                        raise RuntimeError(
+                            "同步被网站反爬拦截（验证码/限流页面），已连续 "
+                            f"{consecutive_blocked} 章失败。请稍后重试、更换代理节点，"
+                            "或检查源站是否要求人工验证。"
+                        ) from error
                     if consecutive_transient >= max_consecutive_transient:
                         raise RuntimeError(
                             "上游/代理暂时不可用（网络错误，例如 Cloudflare "
@@ -1083,12 +1020,7 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                 rejection = await self._replacement_error(content, book_title, remote_chapter.title, synopsis_catalog)
                 if rejection:
                     logger.warning("第 {} 章《{}》未写入：{}", remote_chapter.chapter_number, remote_chapter.title, rejection)
-                    failed_chapters.append({
-                        "chapter_number": remote_chapter.chapter_number,
-                        "title": remote_chapter.title,
-                        "url": remote_chapter.url,
-                        "error": rejection,
-                    })
+                    record_failure(remote_chapter, rejection)
                     await _report_progress(remote_chapter)
                     continue
 
@@ -1120,33 +1052,13 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                     chapter.hash = content_hash
                     await self.db.flush()
                     if not book_hidden:
-                        pending_index_docs.append({
-                            "id": chapter.id,
-                            "book_id": book_id,
-                            "source_id": source_id_value,
-                            "title": chapter.title or "",
-                            "chapter_number": chapter.chapter_number,
-                            "content": self._strip_content_images(content)[
-                                : search_service.content_index_limit()
-                            ],
-                            "book_title": book_title,
-                            "book_author": book_author,
-                            "tags": index_tags,
-                            "category_names": book_category_names,
-                            "is_r18": book_is_r18,
-                            "owner_id": source_owner_id,
-                            "is_public": book_is_public,
-                            "kind": book_kind,
-                        })
+                        pending_index_docs.append(self._chapter_index_document(chapter, content, book_doc))
                     if len(pending_chapters) >= commit_batch:
                         await commit_chapters()
                 except TruncatedChapterError as exc:
                     # The storage check runs before either revision is written.
                     pending_chapters.pop()
-                    failed_chapters.append({
-                        "chapter_number": remote_chapter.chapter_number, "title": remote_chapter.title,
-                        "url": remote_chapter.url, "error": str(exc),
-                    })
+                    record_failure(remote_chapter, str(exc))
                 except asyncio.CancelledError as exc:
                     await rollback_chapters(exc)
                     raise
@@ -1991,24 +1903,13 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
         file_batch.finish(committed=True)
 
         if book.hidden is not True:
-            await asyncio.to_thread(search_service.index_chapter, {
-                "id": chapter.id,
-                "book_id": book_id,
-                "source_id": book_source_id,
-                "title": chapter.title or "",
-                "chapter_number": chapter.chapter_number,
-                "content": self._strip_content_images(content)[
-                    : search_service.content_index_limit()
-                ],
-                "book_title": book_title,
-                "book_author": book_author,
-                "tags": index_tags,
-                "category_names": book_category_names,
-                "is_r18": book_is_r18,
-                "owner_id": book.owner_id or None,
-                "is_public": bool(book.is_public),
-                "kind": final_kind,
+            doc = self._chapter_index_document(chapter, content, {
+                "id": book_id, "source_id": book_source_id, "title": book_title, "author": book_author,
+                "tags": index_tags, "category_names": book_category_names,
+                "is_r18": book_is_r18, "owner_id": book.owner_id or None,
+                "is_public": bool(book.is_public), "kind": final_kind,
             })
+            await asyncio.to_thread(search_service.index_chapter, doc)
             if final_kind != current_kind:
                 await refresh_search_kinds([book_id])
 
@@ -2426,27 +2327,10 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                     if not queued:
                         await self.db.rollback()
                     books_failed += 1
+                    log_message = "Failed to sync book {} ({}): {}"
                     if self._is_infrastructure_error(outcome):
-                        # Our own stack failed (pool exhaustion, rolled-back
-                        # session), not the site.  Record the book as failed so
-                        # it is retried on the next run, but keep it out of both
-                        # consecutive-failure counters: infrastructure noise must
-                        # never abort a task, and especially never with a
-                        # captcha/anti-crawl message.
-                        logger.warning(
-                            "Infrastructure failure syncing book {} ({}): {}",
-                            sb_title,
-                            sb_url,
-                            describe_error(outcome),
-                        )
-                        details.append({
-                            "title": sb_title,
-                            "author": sb_author,
-                            "url": sb_url,
-                            "synced": False,
-                            "error": describe_error(outcome),
-                            "failed_chapters": [],
-                        })
+                        # Record local failures without advancing either upstream counter.
+                        log_message = "Infrastructure failure syncing book {} ({}): {}"
                     elif self._is_transient_book_fetch(outcome):
                         # Cloudflare 5xx / browser timeouts are a site or proxy
                         # hiccup, not an anti-crawl gate.  Aborting the task here
@@ -2471,21 +2355,16 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                                 f"同步连续失败超过 {max_consecutive_failures} 本，已中止任务。"
                                 f"最近一次失败：{describe_error(outcome)}"
                             )
-                    if not self._is_infrastructure_error(outcome):
-                        logger.warning(
-                            "Failed to sync book {} ({}): {}",
-                            sb_title,
-                            sb_url,
-                            describe_error(outcome),
-                        )
-                        details.append({
-                            "title": sb_title,
-                            "author": sb_author,
-                            "url": sb_url,
-                            "synced": False,
-                            "error": describe_error(outcome),
-                            "failed_chapters": [],
-                        })
+                    message = describe_error(outcome)
+                    logger.warning(log_message, sb_title, sb_url, message)
+                    details.append({
+                        "title": sb_title,
+                        "author": sb_author,
+                        "url": sb_url,
+                        "synced": False,
+                        "error": message,
+                        "failed_chapters": [],
+                    })
                 else:
                     if outcome.get("filtered"):
                         books_filtered += 1
@@ -2559,6 +2438,12 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
                 if backoff is not None:
                     raise backoff
 
+            async def wait_for_books(return_when: str) -> None:
+                finished, _ = await asyncio.wait(list(active_tasks), return_when=return_when)
+                await _record_finished(finished)
+                if before_step is not None:
+                    await before_step()
+
             # A page owns its buffers. An unrelated single-book import must
             # never flush these small writes in the middle of a crawl.
             self._index_batch = CrawlIndexBatch(search_service)
@@ -2599,32 +2484,11 @@ class SyncService(SyncBookMetaMixin, SyncErrorMixin):
 
                     task = asyncio.create_task(_sync_one(sb))
                     active_tasks[task] = _snapshot_shelf_book(sb)
-                    if not continuous_books and len(active_tasks) >= book_concurrency:
-                        finished_tasks, _ = await asyncio.wait(
-                            list(active_tasks.keys()),
-                            return_when=asyncio.ALL_COMPLETED,
-                        )
-                        await _record_finished(finished_tasks)
-                        if before_step is not None:
-                            await before_step()
-                    elif continuous_books:
-                        while len(active_tasks) >= book_concurrency:
-                            finished_tasks, _ = await asyncio.wait(
-                                list(active_tasks.keys()),
-                                return_when=asyncio.FIRST_COMPLETED,
-                            )
-                            await _record_finished(finished_tasks)
-                            if before_step is not None:
-                                await before_step()
+                    while len(active_tasks) >= book_concurrency:
+                        await wait_for_books(asyncio.FIRST_COMPLETED if continuous_books else asyncio.ALL_COMPLETED)
 
                 while active_tasks:
-                    finished_tasks, _ = await asyncio.wait(
-                        list(active_tasks.keys()),
-                        return_when=asyncio.ALL_COMPLETED,
-                    )
-                    await _record_finished(finished_tasks)
-                    if before_step is not None:
-                        await before_step()
+                    await wait_for_books(asyncio.ALL_COMPLETED)
             except BaseException as exc:
                 for task in active_tasks:
                     task.cancel()

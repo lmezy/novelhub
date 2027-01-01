@@ -1,8 +1,8 @@
 import re
 
-from pydantic import BaseModel, EmailStr, field_validator
+from pydantic import BaseModel, field_validator
 
-from app.services.validation import password_error, username_error
+from app.schemas.user import AccountCreate, NewPassword
 
 
 class UserRoleUpdate(BaseModel):
@@ -19,39 +19,12 @@ class UserContentVisibilityUpdate(BaseModel):
     can_manage_visibility: bool | None = None
 
 
-class AdminUserCreate(BaseModel):
-    username: str
-    email: EmailStr | None = None
-    password: str
+class AdminUserCreate(AccountCreate):
     role: str = "user"
-
-    @field_validator("username")
-    @classmethod
-    def _validate_username(cls, value: str) -> str:
-        error = username_error(value)
-        if error:
-            raise ValueError(error)
-        return value
-
-    @field_validator("password")
-    @classmethod
-    def _validate_password(cls, value: str) -> str:
-        error = password_error(value)
-        if error:
-            raise ValueError(error)
-        return value
 
 
 class UserPasswordUpdate(BaseModel):
-    password: str
-
-    @field_validator("password")
-    @classmethod
-    def _validate_password(cls, value: str) -> str:
-        error = password_error(value)
-        if error:
-            raise ValueError(error)
-        return value
+    password: NewPassword
 
 
 class RegistrationApprovalUpdate(BaseModel):

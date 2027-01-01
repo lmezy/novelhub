@@ -5,6 +5,7 @@ scheduler directory on ``sys.path`` (the container sets it through
 PYTHONPATH).
 """
 
+import asyncio
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -162,3 +163,35 @@ async def test_auto_sync_check_returns_early_when_disabled():
         result = await scheduler_tasks._auto_sync_check_async()
 
     assert result == {"enabled": False}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("limit", "expected_peak"), [(0, 4), (1, 1), (2, 2)])
+async def test_daily_sync_limits_workers_and_keeps_source_order(limit, expected_peak):
+    sources = [SimpleNamespace(id=str(i)) for i in range(4)]
+    db = AsyncMock()
+    db.scalars.return_value = sources
+    db.add = MagicMock()
+    active = peak = 0
+
+    async def sync(source_id):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        if source_id == "1":
+            raise RuntimeError("offline")
+        return {"total": int(source_id)}
+
+    with (
+        patch("app.core.config.sync_source_concurrency", return_value=limit),
+        patch("app.core.database.SessionLocal", side_effect=lambda: _FakeSessionContext(db)),
+        patch("app.services.sync.SyncService.sync_bookshelf", side_effect=sync),
+    ):
+        result = await scheduler_tasks._daily_sync_all_async()
+    assert peak == expected_peak
+    assert (result["synced"], result["failed"]) == (3, 1)
+    assert [d["source_id"] for d in result["details"]] == ["0", "1", "2", "3"]
+    assert result["details"][1]["error"] == "offline"
+    assert db.add.call_args.args[0].status == "completed_with_errors"

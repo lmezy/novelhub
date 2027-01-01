@@ -216,7 +216,7 @@ async def test_set_book_cover_from_remote_source_cover():
     db.commit = AsyncMock()
     user = SimpleNamespace(role="super_admin")
 
-    with patch("app.api.routes.books.ensure_book_visible", return_value=True):
+    with patch("app.api.access.ensure_book_visible", return_value=True):
         result = await set_book_cover(
             "book-1",
             SetBookCoverRequest(source_book_id="book-2"),

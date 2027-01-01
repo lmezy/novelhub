@@ -1,15 +1,17 @@
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import lazyload, load_only
 
+from app.api.access import require_visible_book
 from app.api.routes.books import _book_cover_value
 from app.core.database import get_db
 from app.models import Author, Book, Chapter, ReadingProgress, User
+from app.repositories.progress import ReadingProgressRepository
 from app.services.auth import get_current_user
-from app.services.visibility import apply_book_visibility, ensure_book_visible
+from app.services.visibility import apply_book_visibility
 from app.schemas.progress import ReadingProgressOut, ReadingProgressUpsert, RecentReadOut
 
 
@@ -18,16 +20,9 @@ router = APIRouter(prefix="/progress", tags=["progress"])
 
 @router.put("", response_model=ReadingProgressOut)
 async def upsert_progress(payload: ReadingProgressUpsert, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    book = await db.get(Book, payload.book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Book not found")
+    await require_visible_book(db, user, payload.book_id)
     # Always scope progress to the authenticated user; ignore any client-supplied user_id.
-    progress = await db.scalar(
-        select(ReadingProgress).where(
-            ReadingProgress.user_id == user.id,
-            ReadingProgress.book_id == payload.book_id,
-        )
-    )
+    progress = await ReadingProgressRepository(db).get_by_user_book(user.id, payload.book_id)
     if progress is None:
         progress = ReadingProgress(
             id=str(uuid4()),
@@ -52,15 +47,8 @@ async def get_progress(
     db: AsyncSession = Depends(get_db),
 ):
     """Return the authenticated user's reading progress for a single book."""
-    book = await db.get(Book, book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Book not found")
-    return await db.scalar(
-        select(ReadingProgress).where(
-            ReadingProgress.user_id == user.id,
-            ReadingProgress.book_id == book_id,
-        )
-    )
+    await require_visible_book(db, user, book_id)
+    return await ReadingProgressRepository(db).get_by_user_book(user.id, book_id)
 
 
 @router.get("", response_model=list[RecentReadOut])

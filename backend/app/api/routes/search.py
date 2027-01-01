@@ -173,34 +173,20 @@ async def search(
     # measured 105 s against the live index, so one reader's search was a
     # 105-second outage for everybody.  The thread pool keeps the loop serving
     # while the search runs.
-    if scope == "books":
-        result = await run_in_threadpool(
-            search_service.search_books,
-            q,
-            offset=offset,
-            limit=limit,
-            allow_r18=allow_r18,
-            allow_all_ages=allow_all_ages,
-            tag=tag,
-            kind=kind,
-            owner_clause=search_service.owner_visibility_clause(
-                user.id, user.role in ("admin", "super_admin")
-            ),
-        )
-    else:
-        result = await run_in_threadpool(
-            search_service.search_chapters,
-            q,
-            offset=offset,
-            limit=limit,
-            allow_r18=allow_r18,
-            allow_all_ages=allow_all_ages,
-            tag=tag,
-            kind=kind,
-            owner_clause=search_service.owner_visibility_clause(
-                user.id, user.role in ("admin", "super_admin")
-            ),
-        )
+    search_fn = search_service.search_books if scope == "books" else search_service.search_chapters
+    result = await run_in_threadpool(
+        search_fn,
+        q,
+        offset=offset,
+        limit=limit,
+        allow_r18=allow_r18,
+        allow_all_ages=allow_all_ages,
+        tag=tag,
+        kind=kind,
+        owner_clause=search_service.owner_visibility_clause(
+            user.id, user.role in ("admin", "super_admin")
+        ),
+    )
 
     hits = await _filter_visible_hits(user, db, result["hits"])
     # Same rule as ``/advanced``: the count is everybody's, so a non-admin client
@@ -301,6 +287,13 @@ async def rebuild_cancel(user: User = Depends(require_admin)):
     return search_service.cancel_rebuild()
 
 
+async def _sync_index(sync) -> dict:
+    try:
+        return {"status": "ok", **await sync(force=True)}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @router.post("/index/kinds")
 async def sync_index_kinds(user: User = Depends(require_admin)):
     """Copy ``books.kind`` into the books index (novel/comic search filter).
@@ -308,10 +301,7 @@ async def sync_index_kinds(user: User = Depends(require_admin)):
     Runs automatically on startup when the index still lacks the field; this
     endpoint is the manual escape hatch after a re-classification.
     """
-    try:
-        return {"status": "ok", **await search_service.sync_book_kinds(force=True)}
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return await _sync_index(search_service.sync_book_kinds)
 
 
 @router.post("/index/grams")
@@ -323,7 +313,4 @@ async def sync_index_grams(user: User = Depends(require_admin)):
     startup task calls this on an index that still lacks them; this endpoint is
     the manual escape hatch after restoring or re-importing an index.
     """
-    try:
-        return {"status": "ok", **await search_service.sync_book_grams(force=True)}
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return await _sync_index(search_service.sync_book_grams)

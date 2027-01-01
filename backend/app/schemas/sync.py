@@ -98,17 +98,7 @@ class LocalChapterRef(BaseModel):
     chapter_number: int
 
 
-class LocalBookDetail(BaseModel):
-    path: str
-    title: str
-    author: str
-    format: str = "markdown"
-    description: str | None = None
-    status: str | None = None
-    tags: list[str] = []
-    is_r18: bool = False
-    categories: list[str] = []
-    chapter_count: int
+class LocalBookDetail(LocalBookCandidate):
     has_metadata: bool
     chapters: list[LocalChapterRef]
 

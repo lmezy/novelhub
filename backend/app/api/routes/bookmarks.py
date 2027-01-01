@@ -4,11 +4,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.access import require_visible_book
 from app.core.database import get_db
 from app.models import Book, Bookmark, Chapter, User
 from app.schemas.bookmark import BookmarkCreate, BookmarkOut, BookmarkUpdate
 from app.services.auth import get_current_user
-from app.services.visibility import ensure_book_visible
 
 
 router = APIRouter(prefix="/bookmarks", tags=["bookmarks"])
@@ -41,9 +41,7 @@ async def create_bookmark(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    book = await db.get(Book, payload.book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Book not found")
+    await require_visible_book(db, user, payload.book_id)
     chapter = await db.get(Chapter, payload.chapter_id)
     if chapter is None or chapter.book_id != payload.book_id:
         raise HTTPException(status_code=404, detail="Chapter not found")
@@ -68,9 +66,7 @@ async def list_bookmarks(
     db: AsyncSession = Depends(get_db),
 ):
     if book_id:
-        book = await db.get(Book, book_id)
-        if not ensure_book_visible(user, book):
-            raise HTTPException(status_code=404, detail="Book not found")
+        await require_visible_book(db, user, book_id)
     query = (
         select(Bookmark)
         .where(Bookmark.user_id == user.id)

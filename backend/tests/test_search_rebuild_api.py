@@ -10,6 +10,7 @@ turned it into ``499`` with the work still running and nothing to look at
     POST /api/search/index/rebuild/cancel   -> stop at the next batch
 """
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -141,3 +142,31 @@ async def test_rebuild_cancel_is_passed_through():
 
     assert resp.status_code == 200
     assert resp.json()["cancel_requested"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["kinds", "grams"])
+async def test_manual_backfill_forces_requested_index_and_reports_failure(name):
+    sync = AsyncMock(side_effect=[{"books": 1, "chapters": 2}, RuntimeError("offline")])
+    with patch(f"app.api.routes.search.search_service.sync_book_{name}", sync):
+        path = f"/api/search/index/{name}"
+        response = await call("POST", path, fake_db())
+        assert response.json() == {"status": "ok", "books": 1, "chapters": 2}
+        sync.assert_awaited_once_with(force=True)
+        failure = await call("POST", path, fake_db())
+        assert failure.status_code == 500 and failure.json()["detail"] == "offline"
+
+
+@pytest.mark.asyncio
+async def test_startup_backfills_run_independently_without_force():
+    from app.main import ensure_search_indexes
+
+    search = MagicMock()
+    search.sync_book_kinds = AsyncMock(side_effect=RuntimeError("offline"))
+    search.sync_book_grams = AsyncMock(return_value={})
+    with patch("app.services.search.search_service", search):
+        await ensure_search_indexes()
+        search.ensure_indexes.assert_called_once_with()
+        await asyncio.sleep(0)
+    search.sync_book_kinds.assert_awaited_once_with()
+    search.sync_book_grams.assert_awaited_once_with()

@@ -4,6 +4,8 @@ from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.access import require_visible_book
 from app.core.database import SessionLocal, get_db
 from app.models import Book, BookCategory, Category, User
 from app.repositories.category import CategoryRepository
@@ -12,7 +14,7 @@ from app.services.auth import get_current_user, require_admin
 from app.services.auto_categorize import DEFAULT_CATEGORY_RULES, AutoCategorizationService
 from app.services.book_kind import KINDS
 from app.services.search import search_service
-from app.services.visibility import apply_book_visibility, can_view_r18, ensure_book_visible
+from app.services.visibility import apply_book_visibility, can_view_r18
 
 router = APIRouter(prefix="/categories", tags=["categories"])
 
@@ -89,18 +91,14 @@ async def delete_category(category_id: str, background_tasks: BackgroundTasks, d
 
 @router.get("/book/{book_id}", response_model=list[CategoryOut])
 async def get_book_categories(book_id: str, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    book = await db.get(Book, book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Book not found")
+    await require_visible_book(db, user, book_id)
     repo = CategoryRepository(db)
     return await repo.get_book_categories(book_id, include_r18=can_view_r18(user))
 
 
 @router.put("/book/{book_id}", response_model=list[CategoryOut])
 async def set_book_categories(book_id: str, payload: BookCategoryAssign, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    book = await db.get(Book, book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Book not found")
+    book = await require_visible_book(db, user, book_id)
     repo = CategoryRepository(db)
     await db.refresh(book, attribute_names=["categories_manually_set"], with_for_update=True)
     query = select(Category.id).where(Category.id.in_(payload.category_ids))

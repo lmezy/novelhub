@@ -11,16 +11,13 @@ long enough that "did it finish?" is a real question.
 """
 
 import asyncio
-import json
-import os
-import time
 from pathlib import Path
 from typing import Any, Callable
 
 from loguru import logger
 
 from app.core.config import settings
-from app.core.clock import naive_now
+from app.services import job_progress
 
 STATE_FILE = ".reclassify-progress.json"
 #: A run publishes at most this often (phase changes ignore the throttle).
@@ -34,84 +31,25 @@ def state_path() -> Path:
 
 
 def empty_progress() -> dict[str, Any]:
-    return {
-        "running": False,
-        "phase": "idle",
-        "started_at": None,
-        "updated_at": None,
-        "finished_at": None,
-        "books_total": 0,
-        "books_done": 0,
-        "updated": 0,
-        "scanned": 0,
-        "percent": 0.0,
-        "message": "",
-        "error": None,
-        "result": None,
-        "cancel_requested": False,
-    }
+    return job_progress.initial(books_total=0, books_done=0, updated=0, scanned=0, percent=0.0, result=None)
 
 
 def read_progress() -> dict[str, Any]:
-    """The last published state (never raises)."""
-    progress = empty_progress()
-    try:
-        raw = json.loads(state_path().read_text(encoding="utf-8"))
-    except Exception:
-        return progress
-    if not isinstance(raw, dict):
-        return progress
-    for key in progress:
-        if key in raw:
-            progress[key] = raw[key]
-    if progress.get("running"):
-        try:
-            heartbeat = float(raw.get("heartbeat") or 0)
-        except (TypeError, ValueError):
-            heartbeat = 0.0
-        if time.time() - heartbeat > STALE_SECONDS:
-            progress["running"] = False
-            progress["phase"] = "stale"
-            progress["error"] = "上一次识别没有正常结束（进程/容器重启过）。可以直接重新点「重新识别」。"
-    return progress
+    return job_progress.read(
+        state_path(), empty_progress(), stale_after=STALE_SECONDS,
+        stale_message="上一次识别没有正常结束（进程/容器重启过）。可以直接重新点「重新识别」。",
+    )
 
 
 def write_progress(update: dict[str, Any]) -> dict[str, Any]:
-    """Merge ``update`` into the stored state and publish it atomically."""
-    current = read_progress()
-    current.update({k: v for k, v in update.items() if k != "heartbeat"})
-    current["heartbeat"] = time.time()
-    current["updated_at"] = naive_now().isoformat(timespec="seconds")
-    total = int(current.get("books_total") or 0)
-    done = int(current.get("books_done") or 0)
-    current["percent"] = (
-        round(min(100.0, 100.0 * done / total), 1) if total else 0.0
+    return job_progress.update_progress(
+        state_path(), read_progress(), update, counter="books", label="reclassify progress", cap_percent=True,
     )
-
-    path = state_path()
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(current, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)
-    except Exception as exc:  # progress must never break the run
-        logger.debug("Could not write reclassify progress: {}", exc)
-    return current
 
 
 def progress_callback() -> Callable[[dict[str, Any]], None]:
     """A throttled writer for ``reclassify_books(progress=...)``."""
-    last_write = {"at": 0.0}
-
-    def publish(update: dict[str, Any]) -> None:
-        forced = bool(update.pop("force", False))
-        now = time.time()
-        if not forced and now - last_write["at"] < PUBLISH_THROTTLE_SECONDS:
-            return
-        last_write["at"] = now
-        write_progress(update)
-
-    return publish
+    return job_progress.throttled_writer(write_progress, PUBLISH_THROTTLE_SECONDS)
 
 
 def should_stop() -> bool:
@@ -128,40 +66,15 @@ def start(*, scan_content: bool, source_id: str | None, force: bool) -> dict[str
     Returns the progress of the *already running* run when one is in flight, so
     two clicks cannot start two runs over the same books.
     """
-    current = read_progress()
-    if current.get("running"):
-        return current
-
-    write_progress({
-        "running": True,
-        "phase": "starting",
-        "started_at": naive_now().isoformat(timespec="seconds"),
-        "finished_at": None,
-        "books_done": 0,
-        "books_total": 0,
-        "updated": 0,
-        "scanned": 0,
-        "percent": 0.0,
-        "error": None,
-        "result": None,
-        "cancel_requested": False,
-        "message": "已开始，正在统计书目…",
-    })
-    task = asyncio.create_task(_run(scan_content, source_id, force))
-    _TASKS.add(task)
-    task.add_done_callback(_TASKS.discard)
-    return read_progress()
+    return job_progress.start(
+        read_progress, write_progress, lambda: _run(scan_content, source_id, force), _TASKS,
+        message="已开始，正在统计书目…", books_total=0, updated=0, scanned=0,
+    )
 
 
 def cancel() -> dict[str, Any]:
     """Ask the running re-classification to stop at its next chunk boundary."""
-    current = read_progress()
-    if not current.get("running"):
-        return current
-    return write_progress({
-        "cancel_requested": True,
-        "message": "已请求取消，等当前批次写完就停…",
-    })
+    return job_progress.cancel(read_progress(), write_progress)
 
 
 async def run_reclassify(
@@ -218,45 +131,27 @@ async def _run(scan_content: bool, source_id: str | None, force: bool) -> None:
             )
     except Exception as exc:
         logger.exception("Book kind re-classification failed")
-        write_progress({
-            "running": False,
-            "phase": "failed",
-            "finished_at": naive_now().isoformat(timespec="seconds"),
-            "error": str(exc) or type(exc).__name__,
-            "message": f"识别失败：{exc}",
-            "force": True,
-        })
+        write_progress(job_progress.finished(
+            "failed", f"识别失败：{exc}", error=str(exc) or type(exc).__name__, force=True,
+        ))
         return
 
+    updated = result.get("updated", 0)
     if result.get("cancelled"):
-        write_progress({
-            "running": False,
-            "phase": "cancelled",
-            "finished_at": naive_now().isoformat(timespec="seconds"),
-            "updated": result.get("updated", 0),
-            "message": f"识别已取消（已改的 {result.get('updated', 0)} 本保留）",
-            "force": True,
-        })
+        write_progress(job_progress.finished(
+            "cancelled", f"识别已取消（已改的 {updated} 本保留）", updated=updated, force=True,
+        ))
         return
 
-    write_progress({
-        "running": False,
-        "phase": "done",
-        "finished_at": naive_now().isoformat(timespec="seconds"),
-        "books_done": result.get("books", 0),
-        "updated": result.get("updated", 0),
-        "scanned": result.get("scanned", 0),
-        "percent": 100.0,
-        "result": result,
-        "message": (
-            f"完成：共 {result.get('books', 0)} 本，"
-            f"小说 {result.get('novels', 0)} 本 / 漫画 {result.get('comics', 0)} 本，"
-            f"本次修正 {result.get('updated', 0)} 本"
-        ),
-        "force": True,
-    })
+    books = result.get("books", 0)
+    write_progress(job_progress.finished(
+        "done",
+        f"完成：共 {books} 本，小说 {result.get('novels', 0)} 本 / 漫画 {result.get('comics', 0)} 本，"
+        f"本次修正 {updated} 本",
+        books_done=books, updated=updated, scanned=result.get("scanned", 0),
+        percent=100.0, result=result, force=True,
+    ))
     logger.info(
         "Book kind re-classification finished: {} books, {} changed",
-        result.get("books", 0),
-        result.get("updated", 0),
+        books, updated,
     )

@@ -1,23 +1,15 @@
 from uuid import uuid4
 
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from app.core.clock import naive_now
 from app.models.cookie import Cookie
-from app.repositories.base import BaseRepository
+from app.repositories.base import BaseRepository, list_where
 
 
 class CookieRepository(BaseRepository[Cookie]):
     model = Cookie
 
-    def __init__(self, db: AsyncSession):
-        super().__init__(db)
-
     async def get_by_source(self, source: str) -> Cookie | None:
-        return await self.db.scalar(
-            select(Cookie).where(Cookie.source == source)
-        )
+        return await self._find_one(Cookie.source == source)
 
     async def save_login(self, source: str, encrypted: str) -> None:
         """Replace a login without reviving an old expiry or dropping a future one."""
@@ -33,9 +25,4 @@ class CookieRepository(BaseRepository[Cookie]):
         # ``cookies.expired_at`` is a naive ``DateTime`` holding *local* wall
         # clock time, so the bound parameter has to be naive local too.
         now = naive_now()
-        result = await self.db.scalars(
-            select(Cookie).where(
-                Cookie.expired_at.is_(None) | (Cookie.expired_at > now)
-            )
-        )
-        return list(result)
+        return await list_where(self.db, Cookie, Cookie.expired_at.is_(None) | (Cookie.expired_at > now))

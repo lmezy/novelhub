@@ -62,32 +62,6 @@ AI_EMBEDDING_PROFILES_KEY = "ai_embedding_providers"
 AI_ACTIVE_EMBEDDING_PROFILE_KEY = "ai_active_embedding_profile"
 LEGACY_EMBEDDING_PROFILE_ID = "legacy-embedding"
 
-ALL_KEYS = (
-    AI_ENABLED_KEY,
-    AI_PROVIDER_KEY,
-    AI_BASE_URL_KEY,
-    AI_API_KEY_KEY,
-    AI_MODEL_KEY,
-    AI_TEMPERATURE_KEY,
-    AI_MAX_TOKENS_KEY,
-    AI_TIMEOUT_KEY,
-    AI_USE_PROXY_KEY,
-    AI_PROXY_URL_KEY,
-    AI_CONTEXT_CHARS_KEY,
-    AI_RAG_ENABLED_KEY,
-    AI_RAG_TOP_K_KEY,
-    AI_RAG_AUTO_INDEX_KEY,
-    AI_EMBEDDING_PROVIDER_KEY,
-    AI_EMBEDDING_BASE_URL_KEY,
-    AI_EMBEDDING_API_KEY_KEY,
-    AI_EMBEDDING_MODEL_KEY,
-    AI_AUTO_DIAGNOSE_KEY,
-    AI_PROFILES_KEY,
-    AI_ACTIVE_PROFILE_KEY,
-    AI_EMBEDDING_PROFILES_KEY,
-    AI_ACTIVE_EMBEDDING_PROFILE_KEY,
-)
-
 #: Upper bound for the saved provider list: a runaway client must not be able to
 #: grow one ``app_settings`` row forever.
 MAX_PROFILES = 20
@@ -123,6 +97,7 @@ FIELD_TO_KEY = {
     "embedding_profiles": AI_EMBEDDING_PROFILES_KEY,
     "active_embedding_profile_id": AI_ACTIVE_EMBEDDING_PROFILE_KEY,
 }
+ALL_KEYS = tuple(FIELD_TO_KEY.values())
 
 # -- provider presets --------------------------------------------------------
 
@@ -318,8 +293,30 @@ def decrypt_secret(value: str) -> str:
     return text
 
 
+class _ProviderDefaults:
+    provider: str
+    base_url: str
+    model: str
+
+    @property
+    def effective_base_url(self) -> str:
+        return (self.base_url or str(_preset(self.provider).get("base_url") or "")).rstrip("/")
+
+    @property
+    def effective_model(self) -> str:
+        return self.model or str(_preset(self.provider).get("model") or "")
+
+    @property
+    def provider_label(self) -> str:
+        return str(_preset(self.provider).get("label") or self.provider)
+
+    @property
+    def needs_key(self) -> bool:
+        return bool(_preset(self.provider).get("needs_key", True))
+
+
 @dataclass(frozen=True)
-class AIProviderProfile:
+class AIProviderProfile(_ProviderDefaults):
     """One saved model provider (vendor + endpoint + key + model).
 
     The admin UI keeps a list of these so switching between vendors -- the
@@ -337,25 +334,9 @@ class AIProviderProfile:
     api_key: str = ""
 
     @property
-    def provider_label(self) -> str:
-        return str(_preset(self.provider).get("label") or self.provider)
-
-    @property
     def label(self) -> str:
         """What the UI lists: the admin's name, else the vendor's name."""
         return self.name.strip() or self.provider_label
-
-    @property
-    def effective_base_url(self) -> str:
-        return (self.base_url or str(_preset(self.provider).get("base_url") or "")).rstrip("/")
-
-    @property
-    def effective_model(self) -> str:
-        return self.model or str(_preset(self.provider).get("model") or "")
-
-    @property
-    def needs_key(self) -> bool:
-        return bool(_preset(self.provider).get("needs_key", True))
 
     @property
     def configured(self) -> bool:
@@ -458,7 +439,7 @@ def serialize_profiles(profiles: "list[AIProviderProfile]") -> str:
 
 
 @dataclass(frozen=True)
-class AIConfig:
+class AIConfig(_ProviderDefaults):
     """Resolved AI configuration (chat + embeddings)."""
 
     enabled: bool = False
@@ -506,22 +487,6 @@ class AIConfig:
     @property
     def kind(self) -> str:
         return provider_kind(self.provider)
-
-    @property
-    def effective_base_url(self) -> str:
-        return (self.base_url or str(_preset(self.provider).get("base_url") or "")).rstrip("/")
-
-    @property
-    def effective_model(self) -> str:
-        return self.model or str(_preset(self.provider).get("model") or "")
-
-    @property
-    def provider_label(self) -> str:
-        return str(_preset(self.provider).get("label") or self.provider)
-
-    @property
-    def needs_key(self) -> bool:
-        return bool(_preset(self.provider).get("needs_key", True))
 
     @property
     def effective_embedding_provider(self) -> str:

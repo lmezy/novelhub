@@ -188,10 +188,9 @@ async def _check_cookie_health_async() -> dict:
 
 
 async def _daily_sync_all_async() -> dict:
-    from app.core.config import sync_source_concurrency
     from app.core.database import SessionLocal
     from app.models import Book, CrawlTask, Source
-    from app.services.sync import SyncService
+    from app.services.sync import SyncService, gather_source_sync
     from sqlalchemy import select
 
     async def _sync_source_in_session(src):
@@ -264,24 +263,7 @@ async def _daily_sync_all_async() -> dict:
             "failed": 0,
             "details": [],
         }
-        # One worker per source (see crawl_runner._worker_loop): each source
-        # keeps its own request pacing, so running them all at once does not
-        # raise the request rate any single site sees.
-        concurrency = sync_source_concurrency()
-        semaphore = (
-            asyncio.Semaphore(concurrency) if concurrency > 0 else None
-        )
-
-        async def _limited(src):
-            if semaphore is None:
-                return await _sync_source_in_session(src)
-            async with semaphore:
-                return await _sync_source_in_session(src)
-
-        outcomes = await asyncio.gather(
-            *(_limited(src) for src in source_list),
-            return_exceptions=True,
-        )
+        outcomes = await gather_source_sync(source_list, _sync_source_in_session)
         for src, outcome in zip(source_list, outcomes):
             if isinstance(outcome, BaseException):
                 logger.opt(exception=outcome).error(

@@ -11,24 +11,25 @@ from app.services.backup import BackupService
 router = APIRouter(prefix="/backup", tags=["backup"], dependencies=[Depends(require_admin)])
 
 
+async def _create_backup(db: AsyncSession, *, incremental: bool) -> dict:
+    try:
+        service = BackupService(db)
+        create = service.create_incremental_backup if incremental else service.create_full_backup
+        return {"status": "ok", "path": await create()}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @router.post("/full")
 async def create_full_backup(db: AsyncSession = Depends(get_db)):
     """Create a full backup (database + all files)."""
-    try:
-        path = await BackupService(db).create_full_backup()
-        return {"status": "ok", "path": path}
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return await _create_backup(db, incremental=False)
 
 
 @router.post("/incremental")
 async def create_incremental_backup(db: AsyncSession = Depends(get_db)):
     """Create an incremental backup (changed files only)."""
-    try:
-        path = await BackupService(db).create_incremental_backup()
-        return {"status": "ok", "path": path}
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return await _create_backup(db, incremental=True)
 
 
 @router.get("")

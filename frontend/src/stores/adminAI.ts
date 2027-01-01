@@ -156,6 +156,37 @@ export const useAdminAIStore = defineStore("adminAI", () => {
     }
   }
 
+  function applyProfiles(res: any, initial: boolean) {
+    aiProfileSource.value = res.profile_source === "profiles" ? "profiles" : "single"
+    const saved = Array.isArray(res.profiles) ? res.profiles : []
+    if (saved.length) {
+      aiProfiles.value = saved.map(profileDraftFrom)
+      aiActiveProfileId.value =
+        saved.find((profile: any) => profile.active || profile.id === res.active_profile_id)?.id ||
+        aiProfiles.value[0].id
+    } else if (initial) {
+      // No list yet: show the current single configuration as one draft, so
+      // saving turns it into the first provider without retyping anything.
+      aiProfiles.value = [
+        {
+          id: newProfileId(),
+          name: "",
+          provider: res.provider || "openai",
+          base_url: res.base_url || "",
+          model: res.model || "",
+          provider_label: res.provider_label,
+          api_key_set: !!res.api_key_set,
+          api_key_hint: res.api_key_hint || "",
+          configured: res.configured,
+          api_key_input: "",
+          draft: true,
+        },
+      ]
+      aiActiveProfileId.value = aiProfiles.value[0].id
+    }
+    loadEmbeddingProfiles(res)
+  }
+
   async function loadAIConfig() {
     aiLoading.value = true
     aiError.value = ""
@@ -163,34 +194,7 @@ export const useAdminAIStore = defineStore("adminAI", () => {
       const res = await api.get<any>("/admin/ai")
       aiConfig.value = res
       aiForm.value = formFromConfig(res)
-      aiProfileSource.value = res.profile_source === "profiles" ? "profiles" : "single"
-      const saved = Array.isArray(res.profiles) ? res.profiles : []
-      if (saved.length) {
-        aiProfiles.value = saved.map(profileDraftFrom)
-        aiActiveProfileId.value =
-          saved.find((profile: any) => profile.active || profile.id === res.active_profile_id)?.id ||
-          aiProfiles.value[0].id
-      } else {
-        // No list yet: show the current single configuration as one draft, so
-        // saving turns it into the first provider without retyping anything.
-        aiProfiles.value = [
-          {
-            id: newProfileId(),
-            name: "",
-            provider: res.provider || "openai",
-            base_url: res.base_url || "",
-            model: res.model || "",
-            provider_label: res.provider_label,
-            api_key_set: !!res.api_key_set,
-            api_key_hint: res.api_key_hint || "",
-            configured: res.configured,
-            api_key_input: "",
-            draft: true,
-          },
-        ]
-        aiActiveProfileId.value = aiProfiles.value[0].id
-      }
-      loadEmbeddingProfiles(res)
+      applyProfiles(res, true)
     } catch (e) {
       aiError.value = e instanceof Error ? e.message : i18n.t('admin_failed')
     } finally {
@@ -349,15 +353,7 @@ export const useAdminAIStore = defineStore("adminAI", () => {
       // Show what the server actually stored, not what was typed: a dropped
       // field reverts here instead of looking saved until the next page load.
       aiForm.value = formFromConfig({ ...aiForm.value, ...res })
-      aiProfileSource.value = res.profile_source === "profiles" ? "profiles" : "single"
-      const saved = Array.isArray(res.profiles) ? res.profiles : []
-      if (saved.length) {
-        aiProfiles.value = saved.map(profileDraftFrom)
-        aiActiveProfileId.value =
-          saved.find((profile: any) => profile.active || profile.id === res.active_profile_id)?.id ||
-          aiProfiles.value[0].id
-      }
-      loadEmbeddingProfiles(res)
+      applyProfiles(res, false)
       aiSaved.value = true
       window.setTimeout(() => (aiSaved.value = false), 2000)
     } catch (e) {

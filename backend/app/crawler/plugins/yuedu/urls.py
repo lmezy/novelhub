@@ -19,6 +19,16 @@ import json
 import re
 
 
+def matches_book_pattern(config: dict, url: str) -> bool:
+    pattern = config.get("bookUrlPattern", "")
+    if not pattern or not pattern.strip():
+        return False
+    try:
+        return bool(re.search(pattern, url))
+    except re.error:
+        return False
+
+
 class UrlsMixin:
     """Methods extracted from ``YueduPlugin``."""
 
@@ -284,19 +294,15 @@ class UrlsMixin:
         if any(segment in NAV_PATH_SEGMENTS for segment in segments):
             return False
         return any(segment in CHAPTER_PATH_SEGMENTS for segment in segments)
+
     def is_book_detail_url(self, url: str) -> bool:
         """Check if a URL matches the bookUrlPattern (direct detail page).
 
         When search results point directly to a book detail page,
         yuedu extracts book info immediately instead of listing items.
         """
-        pattern = self.config.get("bookUrlPattern", "")
-        if not pattern or not pattern.strip():
-            return False
-        try:
-            return bool(re.search(pattern, url))
-        except re.error:
-            return False
+        return matches_book_pattern(self.config, url)
+
     @staticmethod
     def _options_for_url(
         options: dict[str, Any] | None,

@@ -2,17 +2,7 @@ import { defineStore } from "pinia"
 import { ref } from "vue"
 import { api } from "../api/client"
 import { useI18nStore } from "./i18n"
-
-const USERNAME_RE = /^[A-Za-z0-9]+$/
-
-function passwordStrengthOk(value: string): boolean {
-  let categories = 0
-  if (/[A-Za-z]/.test(value)) categories++
-  if (/\d/.test(value)) categories++
-  if (value.includes("_")) categories++
-  if (/[^A-Za-z0-9_]/.test(value)) categories++
-  return categories >= 2
-}
+import { USERNAME_RE, passwordStrengthOk } from "../utils/accountValidation"
 
 export const useAdminUsersStore = defineStore("adminUsers", () => {
   const i18n = useI18nStore()

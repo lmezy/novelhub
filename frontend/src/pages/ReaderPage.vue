@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, shallowRef, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
-import { useBooksStore, type Chapter, type ChapterContent } from "../stores/books"
+import { useBooksStore, type BookmarkItem, type Chapter, type ChapterContent } from "../stores/books"
 import { useAuthStore } from "../stores/auth"
 import { useI18nStore } from "../stores/i18n"
 import { savedAnchor, storePosition, waitForProgress } from "../utils/readerProgress"
@@ -121,15 +121,6 @@ const AUTO_LOAD_MAX_CHUNKS = 8
 // the length for chapters written before digests existed).
 const contentVersion = ref("")
 let contentAutoLoadTimer: ReturnType<typeof setTimeout> | undefined
-interface BookmarkItem {
-  id: string
-  book_id: string
-  chapter_id: string
-  position: number
-  note?: string | null
-  chapter_title?: string | null
-  chapter_number?: number | null
-}
 
 const bookmarks = ref<BookmarkItem[]>([])
 const bookmarksFailed = ref(false)
@@ -181,6 +172,13 @@ const enFonts = computed(() => [
   { value: "sans", label: i18n.t('reader_font_sans') },
   { value: "mono", label: i18n.t('reader_font_mono') },
 ])
+const appearancePanelProps = computed(() => ({
+  systemDark: isDark.value,
+  cnFonts: cnFonts.value,
+  enFonts: enFonts.value,
+  scriptLoading: scriptLoading.value,
+  scriptFailed: scriptFailed.value,
+}))
 const pageModeOptions = computed<{ value: MobilePageMode; label: string }[]>(() => [
   { value: "cover", label: i18n.t("reader_page_mode_cover") },
   { value: "slide", label: i18n.t("reader_page_mode_slide") },
@@ -1506,15 +1504,7 @@ onBeforeUnmount(() => {
             </div>
 
             <div v-if="showAppearance" class="reader-bottom-panel">
-              <ReaderAppearancePanel
-                v-model="appearance"
-                :system-dark="isDark"
-                :cn-fonts="cnFonts"
-                :en-fonts="enFonts"
-                :script-loading="scriptLoading"
-                :script-failed="scriptFailed"
-                @retry="scriptAttempt++"
-              />
+              <ReaderAppearancePanel v-model="appearance" v-bind="appearancePanelProps" @retry="scriptAttempt++" />
             </div>
 
             <div v-if="showPageModeMenu" class="reader-bottom-panel">
@@ -1675,15 +1665,7 @@ onBeforeUnmount(() => {
               class="reader-appearance-popover absolute right-0 top-full z-50 mt-2 rounded-xl border p-4 shadow-xl"
               :class="isDark ? 'border-gray-700 bg-gray-800' : 'border-border bg-surface'"
             >
-              <ReaderAppearancePanel
-                v-model="appearance"
-                :system-dark="isDark"
-                :cn-fonts="cnFonts"
-                :en-fonts="enFonts"
-                :script-loading="scriptLoading"
-                :script-failed="scriptFailed"
-                @retry="scriptAttempt++"
-              />
+              <ReaderAppearancePanel v-model="appearance" v-bind="appearancePanelProps" @retry="scriptAttempt++" />
             </div>
           </div>
         </div>

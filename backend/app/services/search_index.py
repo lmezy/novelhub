@@ -7,7 +7,6 @@ lives here as a mixin, so the 3000-line god file becomes two navigable ones.
 
 import asyncio
 import json
-import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +17,7 @@ from loguru import logger
 
 from app.core.clock import naive_now
 from app.core.config import settings
+from app.services import job_progress
 from app.services.book_kind import normalize_kind
 from app.services.search_ngrams import (
     GRAM_FIELD_FOR_BOOK,
@@ -25,8 +25,6 @@ from app.services.search_ngrams import (
     book_gram_fields,
     chapter_gram_fields,
     field_grams,
-    gram_field_for,
-    gram_filter,
 )
 
 
@@ -54,6 +52,19 @@ REBUILD_PROGRESS_THROTTLE_SECONDS = 1.0
 REBUILD_STALE_SECONDS = 900
 
 
+def _batches(items, size: int):
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
+
+
+def _index_limit(name: str, default: int) -> int:
+    try:
+        value = int(getattr(settings, name, 0) or 0)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
 def _engine_time(value) -> datetime | None:
     """The SDK can turn a UTC timestamp into a naive datetime."""
     if isinstance(value, str):
@@ -72,75 +83,23 @@ def rebuild_state_path() -> Path:
 
 
 def empty_rebuild_progress() -> dict[str, Any]:
-    return {
-        "running": False,
-        "phase": "idle",
-        "started_at": None,
-        "updated_at": None,
-        "finished_at": None,
-        "books_total": 0,
-        "books_done": 0,
-        "chapters_total": 0,
-        "chapters_done": 0,
-        "documents_done": 0,
-        "documents_total": 0,
-        "percent": 0.0,
-        "message": "",
-        "error": None,
-        "result": None,
-        "cancel_requested": False,
-    }
+    return job_progress.initial(
+        books_total=0, books_done=0, chapters_total=0, chapters_done=0,
+        documents_done=0, documents_total=0, percent=0.0, result=None,
+    )
 
 
 def read_rebuild_progress() -> dict[str, Any]:
-    """The last published rebuild state (never raises)."""
-    progress = empty_rebuild_progress()
-    try:
-        raw = json.loads(rebuild_state_path().read_text(encoding="utf-8"))
-    except Exception:
-        return progress
-    if not isinstance(raw, dict):
-        return progress
-    for key in progress:
-        if key in raw:
-            progress[key] = raw[key]
-    if progress.get("running"):
-        heartbeat = 0.0
-        try:
-            heartbeat = float(raw.get("heartbeat") or 0)
-        except (TypeError, ValueError):
-            heartbeat = 0.0
-        if time.time() - heartbeat > REBUILD_STALE_SECONDS:
-            progress["running"] = False
-            progress["phase"] = "stale"
-            progress["error"] = (
-                "上一次重建没有正常结束（进程/容器重启过）。可以直接重新点「重建索引」。"
-            )
-    return progress
+    return job_progress.read(
+        rebuild_state_path(), empty_rebuild_progress(), stale_after=REBUILD_STALE_SECONDS,
+        stale_message="上一次重建没有正常结束（进程/容器重启过）。可以直接重新点「重建索引」。",
+    )
 
 
 def write_rebuild_progress(update: dict[str, Any]) -> dict[str, Any]:
-    """Merge ``update`` into the stored state and publish it atomically."""
-    current = read_rebuild_progress()
-    current.update({k: v for k, v in update.items() if k != "heartbeat"})
-    current["heartbeat"] = time.time()
-    current["updated_at"] = naive_now().isoformat(timespec="seconds")
-    total = int(current.get("documents_total") or 0)
-    done = int(current.get("documents_done") or 0)
-    current["percent"] = round(100.0 * done / total, 1) if total else 0.0
-
-    path = rebuild_state_path()
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps(current, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        os.replace(tmp, path)
-    except Exception as exc:  # progress must never break the rebuild
-        logger.debug("Could not write rebuild progress: {}", exc)
-    return current
+    return job_progress.update_progress(
+        rebuild_state_path(), read_rebuild_progress(), update, counter="documents", label="rebuild progress",
+    )
 
 
 #: Strong references to in-flight rebuild tasks: ``asyncio`` keeps only weak ones,
@@ -219,11 +178,7 @@ class SearchIndexMixin:
         needing a code change, because the value is applied to the index
         settings on the next ``_ensure_index``.
         """
-        try:
-            configured = int(getattr(settings, "MEILI_MAX_TOTAL_HITS", 0) or 0)
-        except (TypeError, ValueError):
-            configured = 0
-        return configured if configured > 0 else self.MAX_TOTAL_HITS
+        return _index_limit("MEILI_MAX_TOTAL_HITS", self.MAX_TOTAL_HITS)
 
     def content_index_limit(self) -> int:
         """Characters of chapter body kept in one index document.
@@ -236,11 +191,7 @@ class SearchIndexMixin:
         multi-month job.  The full text always stays in storage; this only
         limits the index copy.
         """
-        try:
-            configured = int(getattr(settings, "MEILI_CONTENT_INDEX_LIMIT", 0) or 0)
-        except (TypeError, ValueError):
-            configured = 0
-        return configured if configured > 0 else self.CONTENT_INDEX_LIMIT
+        return _index_limit("MEILI_CONTENT_INDEX_LIMIT", self.CONTENT_INDEX_LIMIT)
 
     @classmethod
     def gram_fields(cls, name: str) -> tuple[str, ...]:
@@ -472,8 +423,8 @@ class SearchIndexMixin:
     def update_chapter_numbers(self, moved: list[dict]) -> None:
         self._ensure_index(self.INDEX_CHAPTERS)
         index = self.client.index(self.INDEX_CHAPTERS)
-        for start in range(0, len(moved), self.KIND_BACKFILL_BATCH):
-            self._update_existing_documents(index, moved[start:start + self.KIND_BACKFILL_BATCH])
+        for batch in _batches(moved, self.KIND_BACKFILL_BATCH):
+            self._update_existing_documents(index, batch)
 
     def reconcile_chapter_labels(
         self, book_id: str, tags: list[str], categories: list[str], *, book_author: str | None = None,
@@ -560,8 +511,7 @@ class SearchIndexMixin:
         from app.models import Book
 
         ids = list(dict.fromkeys(book_ids))
-        for start in range(0, len(ids), self.BOOK_BUFFER_SIZE):
-            batch = ids[start:start + self.BOOK_BUFFER_SIZE]
+        for batch in _batches(ids, self.BOOK_BUFFER_SIZE):
             rows = await db.scalars(
                 select(Book).options(selectinload(Book.tags))
                 .where(Book.id.in_(batch), Book.hidden.is_(False))
@@ -676,65 +626,46 @@ class SearchIndexMixin:
         """Record that ``index_name`` is verified complete, until the TTL."""
         self._gram_ready[index_name] = time.monotonic() + self.GRAM_READY_TTL_SECONDS
 
-    def delete_book(self, book_id: str) -> None:
+    def _delete_document(self, index_name: str, doc_id: str, *, best_effort: bool = False) -> None:
+        # Ordinary deletion still propagates transport failures. Cleanup is best effort.
+        ignored = Exception if best_effort else meilisearch.errors.MeilisearchApiError
         try:
-            self.client.index(self.INDEX_BOOKS).delete_document(book_id)
-            logger.debug("Deleted book {} from search index", book_id)
-        except meilisearch.errors.MeilisearchApiError:
+            self.client.index(index_name).delete_document(doc_id)
+            kind = "book" if index_name == self.INDEX_BOOKS else "chapter"
+            logger.debug("Deleted {} {} from search index", kind, doc_id)
+        except ignored:
             pass
+
+    def delete_book(self, book_id: str) -> None:
+        self._delete_document(self.INDEX_BOOKS, book_id)
 
     def delete_chapter(self, chapter_id: str) -> None:
-        try:
-            self.client.index(self.INDEX_CHAPTERS).delete_document(chapter_id)
-            logger.debug("Deleted chapter {} from search index", chapter_id)
-        except meilisearch.errors.MeilisearchApiError:
-            pass
+        self._delete_document(self.INDEX_CHAPTERS, chapter_id)
 
     def delete_chapter_from_index(self, chapter_id: str) -> None:
-        try:
-            self.client.index(self.INDEX_CHAPTERS).delete_document(chapter_id)
-            logger.debug("Deleted chapter {} from search index", chapter_id)
-        except Exception:
-            pass
+        self._delete_document(self.INDEX_CHAPTERS, chapter_id, best_effort=True)
+
+    def delete_book_from_index(self, book_id: str) -> None:
+        self._delete_document(self.INDEX_BOOKS, book_id, best_effort=True)
+
+    def _delete_documents(self, index_name: str, document_ids: list[str]) -> None:
+        """Use one request per thousand IDs, stopping on the first failed batch."""
+        ids = [str(i) for i in document_ids if i]
+        if not ids:
+            return
+        index = self.client.index(index_name)
+        for batch in _batches(ids, 1000):
+            try:
+                index.delete_documents(batch)
+            except Exception as exc:
+                logger.warning("Failed to delete {} {} from search index: {}", len(batch), index_name, exc)
+                return
 
     def delete_chapters_from_index(self, chapter_ids: list[str]) -> None:
-        """Delete chapter documents in batches.
-
-        Deleting a whole library one document at a time makes the API request
-        block for thousands of HTTP round trips. Meilisearch accepts a list,
-        which turns a library cleanup into a handful of requests.
-        """
-        ids = [str(i) for i in chapter_ids if i]
-        if not ids:
-            return
-        index = self.client.index(self.INDEX_CHAPTERS)
-        for start in range(0, len(ids), 1000):
-            try:
-                index.delete_documents(ids[start : start + 1000])
-            except Exception as exc:
-                logger.warning(
-                    "Failed to delete {} chapters from search index: {}",
-                    len(ids[start : start + 1000]),
-                    exc,
-                )
-                return
+        self._delete_documents(self.INDEX_CHAPTERS, chapter_ids)
 
     def delete_books_from_index(self, book_ids: list[str]) -> None:
-        """Delete book documents in batches."""
-        ids = [str(i) for i in book_ids if i]
-        if not ids:
-            return
-        index = self.client.index(self.INDEX_BOOKS)
-        for start in range(0, len(ids), 1000):
-            try:
-                index.delete_documents(ids[start : start + 1000])
-            except Exception as exc:
-                logger.warning(
-                    "Failed to delete {} books from search index: {}",
-                    len(ids[start : start + 1000]),
-                    exc,
-                )
-                return
+        self._delete_documents(self.INDEX_BOOKS, book_ids)
 
     def index_queue(self, name: str) -> tuple[int | None, datetime | None]:
         """Read one queue's count and oldest task in a single request."""
@@ -1009,9 +940,8 @@ class SearchIndexMixin:
                                        Chapter.chapter_number, Chapter.content_path))
                 )
                 async for rows in pages(chapters, Chapter.id, self.REBUILD_PAGE_SIZE):
-                    for start in range(0, len(rows), self.CHAPTER_BUFFER_SIZE):
+                    for chunk in _batches(rows, self.CHAPTER_BUFFER_SIZE):
                         check_stop()
-                        chunk = rows[start:start + self.CHAPTER_BUFFER_SIZE]
                         result["chapters"] += await asyncio.to_thread(submit_chapters, chunk)
                         publish(
                             chapters_done=result["chapters"],
@@ -1037,18 +967,9 @@ class SearchIndexMixin:
 
     def rebuild_progress_callback(self) -> Callable[[dict[str, Any]], None]:
         """A throttled writer for ``rebuild_index(progress=...)``."""
-        last_write = {"at": 0.0}
-
-        def publish(update: dict[str, Any]) -> None:
-            forced = bool(update.get("force"))
-            update = {k: v for k, v in update.items() if k != "force"}
-            now = time.time()
-            if not forced and now - last_write["at"] < REBUILD_PROGRESS_THROTTLE_SECONDS:
-                return
-            last_write["at"] = now
-            write_rebuild_progress(update)
-
-        return publish
+        return job_progress.throttled_writer(
+            write_rebuild_progress, REBUILD_PROGRESS_THROTTLE_SECONDS, copy_update=True,
+        )
 
     def start_rebuild(self) -> dict[str, Any]:
         """Kick off a background rebuild and return the initial progress.
@@ -1057,39 +978,14 @@ class SearchIndexMixin:
         flight, so two clicks cannot run two rebuilds (they would delete each
         other's index).
         """
-        current = read_rebuild_progress()
-        if current.get("running"):
-            return current
-
-        write_rebuild_progress({
-            "running": True,
-            "phase": "starting",
-            "started_at": naive_now().isoformat(timespec="seconds"),
-            "finished_at": None,
-            "books_done": 0,
-            "chapters_done": 0,
-            "documents_done": 0,
-            "documents_total": 0,
-            "percent": 0.0,
-            "error": None,
-            "result": None,
-            "cancel_requested": False,
-            "message": "已开始，正在准备…",
-        })
-        task = asyncio.create_task(self._run_rebuild_background())
-        _REBUILD_TASKS.add(task)
-        task.add_done_callback(_REBUILD_TASKS.discard)
-        return read_rebuild_progress()
+        return job_progress.start(
+            read_rebuild_progress, write_rebuild_progress, self._run_rebuild_background, _REBUILD_TASKS,
+            message="已开始，正在准备…", chapters_done=0, documents_done=0, documents_total=0,
+        )
 
     def cancel_rebuild(self) -> dict[str, Any]:
         """Ask the running rebuild to stop at its next batch boundary."""
-        current = read_rebuild_progress()
-        if not current.get("running"):
-            return current
-        return write_rebuild_progress({
-            "cancel_requested": True,
-            "message": "已请求取消，等当前批次写完就停…",
-        })
+        return job_progress.cancel(read_rebuild_progress(), write_rebuild_progress)
 
     async def _run_rebuild_background(self) -> None:
         """Run a rebuild to completion, publishing progress and failures."""
@@ -1101,40 +997,21 @@ class SearchIndexMixin:
             )
         except RebuildCancelled:
             logger.info("Search index rebuild cancelled by the admin")
-            write_rebuild_progress({
-                "running": False,
-                "phase": "cancelled",
-                "finished_at": naive_now().isoformat(timespec="seconds"),
-                "message": "重建已取消（已写入的部分保留）",
-            })
+            write_rebuild_progress(job_progress.finished("cancelled", "重建已取消（已写入的部分保留）"))
             return
         except Exception as exc:
-            # A background task that raises would only be logged as unhandled;
-            # the UI has to be able to say *why* it stopped.
             logger.exception("Search index rebuild failed")
-            write_rebuild_progress({
-                "running": False,
-                "phase": "failed",
-                "finished_at": naive_now().isoformat(timespec="seconds"),
-                "error": str(exc) or type(exc).__name__,
-                "message": "重建失败",
-            })
+            write_rebuild_progress(job_progress.finished(
+                "failed", "重建失败", error=str(exc) or type(exc).__name__,
+            ))
             return
 
-        write_rebuild_progress({
-            "running": False,
-            "phase": "done",
-            "finished_at": naive_now().isoformat(timespec="seconds"),
-            "books_done": result.get("books", 0),
-            "chapters_done": result.get("chapters", 0),
-            "documents_done": int(result.get("books", 0)) + int(result.get("chapters", 0)),
-            "percent": 100.0,
-            "result": result,
-            "message": (
-                f"完成：书籍 {result.get('books', 0)} 本、章节 "
-                f"{result.get('chapters', 0)} 章已提交，等待搜索服务消化"
-            ),
-        })
+        books, chapters = result.get("books", 0), result.get("chapters", 0)
+        write_rebuild_progress(job_progress.finished(
+            "done", f"完成：书籍 {books} 本、章节 {chapters} 章已提交，等待搜索服务消化",
+            books_done=books, chapters_done=chapters, documents_done=int(books) + int(chapters),
+            percent=100.0, result=result,
+        ))
 
     # Chapters are submitted in this many documents per Meilisearch task (see
     # ``CHAPTER_BUFFER_SIZE``); a book document is ~20x smaller, so one task can
@@ -1209,8 +1086,7 @@ class SearchIndexMixin:
             query = query.join(Book, Book.id == Chapter.book_id)
         query = query.where(Book.hidden.is_(False))
         present: set[str] = set()
-        for start in range(0, len(ids), self.KIND_BACKFILL_BATCH):
-            chunk = ids[start : start + self.KIND_BACKFILL_BATCH]
+        for chunk in _batches(ids, self.KIND_BACKFILL_BATCH):
             rows = (await db.execute(query.where(model.id.in_(chunk)))).all()
             present.update(str(row[0]) for row in rows)
         return present
@@ -1303,8 +1179,7 @@ class SearchIndexMixin:
         books_index = self.client.index(self.INDEX_BOOKS)
         chapters_index = self.client.index(self.INDEX_CHAPTERS)
         batch_size = self.KIND_BACKFILL_BATCH
-        for start in range(0, len(book_ids), batch_size):
-            batch = book_ids[start : start + batch_size]
+        for batch in _batches(book_ids, batch_size):
             visible_ids = list(await db.scalars(
                 select(Book.id).where(Book.id.in_(batch), Book.hidden.is_(False))
             ))
@@ -1339,6 +1214,15 @@ class SearchIndexMixin:
                 ])
                 last_id = rows[-1][0]
 
+    def _document_indexes(self):
+        """Pair each document table with its engine index and progress counter."""
+        from app.models import Book, Chapter
+
+        return {
+            self.INDEX_BOOKS: (Book, self.client.index(self.INDEX_BOOKS), "books"),
+            self.INDEX_CHAPTERS: (Chapter, self.client.index(self.INDEX_CHAPTERS), "chapters"),
+        }
+
     async def sync_book_kinds(
         self,
         *,
@@ -1372,32 +1256,19 @@ class SearchIndexMixin:
         """
         await asyncio.to_thread(self.ensure_indexes)
         targets = None
-        missing: dict[str, list[str]] = {}
+        missing = {}
         if book_ids is not None:
             targets = [str(book_id) for book_id in book_ids if book_id]
             if not targets:
                 return {"books": 0, "chapters": 0, "skipped": True}
-            need_books = need_chapters = True
-        elif force:
-            need_books = need_chapters = True
-        else:
+        elif not force:
             missing = {
-                self.INDEX_BOOKS: self.missing_document_ids(
-                    self.INDEX_BOOKS, "kind NOT EXISTS"
-                ),
-                self.INDEX_CHAPTERS: self.missing_document_ids(
-                    self.INDEX_CHAPTERS, "kind NOT EXISTS"
-                ),
+                name: self.missing_document_ids(name, "kind NOT EXISTS")
+                for name in (self.INDEX_BOOKS, self.INDEX_CHAPTERS)
             }
-            need_books = bool(missing[self.INDEX_BOOKS])
-            need_chapters = bool(missing[self.INDEX_CHAPTERS])
-        result = {
-            "books": 0,
-            "chapters": 0,
-            "orphans": 0,
-            "skipped": not (need_books or need_chapters),
-        }
-        if result["skipped"]:
+        result = {"books": 0, "chapters": 0, "orphans": 0, "skipped": False}
+        if missing and not any(missing.values()):
+            result["skipped"] = True
             return result
 
         from sqlalchemy import select
@@ -1405,58 +1276,35 @@ class SearchIndexMixin:
         from app.core.database import SessionLocal
         from app.models import Book, Chapter
 
-        batches = (
-            [targets[i : i + self.KIND_BACKFILL_BATCH] for i in range(0, len(targets), self.KIND_BACKFILL_BATCH)]
-            if targets is not None
-            else None
-        )
-
         async with SessionLocal() as db:
-            books_index = self.client.index(self.INDEX_BOOKS)
-            chapters_index = self.client.index(self.INDEX_CHAPTERS)
+            indexes = self._document_indexes()
+            batch_size = self.KIND_BACKFILL_BATCH
 
-            async def _book_docs(book_query) -> list[dict]:
-                rows = (await db.execute(book_query)).all()
-                return [
-                    {"id": str(book_id), "kind": normalize_kind(kind)}
-                    for book_id, kind in rows
-                ]
-
-            async def _chapter_docs(chapter_query) -> list[dict]:
-                rows = (await db.execute(chapter_query)).all()
-                return [
-                    {"id": str(chapter_id), "kind": normalize_kind(kind)}
-                    for chapter_id, kind in rows
-                ]
+            async def kind_docs(model, condition, *, page=False):
+                query = select(model.id, Book.kind)
+                if model is Chapter:
+                    query = query.join(Book, Book.id == Chapter.book_id)
+                query = query.where(condition, Book.hidden.is_(False))
+                if page:
+                    query = query.order_by(model.id).limit(batch_size)
+                rows = (await db.execute(query)).all()
+                return [{"id": str(doc_id), "kind": normalize_kind(kind)} for doc_id, kind in rows]
 
             if missing:
-                # Startup repair: touch the documents the engine reported, and
-                # nothing else.  An id with no row is an index document whose
-                # source is gone -- it can never be repaired, and leaving it in
-                # place is what made the probe report "missing" forever.
-                for index_name, ids in missing.items():
+                # Repair by document ID. Drop orphans so the next probe can pass.
+                for name, ids in missing.items():
                     if not ids:
                         continue
-                    is_books = index_name == self.INDEX_BOOKS
-                    present = await self._ids_present_in_db(db, index_name, ids)
-                    orphans = [doc_id for doc_id in ids if doc_id not in present]
-                    for start in range(0, len(present), self.KIND_BACKFILL_BATCH):
-                        chunk = sorted(present)[start : start + self.KIND_BACKFILL_BATCH]
-                        if is_books:
-                            docs = await _book_docs(
-                                select(Book.id, Book.kind).where(Book.id.in_(chunk), Book.hidden.is_(False))
-                            )
-                        else:
-                            docs = await _chapter_docs(
-                                select(Chapter.id, Book.kind)
-                                .join(Book, Book.id == Chapter.book_id)
-                                .where(Chapter.id.in_(chunk), Book.hidden.is_(False))
-                            )
+                    model, index, key = indexes[name]
+                    present = await self._ids_present_in_db(db, name, ids)
+                    for chunk in _batches(sorted(present), batch_size):
+                        docs = await kind_docs(model, model.id.in_(chunk))
                         if docs:
-                            (books_index if is_books else chapters_index).update_documents(docs)
-                            result["books" if is_books else "chapters"] += len(docs)
+                            index.update_documents(docs)
+                            result[key] += len(docs)
+                    orphans = [doc_id for doc_id in ids if doc_id not in present]
                     if orphans:
-                        if is_books:
+                        if model is Book:
                             self.delete_books_from_index(orphans)
                         else:
                             self.delete_chapters_from_index(orphans)
@@ -1465,59 +1313,24 @@ class SearchIndexMixin:
                             "{}: dropped {} index documents whose row no longer "
                             "exists (they were unfixable by any backfill and kept "
                             "the completeness probe failing)",
-                            index_name,
-                            len(orphans),
+                            name, len(orphans),
                         )
-            elif batches is not None:
-                # Targeted refresh: one round trip per batch for books and for
-                # their chapters.
-                for batch in batches:
-                    if need_books:
-                        docs = await _book_docs(
-                            select(Book.id, Book.kind).where(Book.id.in_(batch), Book.hidden.is_(False))
-                        )
+            elif targets is not None:
+                # A targeted refresh receives book IDs even for chapter documents.
+                for batch in _batches(targets, batch_size):
+                    for model, index, key in indexes.values():
+                        field = Book.id if model is Book else Chapter.book_id
+                        docs = await kind_docs(model, field.in_(batch))
                         if docs:
-                            await asyncio.to_thread(books_index.update_documents, docs)
-                            result["books"] += len(docs)
-                    if need_chapters:
-                        docs = await _chapter_docs(
-                            select(Chapter.id, Book.kind)
-                            .join(Book, Book.id == Chapter.book_id)
-                            .where(Chapter.book_id.in_(batch), Book.hidden.is_(False))
-                        )
-                        if docs:
-                            await asyncio.to_thread(chapters_index.update_documents, docs)
-                            result["chapters"] += len(docs)
+                            await asyncio.to_thread(index.update_documents, docs)
+                            result[key] += len(docs)
             else:
-                if need_books:
+                for model, index, key in indexes.values():
                     last_id = ""
-                    while True:
-                        docs = await _book_docs(
-                            select(Book.id, Book.kind)
-                            .where(Book.id > last_id, Book.hidden.is_(False))
-                            .order_by(Book.id)
-                            .limit(self.KIND_BACKFILL_BATCH)
-                        )
-                        if not docs:
-                            break
+                    while docs := await kind_docs(model, model.id > last_id, page=True):
                         last_id = docs[-1]["id"]
-                        books_index.update_documents(docs)
-                        result["books"] += len(docs)
-                if need_chapters:
-                    last_id = ""
-                    while True:
-                        docs = await _chapter_docs(
-                            select(Chapter.id, Book.kind)
-                            .join(Book, Book.id == Chapter.book_id)
-                            .where(Chapter.id > last_id, Book.hidden.is_(False))
-                            .order_by(Chapter.id)
-                            .limit(self.KIND_BACKFILL_BATCH)
-                        )
-                        if not docs:
-                            break
-                        last_id = docs[-1]["id"]
-                        chapters_index.update_documents(docs)
-                        result["chapters"] += len(docs)
+                        index.update_documents(docs)
+                        result[key] += len(docs)
 
         logger.info(
             "Backfilled search kind: {} books, {} chapters",
@@ -1525,13 +1338,6 @@ class SearchIndexMixin:
             result["chapters"],
         )
         return result
-
-    def delete_book_from_index(self, book_id: str) -> None:
-        try:
-            self.client.index(self.INDEX_BOOKS).delete_document(book_id)
-            logger.debug("Deleted book {} from search index", book_id)
-        except Exception:
-            pass
 
     async def sync_book_grams(
         self,
@@ -1576,26 +1382,21 @@ class SearchIndexMixin:
         for index_name, enabled in wants.items():
             if not enabled:
                 self._gram_ready.pop(index_name, None)
-        need_books = wants[self.INDEX_BOOKS] and (
-            force or self.index_missing_grams(self.INDEX_BOOKS)
-        )
-        need_chapters = wants[self.INDEX_CHAPTERS] and (
-            force or self.index_missing_grams(self.INDEX_CHAPTERS)
-        )
-        # The probes above have just answered for the enabled indexes, so one with
-        # nothing missing is ready *right now* -- this is also how a process that
-        # starts after an earlier backfill (or after ``rebuild_index``) learns it
-        # may take the gram path without paying a per-search probe.
-        if wants[self.INDEX_BOOKS] and not need_books:
-            self._mark_gram_ready(self.INDEX_BOOKS)
-        if wants[self.INDEX_CHAPTERS] and not need_chapters:
-            self._mark_gram_ready(self.INDEX_CHAPTERS)
+        # Probe both enabled indexes before marking complete ones ready. Disabled
+        # indexes stay out of both the backfill and the subsequent orphan sweep.
+        needs = {
+            name: force or self.index_missing_grams(name)
+            for name, enabled in wants.items() if enabled
+        }
+        for name, missing in needs.items():
+            if not missing:
+                self._mark_gram_ready(name)
         result = {
             "books": 0,
             "chapters": 0,
             "orphans": 0,
-            "skipped": not (need_books or need_chapters),
-            "enabled": [name for name, on in wants.items() if on],
+            "skipped": not any(needs.values()),
+            "enabled": list(needs),
         }
         if result["skipped"]:
             return result
@@ -1640,77 +1441,42 @@ class SearchIndexMixin:
                 )
                 return result
 
-            books_index = self.client.index(self.INDEX_BOOKS)
-            chapters_index = self.client.index(self.INDEX_CHAPTERS)
-            if need_books:
+            for name, (model, index, key) in self._document_indexes().items():
+                if not needs.get(name):
+                    continue
+                # Book.author_name is a Python property. Both queries need the Author join.
+                if model is Book:
+                    query = select(Book.id, Book.title, Author.name)
+                    fields = ("title", "author")
+                    grams = book_gram_fields
+                else:
+                    query = select(Chapter.id, Chapter.title, Book.title, Author.name).join(
+                        Book, Book.id == Chapter.book_id
+                    )
+                    fields = ("title", "book_title", "book_author")
+                    grams = chapter_gram_fields
+                query = query.outerjoin(Author, Author.id == Book.author_id)
                 last_id = ""
                 while True:
                     if rebuild_in_progress():
                         logger.info("Gram backfill stopped: a rebuild took over")
                         result["interrupted"] = True
                         break
-                    rows = (
-                        await db.execute(
-                            # ``Book.author_name`` is a Python property over the
-                            # ``author`` relationship, not a mapped column, so it
-                            # cannot appear in a ``select()`` -- naming it there
-                            # raised "Column expression ... expected" and killed
-                            # the whole backfill on its first query in production
-                            # (2026-10-14).  Join the table instead.
-                            select(Book.id, Book.title, Author.name)
-                            .outerjoin(Author, Author.id == Book.author_id)
-                            .where(Book.id > last_id, Book.hidden.is_(False))
-                            .order_by(Book.id)
-                            .limit(self.GRAM_BACKFILL_BATCH)
-                        )
-                    ).all()
+                    page = (
+                        query.where(model.id > last_id, Book.hidden.is_(False))
+                        .order_by(model.id).limit(self.GRAM_BACKFILL_BATCH)
+                    )
+                    rows = (await db.execute(page)).all()
                     if not rows:
                         break
                     docs = []
-                    for book_id, title, author in rows:
-                        doc = {
-                            "id": str(book_id),
-                            "title": title or "",
-                            "author": author or "",
-                        }
-                        last_id = str(book_id)
-                        docs.append({**doc, **book_gram_fields(doc)})
-                    books_index.update_documents(docs)
-                    result["books"] += len(docs)
-            if need_chapters:
-                last_id = ""
-                while True:
-                    if rebuild_in_progress():
-                        logger.info("Gram backfill stopped: a rebuild took over")
-                        result["interrupted"] = True
-                        break
-                    rows = (
-                        await db.execute(
-                            select(
-                                Chapter.id, Chapter.title,
-                                Book.title, Author.name,
-                            )
-                            .join(Book, Book.id == Chapter.book_id)
-                            .outerjoin(Author, Author.id == Book.author_id)
-                            .where(Chapter.id > last_id, Book.hidden.is_(False))
-                            .order_by(Chapter.id)
-                            .limit(self.GRAM_BACKFILL_BATCH)
-                        )
-                    ).all()
-                    if not rows:
-                        break
-                    docs = []
-                    for chapter_id, title, book_title, book_author in rows:
-                        doc = {
-                            "id": str(chapter_id),
-                            "title": title or "",
-                            "book_title": book_title or "",
-                            "book_author": book_author or "",
-                        }
-                        last_id = str(chapter_id)
-                        docs.append({**doc, **chapter_gram_fields(doc)})
-                    chapters_index.update_documents(docs)
-                    result["chapters"] += len(docs)
+                    for doc_id, *values in rows:
+                        last_id = str(doc_id)
+                        doc = {"id": last_id}
+                        doc.update((field, value or "") for field, value in zip(fields, values, strict=True))
+                        docs.append({**doc, **grams(doc)})
+                    index.update_documents(docs)
+                    result[key] += len(docs)
 
         if result.get("interrupted"):
             # Do not judge -- or delete documents from -- an index the rebuild is
@@ -1730,9 +1496,7 @@ class SearchIndexMixin:
         # startup forever -- which is exactly what the kind probe did for a day.
         # Drop the orphans, then judge the index.
         async with SessionLocal() as db:
-            for index_name, enabled in wants.items():
-                if not enabled:
-                    continue
+            for index_name in needs:
                 result["orphans"] += await self.purge_orphan_documents(
                     db, index_name, self.gram_missing_filter(index_name)
                 )

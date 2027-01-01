@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.access import can_manage_source
 from app.core.clock import naive_now
 from app.core.database import get_db
 from app.models import Cookie, CrawlLog, CrawlTask, Source, User
@@ -36,14 +37,15 @@ def _is_admin(user: User) -> bool:
     return user.role in ("admin", "super_admin")
 
 
-def _can_access_source(user: User, source: Source) -> bool:
-    return _is_admin(user) or (
-        source.owner_id is not None and source.owner_id == user.id
-    )
-
-
 def _can_access_task(user: User, task: CrawlTask) -> bool:
     return _is_admin(user) or task.user_id is None or task.user_id == user.id
+
+
+async def _visible_task(db: AsyncSession, user: User, task_id: str) -> CrawlTask:
+    task = await CrawlTaskRepository(db).get(task_id)
+    if task is None or not _can_access_task(user, task):
+        raise HTTPException(status_code=404, detail="Crawl task not found")
+    return task
 
 
 async def _delete_tasks(db: AsyncSession, task_ids: list[str]) -> int:
@@ -86,7 +88,7 @@ async def create_crawl_task(
     source = await db.get(Source, payload.source)
     if source is None or not source.enabled:
         raise HTTPException(status_code=404, detail="Source not found or disabled")
-    if not _can_access_source(user, source):
+    if not can_manage_source(user, source):
         raise HTTPException(status_code=404, detail="Source not found or disabled")
 
     task = CrawlTask(
@@ -130,13 +132,7 @@ async def get_task(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    repo = CrawlTaskRepository(db)
-    task = await repo.get(task_id)
-    if task is None:
-        raise HTTPException(status_code=404, detail="Crawl task not found")
-    if not _can_access_task(user, task):
-        raise HTTPException(status_code=404, detail="Crawl task not found")
-    return task
+    return await _visible_task(db, user, task_id)
 
 
 @router.get("/tasks/{task_id}/logs", response_model=list[CrawlLogOut])
@@ -148,9 +144,7 @@ async def list_task_logs(
     db: AsyncSession = Depends(get_db),
 ):
     repo = CrawlLogRepository(db)
-    task = await db.get(CrawlTask, task_id)
-    if task is None or not _can_access_task(user, task):
-        raise HTTPException(status_code=404, detail="Crawl task not found")
+    await _visible_task(db, user, task_id)
     return await repo.list_by_task(task_id, offset=offset, limit=limit)
 
 
@@ -160,16 +154,10 @@ async def pause_task(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    repo = CrawlTaskRepository(db)
-    task = await repo.get(task_id)
-    if task is None:
-        raise HTTPException(status_code=404, detail="Crawl task not found")
-    if not _can_access_task(user, task):
-        raise HTTPException(status_code=404, detail="Crawl task not found")
+    task = await _visible_task(db, user, task_id)
     if task.status not in ("pending", "running"):
         raise HTTPException(status_code=400, detail=f"Cannot pause task in status: {task.status}")
-    if task.status != "paused":
-        task.status = "paused"
+    task.status = "paused"
     task.resume_at = None
     await db.commit()
     return {"task_id": task.id, "status": task.status}
@@ -181,12 +169,7 @@ async def resume_task(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    repo = CrawlTaskRepository(db)
-    task = await repo.get(task_id)
-    if task is None:
-        raise HTTPException(status_code=404, detail="Crawl task not found")
-    if not _can_access_task(user, task):
-        raise HTTPException(status_code=404, detail="Crawl task not found")
+    task = await _visible_task(db, user, task_id)
     if task.status != "paused":
         raise HTTPException(status_code=400, detail=f"Cannot resume task in status: {task.status}")
     task.status = "pending"
@@ -202,12 +185,7 @@ async def move_task_front(
     db: AsyncSession = Depends(get_db),
 ):
     """Move a queued task to the front of the DB-backed crawl queue."""
-    repo = CrawlTaskRepository(db)
-    task = await repo.get(task_id)
-    if task is None:
-        raise HTTPException(status_code=404, detail="Crawl task not found")
-    if not _can_access_task(user, task):
-        raise HTTPException(status_code=404, detail="Crawl task not found")
+    task = await _visible_task(db, user, task_id)
     if task.status not in ("pending", "paused"):
         raise HTTPException(
             status_code=400,
@@ -231,12 +209,7 @@ async def cancel_task(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    repo = CrawlTaskRepository(db)
-    task = await repo.get(task_id)
-    if task is None:
-        raise HTTPException(status_code=404, detail="Crawl task not found")
-    if not _can_access_task(user, task):
-        raise HTTPException(status_code=404, detail="Crawl task not found")
+    task = await _visible_task(db, user, task_id)
     if task.status in ("completed", "failed", "cancelled", "completed_with_errors"):
         raise HTTPException(status_code=400, detail=f"Cannot cancel task in status: {task.status}")
     task.status = "cancelled"
@@ -253,12 +226,7 @@ async def retry_task(
     db: AsyncSession = Depends(get_db),
 ):
     """Retry a failed crawl task with auto-resume (skips already-downloaded chapters)."""
-    repo = CrawlTaskRepository(db)
-    task = await repo.get(task_id)
-    if task is None:
-        raise HTTPException(status_code=404, detail="Crawl task not found")
-    if not _can_access_task(user, task):
-        raise HTTPException(status_code=404, detail="Crawl task not found")
+    task = await _visible_task(db, user, task_id)
     if task.status not in ("failed", "completed_with_errors"):
         raise HTTPException(status_code=400, detail=f"Cannot retry task in status: {task.status}")
 
@@ -343,12 +311,7 @@ async def delete_crawl_task(
     db: AsyncSession = Depends(get_db),
 ):
     """Delete one finished (or paused) crawl task, with its log lines."""
-    repo = CrawlTaskRepository(db)
-    task = await repo.get(task_id)
-    if task is None:
-        raise HTTPException(status_code=404, detail="Crawl task not found")
-    if not _can_access_task(user, task):
-        raise HTTPException(status_code=404, detail="Crawl task not found")
+    task = await _visible_task(db, user, task_id)
     if task.status not in _DELETABLE_STATUSES:
         raise HTTPException(
             status_code=400,

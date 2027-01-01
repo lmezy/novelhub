@@ -21,7 +21,6 @@ sure only one worker actually runs the queue.
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import time
 from contextlib import contextmanager
@@ -34,6 +33,7 @@ from sqlalchemy import func, select
 
 from app.core.clock import naive_now
 from app.core.config import settings
+from app.services import job_progress
 
 STATE_FILE = ".rag-jobs.json"
 LOCK_FILE = ".rag-jobs.lock"
@@ -68,61 +68,22 @@ def _lock_path() -> Path:
 
 
 def empty_state() -> dict[str, Any]:
-    return {
-        "running": False,
-        "phase": "idle",
-        "queue": [],
-        "current": None,
-        "total": 0,
-        "done": 0,
-        "failed": 0,
-        "skipped": 0,
-        "discarded": 0,
-        "chunks": 0,
-        "max_chunks": DEFAULT_BATCH_CHUNKS,
-        "started_at": None,
-        "updated_at": None,
-        "finished_at": None,
-        "message": "",
-        "error": None,
-        "cancel_requested": False,
-        "auto_date": "",
-        "auto_count": 0,
-        "recent_errors": [],
-    }
+    return job_progress.initial(
+        queue=[], current=None, total=0, done=0, failed=0, skipped=0, discarded=0,
+        chunks=0, max_chunks=DEFAULT_BATCH_CHUNKS, auto_date="", auto_count=0, recent_errors=[],
+    )
 
 
 def read_state() -> dict[str, Any]:
-    """The last published job state (never raises)."""
-    state = empty_state()
-    try:
-        raw = json.loads(state_path().read_text(encoding="utf-8"))
-    except Exception:
-        return state
-    if not isinstance(raw, dict):
-        return state
-    for key in state:
-        if key in raw:
-            state[key] = raw[key]
-    if not isinstance(state.get("queue"), list):
-        state["queue"] = []
-    if not isinstance(state.get("recent_errors"), list):
-        state["recent_errors"] = []
+    state = job_progress.read(state_path(), empty_state())
+    for key in ("queue", "recent_errors"):
+        if not isinstance(state[key], list):
+            state[key] = []
     return state
 
 
 def _write(state: Mapping[str, Any]) -> dict[str, Any]:
-    payload = {**empty_state(), **dict(state)}
-    payload["updated_at"] = naive_now().isoformat(timespec="seconds")
-    path = state_path()
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)
-    except Exception as exc:  # progress must never break an index run
-        logger.debug("Could not write RAG job state: {}", exc)
-    return payload
+    return job_progress.save(state_path(), {**empty_state(), **state}, "RAG job state")
 
 
 # -- worker lock -------------------------------------------------------------

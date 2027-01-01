@@ -1,11 +1,12 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.access import require_visible_book
 from app.api.file_response import cached_file_response
 from app.core.database import get_db
 from app.models import Book, Chapter, User
+from app.repositories.chapter import ChapterRepository
 from app.schemas.chapter import ChapterContentOut, ChapterOut
 from app.services.auth import (
     get_current_user_media,
@@ -14,46 +15,44 @@ from app.services.auth import (
 )
 from app.services.storage import BookStorage
 from app.services.sync import SyncService
-from app.services.visibility import ensure_book_visible
 
 
 router = APIRouter(tags=["chapters"])
 
 
+async def _visible_chapter(db: AsyncSession, user: User, chapter_id: str) -> tuple[Chapter, Book]:
+    chapter = await db.get(Chapter, chapter_id)
+    if chapter is None:
+        raise HTTPException(status_code=404, detail="Chapter not found")
+    book = await require_visible_book(db, user, chapter.book_id, detail="Chapter not found")
+    return chapter, book
+
+
+def _chapter_body(chapter: Chapter) -> str:
+    try:
+        return BookStorage().read_chapter(chapter.content_path) or ""
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Chapter content not found")
+    except OSError:
+        return ""
+
+
 @router.get("/books/{book_id}/chapters", response_model=list[ChapterOut])
 async def list_chapters(book_id: str, user: User = Depends(get_current_user_or_token), db: AsyncSession = Depends(get_db)):
-    book = await db.get(Book, book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Book not found")
-    result = await db.scalars(
-        select(Chapter)
-        .where(Chapter.book_id == book_id)
-        .order_by(Chapter.chapter_number.asc())
-    )
-    return list(result)
+    await require_visible_book(db, user, book_id)
+    return await ChapterRepository(db).list_by_book(book_id)
 
 
 @router.get("/chapters/{chapter_id}", response_model=ChapterContentOut)
 async def get_chapter(chapter_id: str, user: User = Depends(get_current_user_or_token), db: AsyncSession = Depends(get_db)):
-    chapter = await db.get(Chapter, chapter_id)
-    if chapter is None:
-        raise HTTPException(status_code=404, detail="Chapter not found")
-    book = await db.get(Book, chapter.book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Chapter not found")
-    try:
-        content = BookStorage().read_chapter(chapter.content_path)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Chapter content not found")
-    except OSError:
-        content = ""
+    chapter, _ = await _visible_chapter(db, user, chapter_id)
     return ChapterContentOut(
         id=chapter.id,
         title=chapter.title,
         chapter_number=chapter.chapter_number,
         source_chapter_id=chapter.source_chapter_id,
         content_path=chapter.content_path,
-        content=content or "",
+        content=_chapter_body(chapter),
     )
 
 
@@ -69,19 +68,8 @@ async def get_chapter_content_meta(
     still valid and how much of a very long chapter is left to load; sending
     the first 200 000 characters just to learn the length would be wasteful.
     """
-    chapter = await db.get(Chapter, chapter_id)
-    if chapter is None:
-        raise HTTPException(status_code=404, detail="Chapter not found")
-    book = await db.get(Book, chapter.book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Chapter not found")
-    total = 0
-    try:
-        total = len(BookStorage().read_chapter(chapter.content_path) or "")
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Chapter content not found")
-    except OSError:
-        total = 0
+    chapter, book = await _visible_chapter(db, user, chapter_id)
+    total = len(_chapter_body(chapter))
     meta = {"id": chapter.id, "hash": chapter.hash, "total_length": total}
     if user.role in ("admin", "super_admin") and BookStorage().previous_chapter_path(book.id, chapter.id).is_file():
         meta["has_previous"] = True
@@ -90,9 +78,7 @@ async def get_chapter_content_meta(
 
 @router.get("/chapters/{chapter_id}/previous")
 async def download_previous_chapter(chapter_id: str, user: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
-    chapter = await db.get(Chapter, chapter_id)
-    if chapter is None or not ensure_book_visible(user, await db.get(Book, chapter.book_id)):
-        raise HTTPException(status_code=404, detail="Chapter not found")
+    chapter, _ = await _visible_chapter(db, user, chapter_id)
     path = BookStorage().previous_chapter_path(chapter.book_id, chapter.id)
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Previous chapter content not found")
@@ -113,19 +99,8 @@ async def get_chapter_content_chunk(
     compatibility. The reader uses this endpoint to avoid transferring and
     laying out an entire book-sized chapter before the first page is shown.
     """
-    chapter = await db.get(Chapter, chapter_id)
-    if chapter is None:
-        raise HTTPException(status_code=404, detail="Chapter not found")
-    book = await db.get(Book, chapter.book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Chapter not found")
-    try:
-        content = BookStorage().read_chapter(chapter.content_path) or ""
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Chapter content not found")
-    except OSError:
-        content = ""
-
+    chapter, _ = await _visible_chapter(db, user, chapter_id)
+    content = _chapter_body(chapter)
     total = len(content)
     start = min(offset, total)
     end = min(start + limit, total)
@@ -157,12 +132,7 @@ async def get_chapter_image(
     user: User = Depends(get_current_user_media),
     db: AsyncSession = Depends(get_db),
 ):
-    chapter = await db.get(Chapter, chapter_id)
-    if chapter is None:
-        raise HTTPException(status_code=404, detail="Chapter not found")
-    book = await db.get(Book, chapter.book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Chapter not found")
+    chapter, book = await _visible_chapter(db, user, chapter_id)
     try:
         path = BookStorage().chapter_image_path(book.id, filename)
     except FileNotFoundError:

@@ -105,19 +105,7 @@ async def get_current_user_or_token(
     if credentials is None:
         raise HTTPException(status_code=401, detail="Missing authentication")
 
-    try:
-        payload = decode_token(credentials.credentials)
-    except JWTError as exc:
-        raise HTTPException(status_code=401, detail="Invalid bearer token") from exc
-
-    user_id = payload.get("sub")
-    if not user_id:
-        raise HTTPException(status_code=401, detail="Invalid bearer token")
-
-    user = await db.get(User, user_id)
-    if user is None:
-        raise HTTPException(status_code=401, detail="User not found")
-    return user
+    return await get_current_user(credentials, db)
 
 
 async def require_admin(

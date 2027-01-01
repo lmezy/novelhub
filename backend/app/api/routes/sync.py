@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pathlib import Path
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.access import require_manageable_source
 from app.core.database import get_db
 from app.models import Source, User
 from app.schemas.sync import (
@@ -32,12 +33,6 @@ from app.services.local_library import (
 from app.services.sync import SyncService
 
 router = APIRouter(prefix="/sync", tags=["sync"])
-
-
-def _can_access_source(user: User, source: Source) -> bool:
-    if user.role in ("admin", "super_admin"):
-        return True
-    return source.owner_id is not None and source.owner_id == user.id
 
 
 async def _ensure_local_source(db: AsyncSession) -> str:
@@ -175,9 +170,7 @@ async def sync_book(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    source = await db.get(Source, payload.source_id)
-    if source is None or not _can_access_source(user, source):
-        raise HTTPException(status_code=404, detail="Source not found")
+    await require_manageable_source(db, user, payload.source_id)
     try:
         return await SyncService(db).sync_book(payload.source_id, payload.url)
     except ValueError as exc:
@@ -190,9 +183,7 @@ async def sync_bookshelf(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    source = await db.get(Source, payload.source_id)
-    if source is None or not _can_access_source(user, source):
-        raise HTTPException(status_code=404, detail="Source not found")
+    await require_manageable_source(db, user, payload.source_id)
     try:
         return await SyncService(db).sync_bookshelf(payload.source_id)
     except ValueError as exc:
@@ -205,9 +196,7 @@ async def discover_and_sync(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    source = await db.get(Source, payload.source_id)
-    if source is None or not _can_access_source(user, source):
-        raise HTTPException(status_code=404, detail="Source not found")
+    await require_manageable_source(db, user, payload.source_id)
     try:
         return await SyncService(db).discover_and_sync(
             source_id=payload.source_id,

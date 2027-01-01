@@ -774,6 +774,22 @@ def test_java_connect_returns_a_response_with_get_body():
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node.js not available")
+def test_jsoup_descendant_methods_preserve_order_and_exclude_root():
+    value = _engine()._try_eval_js(
+        "var doc = org.jsoup.Jsoup.parse("
+        "'<div class=\"x\">here<b class=\"x\" data-v=\"1\">A<i>B</i></b>"
+        "<b data-v=\"\">C</b></div>');"
+        "var box = doc.selectFirst('div');"
+        "[box.getElementsByTag('B').eachText().join(','),"
+        "box.getElementsByClass('x').size(),"
+        "box.getElementsByAttribute('DATA-V').size(),"
+        "box.getElementsContainingText('B').size()].join('|');",
+        "",
+    )
+    assert value == "AB,C|1|2|2"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node.js not available")
 def test_jsoup_select_first_and_equals_are_available():
     engine = _engine()
 

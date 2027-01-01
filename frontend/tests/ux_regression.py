@@ -44,6 +44,9 @@ class Library:
         self.tasks = []
         self.crawls = []
         self.failed_sources = set()
+        self.book = BOOK
+        self.alternates = []
+        self.cover_updates = []
         self.favorites = [BOOK]
         self.groups = []
         self.home = {"total": 0, "latest": [], "sections": []}
@@ -88,7 +91,7 @@ class Library:
             "/auth/me": self.user, "/auth/login": {"user": self.user, "access_token": "fixture"},
             "/source-changes": self.approvals,
             "/books/manual": dict(book_id="saved", created_chapters=1, index_error=True),
-            "/books/b": BOOK, "/books/b/chapters": CHAPTERS, "/books/b/sources": {"sources": []},
+            "/books/b": self.book, "/books/b/chapters": CHAPTERS, "/books/b/sources": {"sources": self.alternates},
             "/sources": self.sources, "/books/favorites": self.favorites,
             "/cookies": self.cookies, "/credentials": self.credentials,
             "/yuedu/import": {"sources": self.import_rows, "status": "imported"},
@@ -139,6 +142,17 @@ class Library:
                 data.update(CHAPTERS[number - 1])
                 data.update(offset=start, next_offset=stop if stop < len(self.content) else None,
                             content=self.content[start:stop])
+        elif path in ("/sync/local", "/sync/local/scan", "/sync/local/direct", "/sync/local/import"):
+            self.syncs.append((path, req.post_data_json))
+            data = dict(book_id="fixture", books=[
+                dict(path="/demo/" + title, title=title, chapter_count=1) for title in ("早春", "晚秋")
+            ])
+        elif path == "/books/b/cover":
+            self.cover_updates.append(req.post_data_json)
+            data = {"cover": None}
+        elif path == "/books/b/sync":
+            self.syncs.append(args)
+            data = {"created_chapters": 1, "skipped_chapters": 2}
         elif path == "/sync/book":
             self.syncs.append(req.post_data_json)
         elif path == "/sync/bookshelf":
@@ -213,6 +227,26 @@ async def desktop_exit(browser):
             assert [s["position"] for s in lib.saves] == [37], lib.saves
 
 
+async def reader_appearance(browser):
+    for desktop in (False, True):
+        async with open_page(browser, Library(), READER, desktop=desktop) as page:
+            if desktop:
+                await page.locator(".reader-content").wait_for()
+                button, host = "header button", ".reader-appearance-popover"
+            else:
+                await page.locator(".page-meta").wait_for()
+                await page.locator(".reader-quick-action").last.click()
+                button, host = ".reader-action-btn", ".reader-bottom-panel"
+            await page.locator(button).filter(has_text="阅读外观").click()
+            panel = page.locator(f"{host} .appearance-panel")
+            await expect(panel).to_be_visible()
+            sliders = panel.locator("input[type=range]")
+            await expect(sliders).to_have_count(3)
+            size = int(await sliders.first.input_value())
+            await sliders.first.press("ArrowRight")
+            await expect(panel.locator("output").first).to_have_text(f"{size + 1} px")
+
+
 async def reading(browser):
     lib = Library()
     lib.errors["/chapters/c366/content"] = 503
@@ -270,6 +304,36 @@ async def details(browser):
         await page.locator(".page-meta").wait_for()
         await page.locator(".reader-quick-action").last.click()
         await expect(page.locator(".reader-progress")).to_have_value("75")
+
+
+async def detail_actions(browser):
+    lib = Library()
+    lib.user = dict(USER, role="admin")
+    lib.book = dict(BOOK, source_id="s")
+    lib.alternates = [dict(id="b", is_current=True), dict(id="other", source_name="备用书源")]
+    async with open_page(browser, lib, "/books/b") as page:
+        def button(label):
+            return page.get_by_role("button", name=label, exact=True)
+
+        for action in (page.get_by_role("button", name="备用书源"), button("恢复书源封面")):
+            await button("选择封面").click()
+            await action.click()
+            await expect(button("恢复书源封面")).to_have_count(0)
+        assert lib.cover_updates == [{"source_book_id": "other"}, {}]
+
+        await button("编辑").click()
+        await page.evaluate("""() => {
+            window.alert = () => {}
+            window.confirm = () => false
+        }""")
+        await button("重新抓取正文").click()
+        await button("重新同步").click()
+        await expect(button("重新同步")).to_be_enabled()
+        assert lib.syncs == [{}]
+        await page.evaluate("window.confirm = () => true")
+        await button("重新抓取正文").click()
+        await expect(button("重新同步")).to_be_enabled()
+        assert lib.syncs == [{}, {"refetch_content": ["true"]}]
 
 
 async def comic_page(browser):
@@ -917,6 +981,34 @@ async def existing_source_scope(browser):
         await expect(warning).to_have_count(0)
 
 
+async def local_import_modes(browser):
+    lib = Library()
+    lib.user = dict(USER, role="admin")
+    async with open_page(browser, lib, "/settings?tab=add") as page:
+        async def click(label):
+            button = page.get_by_role("button", name=label, exact=True)
+            await button.click()
+            await expect(button).to_be_enabled()
+
+        await page.get_by_placeholder("/app/storage/imports/书名").fill("  /demo  ")
+        await click("导入本地书籍")
+        await expect(page.get_by_text("fixture", exact=False)).to_be_visible()
+        await click("扫描目录")
+        await page.get_by_role("checkbox", name="晚秋", exact=False).check()
+        await click("仅读取不导入")
+        await click("批量导入所选")
+        await click("导入全部")
+        base = dict(path="/demo", is_r18=None)
+        chosen = dict(base, book_paths=["/demo/晚秋"])
+        assert lib.syncs == [
+            ("/sync/local", base),
+            ("/sync/local/scan", dict(base, max_depth=3)),
+            ("/sync/local/direct", chosen),
+            ("/sync/local/import", chosen),
+            ("/sync/local/import", dict(base, book_paths=["/demo/早春", "/demo/晚秋"])),
+        ]
+
+
 async def saved_import_index_warning(browser):
     lib = Library()
     lib.user = dict(USER, role="admin")
@@ -1023,12 +1115,12 @@ async def main():
     async with async_playwright() as pw:
         browser = await pw.chromium.launch()
         try:
-            for test in (desktop_exit, reading, long_chapter, details, comic_page, session_recovery,
+            for test in (desktop_exit, reader_appearance, reading, long_chapter, details, detail_actions, comic_page, session_recovery,
                          search, search_after_import, passage_preview, find_in_chapter, find_in_late_chunk,
                          shelf_and_import, shelf_filters, library_browse, advanced_search,
                          source_results, directory_recovery, manage_sources, manual_login, preview_and_submit_import,
                          batch_import, sync_selection,
-                         sync_poll_recovery, rating_approval, existing_source_scope, saved_import_index_warning,
+                         sync_poll_recovery, rating_approval, existing_source_scope, local_import_modes, saved_import_index_warning,
                          index_queue, proxy_settings):
                 await test(browser)
                 print(f"PASS {test.__name__}")

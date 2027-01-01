@@ -1,11 +1,10 @@
-import json
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import StreamingResponse
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.event_stream import event_stream
 from app.core.database import get_db
 from app.crawler.registry import get_plugin
 from app.models import Source, Book, Cookie, CrawlTask, CrawlLog, User
@@ -248,22 +247,7 @@ async def stream_search_all_sources(
         limit_per_source=_clamp_fanout_limit(limit),
     )
 
-    async def frames():
-        async for event in events:
-            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-        yield 'data: {"type": "end"}\n\n'
-
-    return StreamingResponse(
-        frames(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            # nginx fronts the backend in the shipped compose file; without this
-            # it buffers the whole stream and every result arrives at once.
-            "X-Accel-Buffering": "no",
-        },
-    )
+    return event_stream(events)
 
 
 @router.get("/{source_id}/search", response_model=RemoteBookSearchOut)

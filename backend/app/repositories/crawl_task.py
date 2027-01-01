@@ -1,9 +1,7 @@
-from sqlalchemy import select
-from sqlalchemy import case
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import case, select
 
 from app.models.crawl_task import CrawlTask
-from app.repositories.base import BaseRepository
+from app.repositories.base import BaseRepository, list_where
 
 
 class CrawlTaskRepository(BaseRepository[CrawlTask]):
@@ -16,9 +14,6 @@ class CrawlTaskRepository(BaseRepository[CrawlTask]):
     #: page asks for was failed tasks, so a task the user had just created --
     #: and any task they paused -- could not appear at all (2026-09-20).
     STATUS_RANK = {"running": 0, "pending": 1, "paused": 2}
-
-    def __init__(self, db: AsyncSession):
-        super().__init__(db)
 
     async def list_recent(
         self,
@@ -45,7 +40,4 @@ class CrawlTaskRepository(BaseRepository[CrawlTask]):
         return list(result)
 
     async def list_by_status(self, status: str) -> list[CrawlTask]:
-        result = await self.db.scalars(
-            select(CrawlTask).where(CrawlTask.status == status)
-        )
-        return list(result)
+        return await list_where(self.db, CrawlTask, CrawlTask.status == status)

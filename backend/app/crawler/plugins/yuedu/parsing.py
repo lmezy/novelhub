@@ -735,13 +735,6 @@ class ParsingMixin:
             path = urlparse(url).path.rstrip("/")
             return path.rsplit("/", 1)[0] if "/" in path else path
 
-        def normalized_title(title: str) -> str:
-            return re.sub(
-                r"[\s《》「」『』〈〉（）【】\[\]\"'“”‘’]+",
-                "",
-                title or "",
-            ).lower()
-
         seen_urls: set[str] = set()
         by_title: dict[str, list[RemoteChapter]] = {}
         result: list[RemoteChapter] = []
@@ -751,7 +744,7 @@ class ParsingMixin:
             if key in seen_urls:
                 continue
             seen_urls.add(key)
-            title_key = normalized_title(chapter.title)
+            title_key = normalize_title(chapter.title)
             if title_key:
                 by_title.setdefault(title_key, []).append(chapter)
             result.append(chapter)
@@ -761,7 +754,7 @@ class ParsingMixin:
         for chapter in result:
             if id(chapter) in seen_kept:
                 continue
-            title_key = normalized_title(chapter.title)
+            title_key = normalize_title(chapter.title)
             group = by_title.get(title_key) or [chapter]
             same_path_groups: dict[str, list[RemoteChapter]] = {}
             for ch in group:

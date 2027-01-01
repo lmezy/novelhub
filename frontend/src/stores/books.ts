@@ -27,6 +27,16 @@ export interface Book {
   shelf_group_ids?: string[]
 }
 
+export interface BookmarkItem {
+  id: string
+  book_id: string
+  chapter_id: string
+  position: number
+  note?: string | null
+  chapter_title?: string | null
+  chapter_number?: number | null
+}
+
 export interface Chapter {
   id: string
   book_id: string

@@ -40,7 +40,7 @@ async def test_get_progress_returns_saved_progress_for_current_user():
     saved = _progress()
     db.scalar = AsyncMock(return_value=saved)
 
-    with patch("app.api.routes.progress.ensure_book_visible", return_value=True):
+    with patch("app.api.access.ensure_book_visible", return_value=True):
         result = await get_progress("book-1", _user(), db)
 
     assert result is saved
@@ -52,7 +52,7 @@ async def test_get_progress_returns_none_when_no_progress():
     db.get = AsyncMock(return_value=SimpleNamespace(id="book-1"))
     db.scalar = AsyncMock(return_value=None)
 
-    with patch("app.api.routes.progress.ensure_book_visible", return_value=True):
+    with patch("app.api.access.ensure_book_visible", return_value=True):
         result = await get_progress("book-1", _user(), db)
 
     assert result is None
@@ -63,7 +63,7 @@ async def test_get_progress_404_when_book_not_visible():
     db = AsyncMock()
     db.get = AsyncMock(return_value=SimpleNamespace(id="book-1"))
 
-    with patch("app.api.routes.progress.ensure_book_visible", return_value=False):
+    with patch("app.api.access.ensure_book_visible", return_value=False):
         with pytest.raises(HTTPException) as exc_info:
             await get_progress("book-1", _user(), db)
 
@@ -77,7 +77,7 @@ async def test_get_progress_queries_current_user_and_book():
     db.get = AsyncMock(return_value=SimpleNamespace(id="book-1"))
     db.scalar = AsyncMock(return_value=None)
 
-    with patch("app.api.routes.progress.ensure_book_visible", return_value=True):
+    with patch("app.api.access.ensure_book_visible", return_value=True):
         await get_progress("book-1", _user("u1"), db)
 
     stmt = db.scalar.call_args.args[0]

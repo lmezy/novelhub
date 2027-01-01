@@ -97,28 +97,16 @@ async def ensure_search_indexes():
         logger.warning("Search index initialization failed: {}", exc)
         return
 
-    # ``books.kind`` decides whether a search stays on /novels or /comics, and
-    # the index predates the field.  Backfill it in the background so startup is
-    # not blocked; the probe inside makes this a no-op on later restarts.
-    async def _backfill_kinds() -> None:
+    # Keep the kind and gram probes independent: a slow or failed repair
+    # must not block startup or prevent the other index fields being filled.
+    async def backfill(label, sync):
         try:
-            await search_service.sync_book_kinds()
+            await sync()
         except Exception as exc:  # pragma: no cover - startup best effort
-            logger.warning("Search kind backfill failed: {}", exc)
+            logger.warning("Search {} backfill failed: {}", label, exc)
 
-    asyncio.create_task(_backfill_kinds())
-
-    # The derived gram fields (``services/search_ngrams.py``) are what let a
-    # metadata search see every match instead of the engine's first
-    # ``maxTotalHits``.  A search cannot use them until *every* document carries
-    # them, so this walks the library once and is a no-op afterwards.
-    async def _backfill_grams() -> None:
-        try:
-            await search_service.sync_book_grams()
-        except Exception as exc:  # pragma: no cover - startup best effort
-            logger.warning("Search gram backfill failed: {}", exc)
-
-    asyncio.create_task(_backfill_grams())
+    asyncio.create_task(backfill("kind", search_service.sync_book_kinds))
+    asyncio.create_task(backfill("gram", search_service.sync_book_grams))
 
 
 @app.get("/")

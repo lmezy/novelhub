@@ -3164,3 +3164,50 @@ def test_book_aggregate_is_ignored_without_two_content_conditions():
     )
 
     assert result is None
+
+
+@pytest.mark.parametrize("kind", ["book", "chapter"])
+def test_delete_transport_failure_and_batch_stop(kind):
+    service, client = _make_service()
+    index = client.index.return_value
+    index.delete_document.side_effect = TimeoutError("offline")
+    with pytest.raises(TimeoutError):
+        getattr(service, f"delete_{kind}")("a")
+    getattr(service, f"delete_{kind}_from_index")("a")
+    response = requests.Response()
+    response.status_code = 404
+    response._content = b'{"message":"missing"}'
+    index.delete_document.side_effect = MeilisearchApiError("missing", response)
+    getattr(service, f"delete_{kind}")("b")
+    index.delete_documents.side_effect = [None, TimeoutError("offline")]
+    getattr(service, f"delete_{kind}s_from_index")(["", None, *range(1, 2002)])
+    assert index.delete_documents.call_args_list == [
+        call([str(i) for i in range(1, 1001)]), call([str(i) for i in range(1001, 2001)]),
+    ]
+    assert client.index.call_args_list == [call(f"{kind}s")] * 4
+
+
+@pytest.mark.asyncio
+async def test_kind_refresh_distinguishes_book_ids_and_chapter_ids(session_factory):
+    from app.models import Book, Chapter
+
+    async with session_factory() as db:
+        db.add_all([Book(id="b1", title="甲", kind="comic"), Book(id="b2", title="乙", kind="novel"),
+                    Book(id="b3", title="丙", kind="novel", hidden=True)])
+        db.add_all([Chapter(id="c1", book_id="b1"), Chapter(id="c2", book_id="b1"),
+                    Chapter(id="b1", book_id="b2"), Chapter(id="c3", book_id="b3")])
+        await db.commit()
+    service, books, chapters = _service_with_indexes()
+    service.KIND_BACKFILL_BATCH = 1
+    with patch("app.core.database.SessionLocal", session_factory), patch.object(service, "ensure_indexes"):
+        result = await service.sync_book_kinds(book_ids=["b1", "b3"])
+        assert result == dict(books=1, chapters=2, skipped=False, orphans=0)
+        books.update_documents.assert_called_once_with([{"id": "b1", "kind": "comic"}])
+        assert sorted(chapters.update_documents.call_args.args[0], key=lambda d: d["id"]) == [
+            {"id": "c1", "kind": "comic"}, {"id": "c2", "kind": "comic"},
+        ]
+        books.reset_mock()
+        chapters.reset_mock()
+        result = await service.sync_book_kinds(force=True)
+        assert result == dict(books=2, chapters=3, skipped=False, orphans=0)
+        assert [c.args[0][0]["id"] for c in chapters.update_documents.call_args_list] == ["b1", "c1", "c2"]

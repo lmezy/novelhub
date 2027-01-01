@@ -1,11 +1,15 @@
 from typing import Generic, Optional, Sequence, TypeVar
 
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.base import Base
 
 ModelT = TypeVar("ModelT", bound=Base)
+
+
+async def list_where(db: AsyncSession, model: type[ModelT], *criteria: ColumnElement[bool]) -> list[ModelT]:
+    return list(await db.scalars(select(model).where(*criteria)))
 
 
 class BaseRepository(Generic[ModelT]):
@@ -16,6 +20,9 @@ class BaseRepository(Generic[ModelT]):
 
     async def get(self, id: str) -> Optional[ModelT]:
         return await self.db.get(self.model, id)
+
+    async def _find_one(self, *criteria: ColumnElement[bool]) -> ModelT | None:
+        return await self.db.scalar(select(self.model).where(*criteria))
 
     async def list(self, *, offset: int = 0, limit: int = 50) -> Sequence[ModelT]:
         result = await self.db.scalars(

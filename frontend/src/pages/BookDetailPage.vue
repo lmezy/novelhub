@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
-import { useBooksStore, type Book, type CustomTagOnBook, type ShelfGroup } from "../stores/books"
+import { useBooksStore, type Book, type BookmarkItem, type CustomTagOnBook, type ShelfGroup } from "../stores/books"
 import { useAuthStore } from "../stores/auth"
 import { useI18nStore } from "../stores/i18n"
 import { savedComicPage, waitForProgress } from "../utils/readerProgress"
@@ -67,15 +67,6 @@ async function loadProgress(id: string, seq: number) {
   } finally {
     if (seq === loadSeq) progressPending.value = false
   }
-}
-interface BookmarkItem {
-  id: string
-  book_id: string
-  chapter_id: string
-  position: number
-  note?: string | null
-  chapter_title?: string | null
-  chapter_number?: number | null
 }
 const bookmarks = ref<BookmarkItem[]>([])
 const bookmarkError = ref("")
@@ -333,28 +324,13 @@ async function removeSourceTag(tag: string) {
   }
 }
 
-async function chooseCover(alt: any) {
+async function saveCover(payload: { source_book_id?: string }) {
   if (!book.value) return
   coverError.value = ""
   try {
     const res = await api.put<{ cover: string | null }>(
       "/books/" + book.value.id + "/cover",
-      { source_book_id: alt.id },
-    )
-    book.value.cover = res.cover
-    coverPickerOpen.value = false
-  } catch (e) {
-    coverError.value = e instanceof Error ? e.message : i18n.t('book_cover_failed')
-  }
-}
-
-async function resetCover() {
-  if (!book.value) return
-  coverError.value = ""
-  try {
-    const res = await api.put<{ cover: string | null }>(
-      "/books/" + book.value.id + "/cover",
-      {},
+      payload,
     )
     book.value.cover = res.cover
     coverPickerOpen.value = false
@@ -450,29 +426,13 @@ async function deleteThisBook() {
   }
 }
 
-async function resyncBook() {
-  if (!book.value) return
+async function resyncBook(refetch = false) {
+  if (!book.value || (refetch && !window.confirm(i18n.t('book_refetch_confirm')))) return
   const id = book.value.id
   syncing.value = true
   try {
-    const result = await api.post<any>('/books/' + id + '/sync')
-    await reportSyncResult(id, result)
-  } catch (e) {
-    alert(e instanceof Error ? e.message : i18n.t('book_sync_failed'))
-  } finally {
-    syncing.value = false
-  }
-}
-
-async function refetchBookContent() {
-  if (!book.value) return
-  if (!window.confirm(i18n.t('book_refetch_confirm'))) return
-  const id = book.value.id
-  syncing.value = true
-  try {
-    const result = await api.post<any>(
-      '/books/' + id + '/sync?refetch_content=true',
-    )
+    const query = refetch ? "?refetch_content=true" : ""
+    const result = await api.post<any>('/books/' + id + '/sync' + query)
     await reportSyncResult(id, result)
   } catch (e) {
     alert(e instanceof Error ? e.message : i18n.t('book_sync_failed'))
@@ -797,13 +757,13 @@ watch(
             >{{ i18n.t('book_unpublish') }}</button>
             <button
               v-if="auth.isAdmin && book.source_id"
-              @click="resyncBook"
+              @click="resyncBook()"
               :disabled="syncing"
               class="detail-action"
             >{{ syncing ? i18n.t('book_syncing') : i18n.t('book_resync') }}</button>
             <button
               v-if="auth.isAdmin && book.source_id"
-              @click="refetchBookContent"
+              @click="resyncBook(true)"
               :disabled="syncing"
               :title="i18n.t('book_refetch_hint')"
               class="detail-action"
@@ -1030,7 +990,7 @@ watch(
             <button
               v-for="alt in alternates"
               :key="alt.id"
-              @click="chooseCover(alt)"
+              @click="saveCover({ source_book_id: alt.id })"
               class="flex flex-col items-center gap-1 p-2 rounded border border-border dark:border-gray-700 hover:border-accent/40 hover:bg-accent/5 transition-colors"
             >
               <img
@@ -1050,7 +1010,7 @@ watch(
           </div>
           <div class="mt-4 flex items-center gap-2">
             <button
-              @click="resetCover"
+              @click="saveCover({})"
               class="px-3 py-1.5 rounded border border-border dark:border-gray-700 text-xs"
             >{{ i18n.t('book_cover_reset') }}</button>
             <button

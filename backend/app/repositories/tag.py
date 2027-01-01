@@ -2,7 +2,6 @@ from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.book_tag import BookTag
 from app.models.tag import Tag
@@ -12,11 +11,8 @@ from app.repositories.base import BaseRepository
 class TagRepository(BaseRepository[Tag]):
     model = Tag
 
-    def __init__(self, db: AsyncSession):
-        super().__init__(db)
-
     async def get_by_name(self, name: str) -> Tag | None:
-        return await self.db.scalar(select(Tag).where(Tag.name == name))
+        return await self._find_one(Tag.name == name)
 
     async def ids_for_names(self, names: set[str]) -> dict[str, str]:
         """Resolve a book's tags in bulk, including names another sync creates."""

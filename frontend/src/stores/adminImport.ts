@@ -49,27 +49,42 @@ export const useAdminImportStore = defineStore("adminImport", () => {
     localScan.value.length > 0 && localSelected.value.length === localScan.value.length
   )
 
-  async function importLocal() {
-    const sources = useAdminSourcesStore()
+  async function submitLocal(action: "single" | "import" | "direct", paths?: string[]) {
+    const sources = action === "direct" ? null : useAdminSourcesStore()
     localError.value = ""
     localResult.value = null
-    if (!localPath.value.trim()) {
-      localError.value = i18n.t('admin_local_path_required')
+    if (action === "direct") localDirectResult.value = null
+
+    const path = localPath.value.trim()
+    if (action === "single" ? !path : !paths?.length) {
+      localError.value = i18n.t(action === "single" ? "admin_local_path_required" : "admin_local_select_required")
       return
     }
     localImporting.value = true
     try {
-      localResult.value = await api.post<any>("/sync/local", {
-        path: localPath.value.trim(),
+      const url = action === "single" ? "/sync/local" : "/sync/local/" + action
+      const result = await api.post<any>(url, {
+        path,
+        ...(paths && { book_paths: paths }),
         is_r18: classificationValue(localClass.value),
       })
-      await sources.loadSources()
+      if (sources) {
+        localResult.value = result
+        await sources.loadSources()
+      } else {
+        localDirectResult.value = result
+      }
     } catch (e) {
       localError.value = e instanceof Error ? e.message : i18n.t('admin_local_import_failed')
     } finally {
       localImporting.value = false
     }
   }
+
+  const importLocal = () => submitLocal("single")
+  const importLocalSelected = () => submitLocal("import", localSelected.value)
+  const importLocalAll = () => submitLocal("import", localScan.value.map(book => book.path))
+  const directLocalSelected = () => submitLocal("direct", localSelected.value)
 
   async function loadLocalRoots() {
     try {
@@ -166,74 +181,6 @@ export const useAdminImportStore = defineStore("adminImport", () => {
 
   function clearLocalBooks() {
     localSelected.value = []
-  }
-
-  async function importLocalSelected() {
-    const sources = useAdminSourcesStore()
-    localError.value = ""
-    localResult.value = null
-    if (localSelected.value.length === 0) {
-      localError.value = i18n.t('admin_local_select_required')
-      return
-    }
-    localImporting.value = true
-    try {
-      localResult.value = await api.post<any>("/sync/local/import", {
-        path: localPath.value.trim(),
-        book_paths: localSelected.value,
-        is_r18: classificationValue(localClass.value),
-      })
-      await sources.loadSources()
-    } catch (e) {
-      localError.value = e instanceof Error ? e.message : i18n.t('admin_local_import_failed')
-    } finally {
-      localImporting.value = false
-    }
-  }
-
-  async function importLocalAll() {
-    const sources = useAdminSourcesStore()
-    localError.value = ""
-    localResult.value = null
-    if (localScan.value.length === 0) {
-      localError.value = i18n.t('admin_local_select_required')
-      return
-    }
-    localImporting.value = true
-    try {
-      localResult.value = await api.post<any>("/sync/local/import", {
-        path: localPath.value.trim(),
-        book_paths: localScan.value.map(book => book.path),
-        is_r18: classificationValue(localClass.value),
-      })
-      await sources.loadSources()
-    } catch (e) {
-      localError.value = e instanceof Error ? e.message : i18n.t('admin_local_import_failed')
-    } finally {
-      localImporting.value = false
-    }
-  }
-
-  async function directLocalSelected() {
-    localError.value = ""
-    localResult.value = null
-    localDirectResult.value = null
-    if (localSelected.value.length === 0) {
-      localError.value = i18n.t('admin_local_select_required')
-      return
-    }
-    localImporting.value = true
-    try {
-      localDirectResult.value = await api.post<any>("/sync/local/direct", {
-        path: localPath.value.trim(),
-        book_paths: localSelected.value,
-        is_r18: classificationValue(localClass.value),
-      })
-    } catch (e) {
-      localError.value = e instanceof Error ? e.message : i18n.t('admin_local_import_failed')
-    } finally {
-      localImporting.value = false
-    }
   }
 
   async function onManualFile(e: Event) {

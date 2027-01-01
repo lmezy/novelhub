@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
+from app.api.access import can_manage_source, require_manageable_source
 from app.core.database import get_db
 from app.models import Source, User
 from app.models.source_credential import SourceCredential
@@ -39,12 +40,6 @@ class CredentialOut(BaseModel):
         from_attributes = True
 
 
-def _can_access_source(user, source: Source) -> bool:
-    if user.role in ("admin", "super_admin"):
-        return True
-    return source.owner_id is not None and source.owner_id == user.id
-
-
 @router.get("", response_model=list[CredentialOut])
 async def list_credentials(
     user: User = Depends(get_current_user),
@@ -67,9 +62,7 @@ async def create_credential(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    source = await db.get(Source, payload.source)
-    if source is None or not _can_access_source(user, source):
-        raise HTTPException(status_code=404, detail="Source not found")
+    await require_manageable_source(db, user, payload.source)
     existing = await db.scalar(
         select(SourceCredential).where(SourceCredential.source == payload.source)
     )
@@ -97,9 +90,7 @@ async def delete_credential(
     cred = await db.get(SourceCredential, cred_id)
     if cred is None:
         raise HTTPException(status_code=404, detail="Credential not found")
-    source = await db.get(Source, cred.source)
-    if source is None or not _can_access_source(user, source):
-        raise HTTPException(status_code=404, detail="Credential not found")
+    await require_manageable_source(db, user, cred.source, detail="Credential not found")
     await db.delete(cred)
     await db.commit()
 
@@ -121,7 +112,7 @@ async def trigger_auto_login(
     source = await db.get(Source, cred.source)
     if source is None:
         raise HTTPException(status_code=404, detail=f"Source not found: {cred.source}")
-    if not _can_access_source(user, source):
+    if not can_manage_source(user, source):
         raise HTTPException(status_code=404, detail="Credential not found")
     config = source.config if source.plugin_name == "yuedu" and source.config else None
 

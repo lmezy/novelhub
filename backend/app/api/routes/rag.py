@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import exists, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.access import require_visible_book
 from app.core.database import get_db
 from app.models import Book, Chapter, ChapterEmbedding, User
 from app.services import book_profiles, discovery, discovery_ai, library_jobs, rag_jobs
@@ -84,9 +85,7 @@ def _http_error(exc: Exception) -> HTTPException:
 async def index_status(book_id: str, user: User = Depends(get_current_user),
                        db: AsyncSession = Depends(get_db)):
     """Whether this book is ready for semantic search."""
-    book = await db.get(Book, book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Book not found")
+    await require_visible_book(db, user, book_id)
     return await RAGService(db).index_status(book_id)
 
 
@@ -126,9 +125,7 @@ async def search_chunks(
     db: AsyncSession = Depends(get_db),
 ):
     """Semantic search within a book's indexed content."""
-    book = await db.get(Book, payload.book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Book not found")
+    await require_visible_book(db, user, payload.book_id)
     try:
         return await RAGService(db).search(
             book_id=payload.book_id,
@@ -172,9 +169,7 @@ async def auto_index_book(book_id: str, user: User = Depends(get_current_user),
     Called by the reader when a book is opened; it never blocks and every
     refusal is a reason string, so the panel can stay silent.
     """
-    book = await db.get(Book, book_id)
-    if not ensure_book_visible(user, book):
-        raise HTTPException(status_code=404, detail="Book not found")
+    book = await require_visible_book(db, user, book_id)
     return await rag_jobs.request_auto(db, book)
 
 
